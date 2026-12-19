@@ -8,7 +8,9 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <utility>
 
 using macky::X64HybridExecutor;
 using macky::X64StopReason;
@@ -226,6 +228,131 @@ int main() {
 
     // _Facet_Register is accepted.
     call("?_Facet_Register@std@@YAXPEAV_Facet_base@1@@Z", {fac});
+
+    // ---- time_get<char, istreambuf_iterator<char>>::get(first, last, ios, state, tm, fmt, fmtend) (std::get_time) ----
+    // AoMRT_s.exe 0x1403355a0 parses ISO 8601 timestamps of a downloaded JSON this way: istringstream >> get_time(&tm,
+    // "%Y-%m-%dT%H:%M:%S"), then _mkgmtime64. Expected results follow MSVC STL xloctime (do_get resets the state per field,
+    // eofbit when the input runs out, the returned iterator stays on the first unread character).
+    {
+        const char* const kGet = "?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$"
+                                 "istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z";
+        const uint64_t tg = U64(ex, vec + 8 * U64(ex, cell(L::kIdTimeGetChar)));
+        assert(tg != 0);
+        const uint64_t base = kData + 0x2000;
+        const uint64_t sb = base, sb_vt = base + 0x100, gnext = base + 0x180, gcount = base + 0x188, text = base + 0x200,
+                       fmt = base + 0x300, it_first = base + 0x400, it_last = base + 0x410, ret_it = base + 0x420,
+                       state = base + 0x430, tm = base + 0x440, ios = base + 0x500, iosloc = base + 0x580;
+        // A buffered streambuf: _IGnext -> gnext (char*), _IGcount -> gcount (int); underflow / uflow report eof.
+        ex.RegisterImport("test_sb_eof", [](macky::X64CpuState& cpu, E&) { cpu.gpr[macky::X64CpuState::RAX] = 0xFFFFFFFFu; return true; });
+        const uint64_t eof_fn = ex.AddImportTrampoline("test.dll", "test_sb_eof");
+        for (int i = 0; i < 16; ++i) assert(ex.WriteU64(sb_vt + 8 * i, eof_fn));
+        // An unbuffered one reading a host string through underflow (slot 6, peek) and uflow (slot 7, consume).
+        auto unbuf = std::make_shared<std::pair<std::string, size_t>>();
+        ex.RegisterImport("test_sb_underflow", [unbuf](macky::X64CpuState& cpu, E&) {
+            cpu.gpr[macky::X64CpuState::RAX] = unbuf->second < unbuf->first.size() ? static_cast<uint8_t>(unbuf->first[unbuf->second]) : 0xFFFFFFFFu;
+            return true;
+        });
+        ex.RegisterImport("test_sb_uflow", [unbuf](macky::X64CpuState& cpu, E&) {
+            cpu.gpr[macky::X64CpuState::RAX] = unbuf->second < unbuf->first.size() ? static_cast<uint8_t>(unbuf->first[unbuf->second++]) : 0xFFFFFFFFu;
+            return true;
+        });
+        const uint64_t ub = base + 0x600, ub_vt = base + 0x680;
+        for (int i = 0; i < 16; ++i) assert(ex.WriteU64(ub_vt + 8 * i, eof_fn));
+        assert(ex.WriteU64(ub_vt + 6 * 8, ex.AddImportTrampoline("test.dll", "test_sb_underflow")));
+        assert(ex.WriteU64(ub_vt + 7 * 8, ex.AddImportTrampoline("test.dll", "test_sb_uflow")));
+        assert(ex.WriteU64(ub, ub_vt));
+        // ios_base whose _Ploc (+0x40) is a locale holding the global _Locimp.
+        assert(ex.WriteU64(iosloc, 0) && ex.WriteU64(iosloc + L::kLocalePtrOff, g) && ex.WriteU64(ios + 0x40, iosloc));
+        auto run = [&](uint64_t buf, const std::string& in, const std::string& f, uint32_t& st_out, uint32_t& next) {
+            assert(ex.WriteU64(sb, sb_vt) && ex.WriteU64(sb + 0x38, gnext) && ex.WriteU64(sb + 0x50, gcount));
+            assert(ex.WriteMem(text, in.data(), in.size()) && ex.WriteU64(gnext, text) && ex.WriteU32(gcount, static_cast<uint32_t>(in.size())));
+            if (buf == ub) { unbuf->first = in; unbuf->second = 0; }
+            assert(ex.WriteMem(fmt, f.data(), f.size()));
+            const uint8_t first[16] = {}, last[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1};
+            assert(ex.WriteMem(it_first, first, 16) && ex.WriteU64(it_first, buf) && ex.WriteMem(it_last, last, 16));
+            assert(ex.WriteU32(state, 0x55));
+            assert(call(kGet, {tg, ret_it, it_first, it_last, ios, state, tm, fmt, fmt + f.size()}) == ret_it);
+            st_out = U32(ex, state);
+            // next: the character the returned iterator points at, or ~0 at end of stream.
+            if (U64(ex, ret_it) == 0) { next = ~0u; return; }
+            next = U8(ex, ret_it + 8) ? U8(ex, ret_it + 9) : (buf == ub ? static_cast<uint8_t>(unbuf->first[unbuf->second]) : U8(ex, U64(ex, gnext)));
+        };
+        auto tmf = [&](int i) { return static_cast<int32_t>(U32(ex, tm + 4 * i)); }; // sec min hour mday mon year wday yday
+        auto clear_tm = [&] { const uint8_t z[36] = {}; assert(ex.WriteMem(tm, z, 36)); };
+        uint32_t s = 0, next = 0;
+        const std::string iso = "%Y-%m-%dT%H:%M:%S";
+
+        clear_tm();
+        run(sb, "2026-12-19T14:05:09", iso, s, next);
+        assert(s == 1 && next == ~0u); // eofbit only
+        assert(tmf(5) == 126 && tmf(4) == 11 && tmf(3) == 19 && tmf(2) == 14 && tmf(1) == 5 && tmf(0) == 9);
+
+        clear_tm();
+        run(ub, "2026-12-19T14:05:09", iso, s, next); // same through underflow / uflow
+        assert(s == 1 && next == ~0u && tmf(5) == 126 && tmf(4) == 11 && tmf(0) == 9);
+
+        clear_tm();
+        run(sb, "2025-01-31T23:59:60Z", iso, s, next); // trailing text: goodbit, iterator on 'Z'; second 60 is accepted
+        assert(s == 0 && next == 'Z' && tmf(5) == 125 && tmf(4) == 0 && tmf(3) == 31 && tmf(2) == 23 && tmf(1) == 59 && tmf(0) == 60);
+
+        clear_tm();
+        run(sb, "2026-13-01T00:00:00", iso, s, next); // month out of range: failbit, tm_mon untouched, stops there
+        assert((s & 2) && tmf(4) == 0 && tmf(3) == 0 && tmf(5) == 126);
+
+        clear_tm();
+        run(sb, "2026/12/19", iso, s, next); // literal mismatch
+        assert(s == 2 && next == '/');
+
+        clear_tm();
+        run(sb, "", iso, s, next); // nothing to read: eofbit | failbit
+        assert(s == 3 && next == ~0u);
+
+        clear_tm();
+        run(sb, "2026-12-19t01:02:03", iso, s, next); // literals compare through ctype::tolower
+        assert(s == 1 && tmf(2) == 1 && tmf(1) == 2 && tmf(0) == 3);
+
+        clear_tm();
+        run(sb, "Dec 5 2026 07:30 PM", "%b %e %Y %I:%M %p", s, next); // names, spaces, %I/%p
+        assert(s == 1 && tmf(4) == 11 && tmf(3) == 5 && tmf(5) == 126 && tmf(2) == 19 && tmf(1) == 30);
+
+        clear_tm();
+        run(sb, " Dec", "%b", s, next); // a name field does not skip leading spaces (only a space in the format does)
+        assert(s == 2 && next == ' ');
+
+        clear_tm();
+        run(sb, "Wednesday, September 9", "%A, %B %d", s, next); // longest match of full names
+        assert(s == 1 && tmf(6) == 3 && tmf(4) == 8 && tmf(3) == 9);
+
+        clear_tm();
+        run(sb, "69 68", "%y %Ey", s, next); // two-digit years: 69 -> 1969, 68 -> 2068 (E modifier ignored)
+        assert(s == 1 && tmf(5) == 168);
+
+        clear_tm();
+        run(sb, "10:20", "%H:%M:", s, next); // a field that reaches the end sets eofbit, which ends the loop
+        assert(s == 1 && tmf(2) == 10 && tmf(1) == 20);
+
+        clear_tm();
+        run(sb, "10:20 ", "%H:%M %S", s, next); // input runs out between fields: eofbit | failbit
+        assert(s == 3 && tmf(1) == 20 && tmf(0) == 0);
+
+        clear_tm();
+        run(sb, "12", "%", s, next); // a lone '%' is an incomplete specifier
+        assert(s == 2);
+
+        // The facet's virtuals: do_date_order (slot 3) is mdy; do_get_date (slot 5) and do_get (slot 9) by vtable.
+        assert(vcall(tg, 3, {tg}) == 2);
+        clear_tm();
+        assert(ex.WriteMem(text, "12/19/2026", 10) && ex.WriteU64(gnext, text) && ex.WriteU32(gcount, 10));
+        const uint8_t z16[16] = {}, end16[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1};
+        assert(ex.WriteMem(it_first, z16, 16) && ex.WriteU64(it_first, sb) && ex.WriteMem(it_last, end16, 16) && ex.WriteU32(state, 0));
+        assert(vcall(tg, 5, {tg, ret_it, it_first, it_last, ios, state, tm}) == ret_it);
+        assert(U32(ex, state) == 1 && tmf(4) == 11 && tmf(3) == 19 && tmf(5) == 126);
+        clear_tm();
+        assert(ex.WriteMem(text, "7", 1) && ex.WriteU64(gnext, text) && ex.WriteU32(gcount, 1));
+        assert(ex.WriteMem(it_first, z16, 16) && ex.WriteU64(it_first, sb) && ex.WriteMem(it_last, end16, 16) && ex.WriteU32(state, 0));
+        assert(vcall(tg, 9, {tg, ret_it, it_first, it_last, ios, state, tm, 'm', 0}) == ret_it);
+        assert(U32(ex, state) == 1 && tmf(4) == 6);
+    }
 
     std::printf("[x64_msvcp140_locale] ok\n");
     return 0;

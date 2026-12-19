@@ -3,6 +3,9 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -20,6 +23,16 @@ namespace L = msvcp140_locale;
 constexpr uint64_t kCtypeTable = L::kDataBase + 0x200; // 256 x u16, indexed by unsigned char (C locale)
 constexpr uint64_t kCName = L::kDataBase + 0x400;      // "C"
 constexpr uint64_t kVtArea = 0x1000;                   // vtables are bump-allocated from here
+// time_get<char> names of the "C" locale: the fallbacks of _Locinfo::_Getdays/_Getmonths (MSVC STL xlocinfo), which are also
+// what the UCRT returns for "C", and the fixed _Ampm string of time_get::_Getvals (xloctime).
+constexpr uint64_t kTgDays = L::kDataBase + 0x500, kTgMonths = L::kDataBase + 0x600, kTgAmpm = L::kDataBase + 0x700;
+constexpr const char* kCDays = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday";
+constexpr const char* kCMonths = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August"
+                                 ":Sep:September:Oct:October:Nov:November:Dec:December";
+constexpr const char* kCAmpm = ":AM:am:PM:pm";
+// time_get<char> fields after the facet: _Days (+0x10), _Months (+0x18), _Ampm (+0x20), int _Dateorder (+0x28), _Cvtvec (+0x2C).
+constexpr uint64_t kTgDaysOff = 0x10, kTgMonthsOff = 0x18, kTgAmpmOff = 0x20, kTgDateorderOff = 0x28, kTgCvtOff = 0x2C;
+constexpr int kDateorderMdy = 2; // time_base::mdy: _Getdateorder() of the "C" locale (short date "MM/dd/yy")
 constexpr int kLcCollate = 1, kLcCtype = 2, kLcTime = 5;
 constexpr uint32_t kCatAll = 0x3F;
 
@@ -123,6 +136,9 @@ bool EnsureRegion(E& e, St& st) {
     if (!e.MapRegion(L::kDataBase, L::kDataSize, "msvcp140_locale")) return false;
     for (unsigned c = 0; c < 256; ++c) Wr16(e, kCtypeTable + 2 * c, CType(c));
     e.WriteMem(kCName, "C", 2);
+    e.WriteMem(kTgDays, kCDays, std::strlen(kCDays) + 1);
+    e.WriteMem(kTgMonths, kCMonths, std::strlen(kCMonths) + 1);
+    e.WriteMem(kTgAmpm, kCAmpm, std::strlen(kCAmpm) + 1);
     st.built = false;
     st.vt_next = kVtArea;
     for (Lock& l : st.locks) l = Lock{};
@@ -165,7 +181,11 @@ void Build(E& e, St& st) {
         "__macky_cvw_in", "__macky_cvw_out", "__macky_cvw_unshift", "__macky_cv_length"}));
     st.vt_kind[CollateChar] = MakeVtable(e, st, with({"__macky_colc_compare", U, "__macky_colc_hash"}));
     st.vt_kind[CollateWchar] = MakeVtable(e, st, with({"__macky_colw_compare", U, "__macky_colw_hash"}));
-    st.vt_kind[TimeGetChar] = MakeVtable(e, st, with({U, U, U, U, U, U, U, U}));
+    // time_get<char, istreambuf_iterator<char>> 3..9: do_date_order, do_get_time, do_get_date, do_get_weekday,
+    // do_get_monthname, do_get_year, do_get (declaration order in xloctime).
+    st.vt_kind[TimeGetChar] = MakeVtable(e, st, with({"__macky_tg_do_date_order", "__macky_tg_do_get_time",
+        "__macky_tg_do_get_date", "__macky_tg_do_get_weekday", "__macky_tg_do_get_monthname", "__macky_tg_do_get_year",
+        "__macky_tg_do_get"}));
 }
 
 // A host-built facet of `kind` (refs 0): the object the msvcp140 _Getcat / the classic locale hand out.
@@ -179,6 +199,14 @@ uint64_t NewFacet(E& e, St& st, Kind k, uint64_t refs = 0) {
         case CtypeChar: e.WriteU64(f + 0x18, kCtypeTable); break;
         case CtypeWchar: e.WriteU64(f + 0x18, kCtypeTable); e.WriteU32(f + 0x34, 1); e.WriteU32(f + 0x38, 1); break;
         case CodecvtWchar: e.WriteU32(f + 0x14, 1); e.WriteU32(f + 0x18, 1); break;
+        case TimeGetChar:
+            e.WriteU64(f + kTgDaysOff, kTgDays);
+            e.WriteU64(f + kTgMonthsOff, kTgMonths);
+            e.WriteU64(f + kTgAmpmOff, kTgAmpm);
+            e.WriteU32(f + kTgDateorderOff, kDateorderMdy);
+            e.WriteU32(f + kTgCvtOff + 4, 1); // _Cvtvec: page 0, mbcurmax 1, isclocale 1
+            e.WriteU32(f + kTgCvtOff + 8, 1);
+            break;
         default: break;
     }
     return f;
@@ -297,6 +325,344 @@ void LockRelease(St& st, uint32_t kind) {
     if (kind >= 4) return;
     if (st.locks[kind].count > 0 && --st.locks[kind].count == 0) st.locks[kind].owner = 0;
 }
+
+// ---- time_get<char, istreambuf_iterator<char>> (msvcp140; port of MSVC STL xloctime / xlocale / iterator) ----
+// istreambuf_iterator<char> (16 bytes): streambuf* _Strbuf (+0), bool _Got (+8), char _Val (+9). The streambuf is a guest
+// object (MSVC x64 layout, see x64_shims_msvcp140_iostream.hpp): sgetc / sbumpc read through *_IGnext / *_IGcount and fall
+// back to the virtual underflow (slot 6) / uflow (slot 7), exactly as the inline basic_streambuf members do.
+constexpr uint64_t kSbIGnext = 0x38, kSbIGcount = 0x50;
+constexpr uint32_t kGood = 0, kEof = 1, kFail = 2;
+// struct tm (UCRT): 9 ints.
+constexpr uint64_t kTmSec = 0, kTmMin = 4, kTmHour = 8, kTmMday = 12, kTmMon = 16, kTmYear = 20, kTmWday = 24, kTmYday = 28;
+constexpr uint64_t kIosPloc = 0x40; // ios_base::_Ploc (locale*)
+
+struct TgIter { uint64_t sb = 0; bool got = true; uint8_t val = 0; };
+
+class TimeGet {
+public:
+    TimeGet(E& e, St& st, uint64_t facet, uint64_t ios) : e_(e), st_(st), facet_(facet), ios_(ios) {}
+    bool ok = true;
+
+    bool ReadIter(uint64_t va, TgIter& it) {
+        uint8_t b[16] = {};
+        if (!e_.ReadMem(va, b, sizeof(b))) return ok = false;
+        std::memcpy(&it.sb, b, 8);
+        it.got = b[8] != 0;
+        it.val = b[9];
+        return true;
+    }
+    bool WriteIter(uint64_t va, const TgIter& it) {
+        uint8_t b[16] = {};
+        std::memcpy(b, &it.sb, 8);
+        b[8] = it.got ? 1 : 0;
+        b[9] = it.val;
+        return e_.WriteMem(va, b, sizeof(b)) || (ok = false);
+    }
+
+    // basic_streambuf::sgetc / sbumpc on the guest object; -1 is eof.
+    int32_t Sget(uint64_t sb, bool bump) {
+        const uint64_t ign = U64(e_, sb + kSbIGnext), igc = U64(e_, sb + kSbIGcount);
+        const uint64_t p = ign ? U64(e_, ign) : 0;
+        const int32_t avail = p && igc ? static_cast<int32_t>(U32(e_, igc)) : 0;
+        if (avail > 0) {
+            uint32_t c = 0;
+            Rd8(e_, p, c);
+            if (bump) { e_.WriteU32(igc, static_cast<uint32_t>(avail - 1)); e_.WriteU64(ign, p + 1); }
+            return static_cast<int32_t>(c);
+        }
+        uint64_t r = 0;
+        if (!CallVirt(e_, sb, bump ? 7 : 6, {sb}, &r)) { ok = false; return -1; }
+        return static_cast<int32_t>(static_cast<uint32_t>(r));
+    }
+    void Peek(TgIter& it) {
+        int32_t m = -1;
+        if (!it.sb || (m = Sget(it.sb, false)) == -1) it.sb = 0;
+        else it.val = static_cast<uint8_t>(m);
+        it.got = true;
+    }
+    void Inc(TgIter& it) {
+        if (!it.sb || Sget(it.sb, true) == -1) { it.sb = 0; it.got = true; }
+        else it.got = false;
+    }
+    bool Eq(TgIter& a, TgIter& b) {
+        if (!a.got) Peek(a);
+        if (!b.got) Peek(b);
+        return (!a.sb && !b.sb) || (a.sb && b.sb);
+    }
+    uint8_t Deref(TgIter& it) { if (!it.got) Peek(it); return it.val; }
+
+    // ctype<char> of a locale's _Locimp (use_facet: the locale's own facet, else the global locale's).
+    uint64_t CtypeOf(uint64_t locimp) {
+        const uint64_t id = AssignId(e_, Cell(L::kIdCtypeChar));
+        for (uint64_t li : {locimp, U64(e_, Cell(L::kGlobalLocimp))}) {
+            if (!li || id >= U64(e_, li + L::kLocimpFacetcount)) continue;
+            if (const uint64_t f = U64(e_, U64(e_, li + L::kLocimpFacetvec) + 8 * id)) return f;
+        }
+        return 0;
+    }
+    // use_facet<ctype<char>>(ios.getloc()) and use_facet<ctype<char>>(locale{}) (the global locale, for _Getloctxt).
+    bool Init() {
+        const uint64_t ploc = U64(e_, ios_ + kIosPloc);
+        ct_ = CtypeOf(ploc ? U64(e_, ploc + L::kLocalePtrOff) : 0);
+        ct_global_ = CtypeOf(U64(e_, Cell(L::kGlobalLocimp)));
+        return ok = ct_ != 0 && ct_global_ != 0;
+    }
+    // ctype<char>::is reads the facet's table (+0x18) inline; tolower (slot 4) and narrow (slot 10) are virtual: the host
+    // "C" facet answers directly, a guest-derived one through its vtable.
+    bool Is(uint64_t ct, uint32_t mask, uint8_t c) {
+        uint32_t m = 0;
+        Rd16(e_, U64(e_, ct + 0x18) + 2u * c, m);
+        return (m & mask) != 0;
+    }
+    uint8_t Tolower(uint64_t ct, uint8_t c) {
+        if (U64(e_, ct) == st_.vt_kind[CtypeChar]) return static_cast<uint8_t>(Lower(c));
+        uint64_t r = 0;
+        if (!CallVirt(e_, ct, 4, {ct, c}, &r)) ok = false;
+        return static_cast<uint8_t>(r);
+    }
+    char Narrow(uint8_t c) {
+        if (U64(e_, ct_) == st_.vt_kind[CtypeChar]) return static_cast<char>(c);
+        uint64_t r = 0;
+        if (!CallVirt(e_, ct_, 10, {ct_, c, 0}, &r)) ok = false;
+        return static_cast<char>(r);
+    }
+    static constexpr uint32_t kSpace = 0x48, kDigit = 0x4; // ctype_base::space (_SPACE | _BLANK), digit
+
+    int32_t TmGet(uint64_t tm, uint64_t off) { return static_cast<int32_t>(U32(e_, tm + off)); }
+    void TmSet(uint64_t tm, uint64_t off, int32_t v) { e_.WriteU32(tm + off, static_cast<uint32_t>(v)); }
+
+    // _Getint_v2: integer in [lo, hi] with at most as many characters as hi has digits (leading spaces count).
+    uint32_t Getint(TgIter& first, TgIter& last, int lo, int hi, int& val, int& digits) {
+        const int hi_digits = hi <= 9 ? 1 : hi <= 99 ? 2 : hi <= 999 ? 3 : 4;
+        std::string ac;
+        digits = 0;
+        while (!Eq(first, last) && digits < hi_digits && Is(ct_, kSpace, Deref(first))) { Inc(first); ++digits; }
+        if (!Eq(first, last) && digits < hi_digits) {
+            const char ch = Narrow(Deref(first));
+            if (ch == '+' || ch == '-') { ac += ch; Inc(first); }
+        }
+        for (; !Eq(first, last) && digits < hi_digits && Narrow(Deref(first)) == '0'; Inc(first)) ++digits;
+        if (digits > 0) ac += '0';
+        for (char ch; !Eq(first, last) && (ch = Narrow(Deref(first))) >= '0' && ch <= '9' && digits < hi_digits; ++digits, Inc(first))
+            if (ac.size() < 31) ac += ch; // _Max_int_dig 32, one kept for the terminator
+        if (digits == 0) ac.clear();
+        char* ep = nullptr;
+        errno = 0;
+        const long ans = std::strtol(ac.c_str(), &ep, 10);
+        const int err = errno;
+        uint32_t state = kGood;
+        if (Eq(first, last)) state |= kEof;
+        if (ep == ac.c_str() || err != 0 || ans < lo || hi < ans) state |= kFail;
+        else val = static_cast<int>(ans);
+        return state;
+    }
+    uint32_t Getint(TgIter& first, TgIter& last, int lo, int hi, int& val) { int d = 0; return Getint(first, last, lo, hi, val, d); }
+    uint32_t GetintTm(TgIter& first, TgIter& last, int lo, int hi, uint64_t tm, uint64_t off) {
+        int v = TmGet(tm, off);
+        const uint32_t s = Getint(first, last, lo, hi, v);
+        TmSet(tm, off, v);
+        return s;
+    }
+
+    // _Getloctxt (xlocale): the field of `ptr` (":a:b:..." with ptr[0] the separator) that matches longest, case-insensitive.
+    int Getloctxt(TgIter& first, TgIter& last, size_t numfields, const std::string& ptr) {
+        const auto at = [&](size_t i) -> uint8_t { return i < ptr.size() ? static_cast<uint8_t>(ptr[i]) : 0; };
+        for (size_t off = 0; at(off) != 0; ++off)
+            if (at(off) == at(0)) ++numfields;
+        std::string str(numfields, '\0');
+        int ans = -2;
+        for (size_t column = 1;; ++column, Inc(first), ans = -1) {
+            bool prefix = false;
+            size_t off = 0;
+            for (size_t field = 0; field < numfields; ++field) {
+                while (at(off) != 0 && at(off) != at(0)) ++off;
+                if (str[field] != '\0') {
+                    off += static_cast<size_t>(str[field]);
+                } else if (at(off += column) == at(0) || at(off) == 0) {
+                    str[field] = static_cast<char>(column < 127 ? column : 127);
+                    ans = static_cast<int>(field);
+                } else if (Eq(first, last) || Tolower(ct_global_, at(off)) != Tolower(ct_global_, Deref(first))) {
+                    str[field] = static_cast<char>(column < 127 ? column : 127);
+                } else {
+                    prefix = true;
+                }
+            }
+            if (!ok || !prefix || Eq(first, last)) break;
+        }
+        return ans;
+    }
+
+    std::string FacetString(uint64_t off) { return e_.ReadCString(U64(e_, facet_ + off), 1024); }
+
+    void GetWeekday(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        const int n = Getloctxt(first, last, 0, FacetString(kTgDaysOff));
+        if (n < 0) state |= kFail; else TmSet(tm, kTmWday, n >> 1);
+    }
+    void GetMonthname(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        const int n = Getloctxt(first, last, 0, FacetString(kTgMonthsOff));
+        if (n < 0) state |= kFail; else TmSet(tm, kTmMon, n >> 1);
+    }
+    void GetYear(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        int ans = 0, digits = 0;
+        const uint32_t res = Getint(first, last, 0, 9999, ans, digits);
+        state |= res;
+        if (!(res & kFail)) {
+            if (digits <= 2) {
+                if (ans < 69) TmSet(tm, kTmYear, ans + 100);
+                else if (ans < 100) TmSet(tm, kTmYear, ans);
+            } else {
+                TmSet(tm, kTmYear, ans - 1900);
+            }
+        }
+    }
+    void GetTime(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        state |= GetintTm(first, last, 0, 23, tm, kTmHour);
+        if (state != kGood || Narrow(Deref(first)) != ':') state |= kFail;
+        else { Inc(first); state |= GetintTm(first, last, 0, 59, tm, kTmMin); }
+        if (state != kGood || Narrow(Deref(first)) != ':') state |= kFail;
+        else { Inc(first); state |= GetintTm(first, last, 0, 60, tm, kTmSec); }
+    }
+    int DateOrder() { return static_cast<int>(U32(e_, facet_ + kTgDateorderOff)); }
+    void SkipSpaces(TgIter& first, TgIter& last) { while (!Eq(first, last) && Is(ct_, kSpace, Deref(first))) Inc(first); }
+    void SkipSep(TgIter& first, TgIter& last) {
+        SkipSpaces(first, last);
+        if (!Eq(first, last)) {
+            const char ch = Narrow(Deref(first));
+            if (ch == ':' || ch == ',' || ch == '/') Inc(first);
+        }
+        SkipSpaces(first, last);
+    }
+    void MonNumber(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        state |= GetintTm(first, last, 1, 12, tm, kTmMon);
+        TmSet(tm, kTmMon, TmGet(tm, kTmMon) - 1);
+    }
+    void GetDate(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm) {
+        enum { no_order, dmy, mdy, ymd, ydm };
+        int d = DateOrder();
+        if (d == no_order) d = mdy;
+        if (!Eq(first, last)) {
+            if (!Is(ct_, kDigit, Deref(first))) { GetMonthname(first, last, state, tm); d = mdy; }
+            else if (d == mdy) MonNumber(first, last, state, tm);
+            else if (d == dmy) state |= GetintTm(first, last, 1, 31, tm, kTmMday);
+            else GetYear(first, last, state, tm);
+        }
+        SkipSep(first, last);
+        if (!Eq(first, last)) {
+            if (!Is(ct_, kDigit, Deref(first))) {
+                if (d == mdy) state |= kFail;
+                else { GetMonthname(first, last, state, tm); if (d == ydm) d = ymd; }
+            } else if (d == dmy || d == ymd) MonNumber(first, last, state, tm);
+            else state |= GetintTm(first, last, 1, 31, tm, kTmMday);
+        }
+        SkipSep(first, last);
+        if (Eq(first, last)) state |= kFail;
+        else if (!Is(ct_, kDigit, Deref(first))) {
+            if (d != ydm) state |= kFail; else GetMonthname(first, last, state, tm);
+        } else if (d == ydm) MonNumber(first, last, state, tm);
+        else if (d == ymd) state |= GetintTm(first, last, 1, 31, tm, kTmMday);
+        else GetYear(first, last, state, tm);
+        if (Eq(first, last)) state |= kEof;
+    }
+
+    // _Getfmt: a fixed "C" format where ' ' skips spaces and '%x' is a do_get field.
+    void Getfmt(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm, const char* fmt) {
+        for (; *fmt != '\0' && ok; ++fmt) {
+            if (Eq(first, last)) { state |= kFail; break; }
+            if (*fmt == '%') DoGet(first, last, state, tm, *++fmt);
+            else if (*fmt == ' ') SkipSpaces(first, last);
+            else if (Narrow(Deref(first)) != *fmt) { state |= kFail; break; }
+            else Inc(first);
+        }
+        if (Eq(first, last)) state |= kEof;
+    }
+
+    // do_get: one conversion specifier (the modifier is ignored); state starts over at goodbit.
+    void DoGet(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm, char spec) {
+        int ans = 0;
+        state = kGood;
+        switch (spec) {
+            case 'a': case 'A': GetWeekday(first, last, state, tm); break;
+            case 'b': case 'B': case 'h': GetMonthname(first, last, state, tm); break;
+            case 'c': Getfmt(first, last, state, tm, "%a %b %e %T %Y"); break;
+            case 'C':
+                state |= Getint(first, last, 0, 99, ans);
+                if (!(state & kFail)) TmSet(tm, kTmYear, ans * 100 - 1900);
+                break;
+            case 'd': case 'e': state |= GetintTm(first, last, 1, 31, tm, kTmMday); break;
+            case 'D': case 'x': Getfmt(first, last, state, tm, "%m / %d / %y"); break;
+            case 'H': state |= GetintTm(first, last, 0, 23, tm, kTmHour); break;
+            case 'I':
+                state |= Getint(first, last, 1, 12, ans);
+                if (!(state & kFail)) TmSet(tm, kTmHour, ans == 12 ? 0 : ans);
+                break;
+            case 'j': state |= GetintTm(first, last, 1, 366, tm, kTmYday); break;
+            case 'm':
+                state |= Getint(first, last, 1, 12, ans);
+                if (!(state & kFail)) TmSet(tm, kTmMon, ans - 1);
+                break;
+            case 'M': state |= GetintTm(first, last, 0, 59, tm, kTmMin); break;
+            case 'n': case 't': Getfmt(first, last, state, tm, " "); break;
+            case 'p':
+                ans = Getloctxt(first, last, 0, kCAmpm); // do_get uses the literal, not the facet's _Ampm
+                if (ans < 0) state |= kFail;
+                else if (1 < ans) TmSet(tm, kTmHour, TmGet(tm, kTmHour) + 12);
+                break;
+            case 'r': Getfmt(first, last, state, tm, "%I : %M : %S %p"); break;
+            case 'R': Getfmt(first, last, state, tm, "%H : %M"); break;
+            case 'S': state |= GetintTm(first, last, 0, 60, tm, kTmSec); break;
+            case 'T': case 'X': Getfmt(first, last, state, tm, "%H : %M : %S"); break;
+            case 'U': case 'W': state |= GetintTm(first, last, 0, 53, tm, kTmYday); break;
+            case 'w': state |= GetintTm(first, last, 0, 6, tm, kTmWday); break;
+            case 'y':
+                state |= Getint(first, last, 0, 99, ans);
+                if (!(state & kFail)) TmSet(tm, kTmYear, ans < 69 ? ans + 100 : ans);
+                break;
+            case 'Y':
+                state |= Getint(first, last, 0, 9999, ans);
+                if (!(state & kFail)) TmSet(tm, kTmYear, ans - 1900);
+                break;
+            case '%':
+                if (Eq(first, last) || Narrow(Deref(first)) != '%') state |= kFail;
+                else Inc(first);
+                break;
+            default: state |= kFail; break;
+        }
+        if (Eq(first, last)) state |= kEof;
+    }
+
+    // get(first, last, ios, state, tm, fmtfirst, fmtlast): the strftime-style format loop.
+    void GetFormat(TgIter& first, TgIter& last, uint32_t& state, uint64_t tm, uint64_t f, uint64_t fl) {
+        state = kGood;
+        for (; f != fl && ok; ++f) {
+            uint32_t c = 0;
+            Rd8(e_, f, c);
+            if (state != kGood) break;
+            if (Eq(first, last)) { state = kEof | kFail; break; }
+            if (Narrow(static_cast<uint8_t>(c)) != '%') {
+                if (Is(ct_, kSpace, static_cast<uint8_t>(c))) SkipSpaces(first, last);
+                else if (Tolower(ct_, Deref(first)) != Tolower(ct_, static_cast<uint8_t>(c))) { state |= kFail; break; }
+                else Inc(first);
+            } else if (++f == fl) {
+                state = kFail;
+                break;
+            } else {
+                Rd8(e_, f, c);
+                char spec = Narrow(static_cast<uint8_t>(c));
+                if (spec == 'E' || spec == 'O' || spec == 'Q' || spec == '#') {
+                    if (++f == fl) { state = kFail; break; }
+                    Rd8(e_, f, c);
+                    spec = Narrow(static_cast<uint8_t>(c));
+                }
+                DoGet(first, last, state, tm, spec);
+            }
+        }
+    }
+
+private:
+    E& e_;
+    St& st_;
+    uint64_t facet_, ios_, ct_ = 0, ct_global_ = 0;
+};
 
 } // namespace
 
@@ -775,6 +1141,59 @@ void RegisterX64Msvcp140LocaleShims(X64HybridExecutor& ex) {
     };
     reg("_Strxfrm", xfrm(1));
     reg("_Wcsxfrm", xfrm(2));
+
+    // ---- time_get<char, istreambuf_iterator<char>>: the imported get(first, last, ios, state, tm, fmtfirst, fmtlast) and
+    // the virtuals of the host facet. MSVC x64: this (rcx), hidden return iterator (rdx), first / last by address of the
+    // caller's copies (r8, r9), then ios_base&, iostate&, tm* and the per-call arguments on the stack. The iterator returned
+    // is written to the hidden pointer, which goes back in rax.
+    using TgBody = std::function<void(TimeGet&, TgIter&, TgIter&, uint32_t&, uint64_t, uint64_t, uint64_t)>;
+    auto tg = [st, prep](bool reset_state, TgBody body) {
+        return [st, prep, reset_state, body](X64CpuState& cpu, E& e) {
+            prep(e);
+            Build(e, *st);
+            const uint64_t self = e.Arg(0), ret = e.Arg(1), pfirst = e.Arg(2), plast = e.Arg(3), ios = e.Arg(4),
+                           pstate = e.Arg(5), tm = e.Arg(6), a7 = e.Arg(7), a8 = e.Arg(8);
+            if (U64(e, self) != st->vt_kind[TimeGetChar]) {
+                std::fprintf(stderr, "[x64 msvcp140] pending: time_get<char> facet 0x%llx with a guest vtable\n",
+                             static_cast<unsigned long long>(self));
+                return false;
+            }
+            TimeGet t(e, *st, self, ios);
+            TgIter first, last;
+            if (!t.Init() || !t.ReadIter(pfirst, first) || !t.ReadIter(plast, last)) return false;
+            uint32_t state = reset_state ? 0u : U32(e, pstate);
+            body(t, first, last, state, tm, a7, a8);
+            if (!t.ok) return false;
+            Ret(cpu, ret);
+            return e.WriteU32(pstate, state) && t.WriteIter(ret, first);
+        };
+    };
+    reg("?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z",
+        tg(true, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t fmt, uint64_t fmt_end) {
+            t.GetFormat(f, l, s, tm, fmt, fmt_end);
+        }));
+    reg("__macky_tg_do_get", tg(true, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t spec, uint64_t) {
+        t.DoGet(f, l, s, tm, static_cast<char>(spec & 0xFF));
+    }));
+    reg("__macky_tg_do_get_time", tg(false, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t, uint64_t) {
+        t.GetTime(f, l, s, tm);
+    }));
+    reg("__macky_tg_do_get_date", tg(false, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t, uint64_t) {
+        t.GetDate(f, l, s, tm);
+    }));
+    reg("__macky_tg_do_get_weekday", tg(false, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t, uint64_t) {
+        t.GetWeekday(f, l, s, tm);
+    }));
+    reg("__macky_tg_do_get_monthname", tg(false, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t, uint64_t) {
+        t.GetMonthname(f, l, s, tm);
+    }));
+    reg("__macky_tg_do_get_year", tg(false, [](TimeGet& t, TgIter& f, TgIter& l, uint32_t& s, uint64_t tm, uint64_t, uint64_t) {
+        t.GetYear(f, l, s, tm);
+    }));
+    reg("__macky_tg_do_date_order", [](X64CpuState& cpu, E& e) {
+        Ret(cpu, U32(e, e.Arg(0) + kTgDateorderOff));
+        return true;
+    });
 }
 
 } // namespace macky
