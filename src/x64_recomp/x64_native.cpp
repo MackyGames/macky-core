@@ -83,6 +83,7 @@ struct X64HybridExecutor::NativeModule {
     }
     NativeStats stats;
     bool profile = false;
+    uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
     std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
 
     ~NativeModule() {
@@ -214,6 +215,7 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
     }
     m->stats.functions = m->nfns;
     m->profile = std::getenv("MACKY_X64_NATIVE_PROFILE") != nullptr;
+    if (const char* from = std::getenv("MACKY_X64_NATIVE_PROFILE_FROM")) m->profile_from = std::strtoull(from, nullptr, 0);
     m->stats.entries = m->nentries;
     native_ = std::move(m);
     for (auto& t : threads_) t->native.reset(); // fn_ok points at the new table
@@ -256,11 +258,11 @@ void X64HybridExecutor::NativeFlush(X64State& s) {
 
 void X64HybridExecutor::NoteNativeStep(uint64_t rip) {
     ++native_->stats.step_hooks;
-    if (native_->profile) ++native_->step_rips[rip];
+    if (native_->profile && StepsExecuted() >= native_->profile_from) ++native_->step_rips[rip];
 }
 
 void X64HybridExecutor::NoteInterpStep(uint64_t rip) {
-    if (native_ && native_->profile) ++native_->interp_rips[rip];
+    if (native_ && native_->profile && StepsExecuted() >= native_->profile_from) ++native_->interp_rips[rip];
 }
 
 void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
@@ -282,6 +284,43 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
     };
     dump("step hooks", native_->step_rips);
     dump("interpreted", native_->interp_rips);
+    // Why each interpreted step was not native: where its address falls in the module.
+    const NativeModule& m = *native_;
+    auto fn_of = [&](uint64_t va) -> int {
+        if (va < m.base || va >= m.base + m.size) return -2;
+        const size_t p = static_cast<size_t>((va - m.base) / kPageSize);
+        if (p >= m.page_fns.size()) return -2;
+        for (uint32_t fi : m.page_fns[p])
+            if (va >= m.fns[fi].begin && va < m.fns[fi].end) return static_cast<int>(fi);
+        return -1;
+    };
+    uint64_t outside = 0, no_fn = 0, by_state[3] = {}, writable = 0;
+    std::unordered_map<int, uint64_t> per_fn;
+    for (const auto& [rip, c] : m.interp_rips) {
+        const int fi = fn_of(rip);
+        if (fi == -2) outside += c;
+        else if (fi == -1) no_fn += c;
+        else {
+            by_state[std::min<uint8_t>(m.state[static_cast<size_t>(fi)], 2)] += c;
+            if (m.AnyWritable(m.fns[fi].begin, m.fns[fi].end)) writable += c;
+            per_fn[fi] += c;
+        }
+    }
+    std::fprintf(out, "[x64_native] interpreted by cause: outside image %llu, in image but in no module function %llu, "
+                      "in unverified functions %llu (on writable pages %llu), in verified functions %llu, in disabled "
+                      "functions %llu\n",
+                 static_cast<unsigned long long>(outside), static_cast<unsigned long long>(no_fn),
+                 static_cast<unsigned long long>(by_state[0]), static_cast<unsigned long long>(writable),
+                 static_cast<unsigned long long>(by_state[1]), static_cast<unsigned long long>(by_state[2]));
+    std::vector<std::pair<int, uint64_t>> fv(per_fn.begin(), per_fn.end());
+    std::sort(fv.begin(), fv.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (size_t i = 0; i < fv.size() && i < n; ++i) {
+        const X64ModuleFunction& f = m.fns[static_cast<size_t>(fv[i].first)];
+        std::fprintf(out, "  fn %#llx..%#llx %12llu interpreted, state %u%s\n", static_cast<unsigned long long>(f.begin),
+                     static_cast<unsigned long long>(f.end), static_cast<unsigned long long>(fv[i].second),
+                     static_cast<unsigned>(m.state[static_cast<size_t>(fv[i].first)]),
+                     m.AnyWritable(f.begin, f.end) ? ", writable page" : "");
+    }
 }
 
 std::vector<std::pair<uint64_t, uint64_t>> X64HybridExecutor::NativeDisabledFunctions() const {
