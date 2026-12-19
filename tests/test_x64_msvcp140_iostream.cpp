@@ -198,6 +198,33 @@ int main() {
     assert(t.vcall(kSb0, 5, {kSb0}) == 0);                                                  // showmanyc
     assert(static_cast<uint32_t>(t.vcall(kSb0, 6, {kSb0})) == 0xFFFFFFFFu);                 // underflow
     assert(static_cast<uint32_t>(t.vcall(kSb0, 7, {kSb0})) == 0xFFFFFFFFu);                 // uflow -> eof
+
+    // Protected inline helpers (setp / setg, _Pninc, _Gninc, _Gnpreinc, _Gndec, pbump / gbump, *ptr, _Pnavail / _Gnavail).
+    {
+        const uint64_t sbh = kData + 0x6000, area = kData + 0x6100;
+        t.call("??0?$basic_streambuf@" + kCt + "@std@@IEAA@XZ", {sbh});
+        t.call(Sb(kCt, "setp", "IEAAXPEAD0@Z"), {sbh, area, area + 8});
+        assert(t.call(Sb(kCt, "pbase", "IEBAPEADXZ"), {sbh}) == area && t.call(Sb(kCt, "epptr", "IEBAPEADXZ"), {sbh}) == area + 8);
+        assert(t.call(Sb(kCt, "_Pnavail", "IEBA_JXZ"), {sbh}) == 8);
+        assert(t.call(Sb(kCt, "_Pninc", "IEAAPEADXZ"), {sbh}) == area && t.call(Sb(kCt, "pptr", "IEBAPEADXZ"), {sbh}) == area + 1);
+        assert(t.call(Sb(kCt, "_Pnavail", "IEBA_JXZ"), {sbh}) == 7);
+        t.call(Sb(kCt, "pbump", "IEAAXH@Z"), {sbh, 3});
+        assert(t.call(Sb(kCt, "pptr", "IEBAPEADXZ"), {sbh}) == area + 4 && t.call(Sb(kCt, "_Pnavail", "IEBA_JXZ"), {sbh}) == 4);
+        t.call(Sb(kCt, "setg", "IEAAXPEAD00@Z"), {sbh, area, area + 2, area + 6});
+        assert(t.call(Sb(kCt, "eback", "IEBAPEADXZ"), {sbh}) == area && t.call(Sb(kCt, "egptr", "IEBAPEADXZ"), {sbh}) == area + 6);
+        assert(t.call(Sb(kCt, "_Gnavail", "IEBA_JXZ"), {sbh}) == 4);
+        assert(t.call(Sb(kCt, "_Gninc", "IEAAPEADXZ"), {sbh}) == area + 2 && t.call(Sb(kCt, "gptr", "IEBAPEADXZ"), {sbh}) == area + 3);
+        assert(t.call(Sb(kCt, "_Gnpreinc", "IEAAPEADXZ"), {sbh}) == area + 4 && t.call(Sb(kCt, "_Gnavail", "IEBA_JXZ"), {sbh}) == 2);
+        assert(t.call(Sb(kCt, "_Gndec", "IEAAPEADXZ"), {sbh}) == area + 3 && t.call(Sb(kCt, "_Gnavail", "IEBA_JXZ"), {sbh}) == 3);
+        t.call(Sb(kCt, "gbump", "IEAAXH@Z"), {sbh, 2});
+        assert(t.call(Sb(kCt, "gptr", "IEBAPEADXZ"), {sbh}) == area + 5 && t.call(Sb(kCt, "_Gnavail", "IEBA_JXZ"), {sbh}) == 1);
+        // wchar_t: counts are in elements
+        const uint64_t sbw = kData + 0x6200;
+        t.call("??0?$basic_streambuf@" + kCtW + "@std@@IEAA@XZ", {sbw});
+        t.call(Sb(kCtW, "setp", "IEAAXPEA_W00@Z"), {sbw, area, area + 4, area + 20});
+        assert(t.call(Sb(kCtW, "_Pnavail", "IEBA_JXZ"), {sbw}) == 8);
+        assert(t.call(Sb(kCtW, "_Pninc", "IEAAPEA_WXZ"), {sbw}) == area + 4 && t.call(Sb(kCtW, "pptr", "IEBAPEA_WXZ"), {sbw}) == area + 6);
+    }
     assert(t.vcall(kSb0, 12, {kSb0, kBuf, 16}) == kSb0);                                    // setbuf returns this
     assert(t.vcall(kSb0, 13, {kSb0}) == 0);                                                 // sync
     t.vcall(kSb0, 10, {kSb0, kRet, 0, 1, 2});                                               // seekoff -> pos_type(-1)

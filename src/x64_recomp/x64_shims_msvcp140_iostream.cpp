@@ -784,6 +784,75 @@ void RegisterX64Msvcp140IostreamShims(X64HybridExecutor& ex) {
             return e.WriteU64(t + IO::kSbIGfirst, gf) && e.WriteU64(t + IO::kSbIGnext, gn) && e.WriteU64(t + IO::kSbIGcount, gc) &&
                    e.WriteU64(t + IO::kSbIPfirst, pf) && e.WriteU64(t + IO::kSbIPnext, pn) && e.WriteU64(t + IO::kSbIPcount, pc);
         });
+        // Protected inline helpers msvcp140 exports (a guest streambuf's overflow / underflow calls them). They work through the
+        // indirect pointers: *_IGnext / *_IGcount (get area) and *_IPnext / *_IPcount (put area), counts in elements.
+        {
+            const std::string pt = "PEA" + T;
+            auto ind = [](E& e, uint64_t sb, uint64_t off) { return U64(e, sb + off); };
+            // _Gninc (post-increment), _Gnpreinc, _Gndec; _Pninc.
+            auto step = [w, ind](uint64_t next_off, uint64_t count_off, int delta, bool pre) {
+                return [=](R& cpu, E& e) {
+                    const uint64_t sb = e.Arg(0), pn = ind(e, sb, next_off), pc = ind(e, sb, count_off);
+                    const uint64_t p = U64(e, pn), np = p + static_cast<int64_t>(delta) * w;
+                    e.WriteU32(pc, static_cast<uint32_t>(I32(e, pc) - delta));
+                    e.WriteU64(pn, np);
+                    Ret(cpu, pre ? np : p);
+                    return true;
+                };
+            };
+            reg(d.Sb("_Gninc", "IEAA" + pt + "XZ"), step(IO::kSbIGnext, IO::kSbIGcount, 1, false));
+            reg(d.Sb("_Gnpreinc", "IEAA" + pt + "XZ"), step(IO::kSbIGnext, IO::kSbIGcount, 1, true));
+            reg(d.Sb("_Gndec", "IEAA" + pt + "XZ"), step(IO::kSbIGnext, IO::kSbIGcount, -1, true));
+            reg(d.Sb("_Pninc", "IEAA" + pt + "XZ"), step(IO::kSbIPnext, IO::kSbIPcount, 1, false));
+            auto avail = [ind](uint64_t next_off, uint64_t count_off) {
+                return [=](R& cpu, E& e) {
+                    const uint64_t sb = e.Arg(0);
+                    Ret(cpu, U64(e, ind(e, sb, next_off)) ? static_cast<uint64_t>(static_cast<int64_t>(I32(e, ind(e, sb, count_off)))) : 0);
+                    return true;
+                };
+            };
+            reg(d.Sb("_Gnavail", "IEBA_JXZ"), avail(IO::kSbIGnext, IO::kSbIGcount));
+            reg(d.Sb("_Pnavail", "IEBA_JXZ"), avail(IO::kSbIPnext, IO::kSbIPcount));
+            auto bump = [w, ind](uint64_t next_off, uint64_t count_off) {
+                return [=](R&, E& e) {
+                    const uint64_t sb = e.Arg(0), pn = ind(e, sb, next_off), pc = ind(e, sb, count_off);
+                    const int32_t off = static_cast<int32_t>(e.Arg(1));
+                    e.WriteU32(pc, static_cast<uint32_t>(I32(e, pc) - off));
+                    e.WriteU64(pn, U64(e, pn) + static_cast<int64_t>(off) * w);
+                    return true;
+                };
+            };
+            reg(d.Sb("gbump", "IEAAXH@Z"), bump(IO::kSbIGnext, IO::kSbIGcount));
+            reg(d.Sb("pbump", "IEAAXH@Z"), bump(IO::kSbIPnext, IO::kSbIPcount));
+            // eback / gptr / egptr, pbase / pptr / epptr
+            auto ptr = [w, ind](uint64_t base_off, uint64_t count_off) {
+                return [=](R& cpu, E& e) {
+                    const uint64_t sb = e.Arg(0);
+                    uint64_t p = U64(e, ind(e, sb, base_off));
+                    if (count_off) p += static_cast<int64_t>(I32(e, ind(e, sb, count_off))) * w;
+                    Ret(cpu, p);
+                    return true;
+                };
+            };
+            reg(d.Sb("eback", "IEBA" + pt + "XZ"), ptr(IO::kSbIGfirst, 0));
+            reg(d.Sb("gptr", "IEBA" + pt + "XZ"), ptr(IO::kSbIGnext, 0));
+            reg(d.Sb("egptr", "IEBA" + pt + "XZ"), ptr(IO::kSbIGnext, IO::kSbIGcount));
+            reg(d.Sb("pbase", "IEBA" + pt + "XZ"), ptr(IO::kSbIPfirst, 0));
+            reg(d.Sb("pptr", "IEBA" + pt + "XZ"), ptr(IO::kSbIPnext, 0));
+            reg(d.Sb("epptr", "IEBA" + pt + "XZ"), ptr(IO::kSbIPnext, IO::kSbIPcount));
+            auto set3 = [w, ind](uint64_t first_off, uint64_t next_off, uint64_t count_off, bool two) {
+                return [=](R&, E& e) {
+                    const uint64_t sb = e.Arg(0), first = e.Arg(1), next = two ? e.Arg(1) : e.Arg(2), last = two ? e.Arg(2) : e.Arg(3);
+                    e.WriteU64(ind(e, sb, first_off), first);
+                    e.WriteU64(ind(e, sb, next_off), next);
+                    e.WriteU32(ind(e, sb, count_off), static_cast<uint32_t>(static_cast<int64_t>(last - next) / w));
+                    return true;
+                };
+            };
+            reg(d.Sb("setg", "IEAAX" + pt + "00@Z"), set3(IO::kSbIGfirst, IO::kSbIGnext, IO::kSbIGcount, false));
+            reg(d.Sb("setp", "IEAAX" + pt + "00@Z"), set3(IO::kSbIPfirst, IO::kSbIPnext, IO::kSbIPcount, false));
+            reg(d.Sb("setp", "IEAAX" + pt + "0@Z"), set3(IO::kSbIPfirst, IO::kSbIPnext, IO::kSbIPcount, true));
+        }
         reg(sn.getloc, [](R& cpu, E& e) {
             const uint64_t t = e.Arg(0), ret = e.Arg(1);
             uint64_t cell = 0;
