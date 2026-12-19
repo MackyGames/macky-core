@@ -1982,6 +1982,8 @@ GpuComputePipeline* FillPipeline(GpuCompiler& c, uint32_t index, const char* ent
 
 bool IsIntegerFormat(GpuFormat f) {
     return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint;
+}
+
 // metal_irconverter_runtime.h (MSC 4.0.3) structures and helpers, rebuilt here so the gpu core does
 // not depend on the converter: IRRuntimeDrawInfo, IRRuntimePrimitiveTypeVertexCount / Overlap,
 // IRRuntimeCalculateDrawInfoForGSEmulation / ForGSTSEmulation and the threadgroup counts.
@@ -2106,6 +2108,8 @@ bool GpuCommandList::FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice
     L.ctable_set = false;
     L.encoder_compute = nullptr;
     return true;
+}
+
 void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
     Impl& L = *impl_;
     assert(L.render && L.pipeline && L.pipeline->mesh);
