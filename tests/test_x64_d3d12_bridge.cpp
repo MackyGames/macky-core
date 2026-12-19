@@ -8,6 +8,7 @@
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
 #include <array>
 #include <cassert>
@@ -1440,6 +1441,141 @@ void TestDxgiSurface() {
               << cur_w << "x" << cur_h << std::endl;
 }
 
+// IDXGIFactory::MakeWindowAssociation / GetWindowAssociation and DXGI's Alt+Enter, after Wine's
+// test_window_association (dxgi/tests/dxgi.c:7200-7350, which passes on Windows): flags above
+// DXGI_MWA_VALID are refused, GetWindowAssociation always hands back NULL, and a posted
+// WM_SYSKEYDOWN(VK_RETURN, Alt) for the swap chain's window toggles its full screen state unless
+// the swap chain's own factory associated that window with NO_WINDOW_CHANGES or NO_ALT_ENTER.
+void TestWindowAssociation() {
+    struct { int MakeWindowAssociation = 8, GetWindowAssociation = 9; } const mwa;   // IDXGIFactory slots
+    constexpr uint32_t NO_WINDOW_CHANGES = 1, NO_ALT_ENTER = 2, NO_PRINT_SCREEN = 4, VALID = 7;
+    constexpr uint32_t WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, VK_RETURN = 0x0D;
+    Guest g;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory), out}) == S_OK);
+    const uint64_t factory2 = g.R64(out);
+    assert(factory2 && factory2 != factory);
+
+    // Two top-level windows whose procedure is DefWindowProcW itself.
+    std::vector<uint8_t> wc(80, 0);
+    const uint32_t cb = 80;
+    std::memcpy(wc.data(), &cb, 4);
+    const uint64_t def = g.ex.AddImportTrampoline("user32.dll", "DefWindowProcW");
+    std::memcpy(wc.data() + 8, &def, 8);
+    const char16_t cls[] = u"MwaTest";
+    const uint64_t cls_va = g.Put(cls, sizeof(cls));
+    std::memcpy(wc.data() + 64, &cls_va, 8);
+    assert(g.Export("user32.dll", "RegisterClassExW", {g.Put(wc.data(), wc.size())}) != 0);
+    auto create = [&]() {
+        return g.Export("user32.dll", "CreateWindowExW", {0, cls_va, 0, 0x00CF0000u, 0, 0, 400, 200, 0, 0, 0, 0});
+    };
+    const uint64_t hwnd = create(), hwnd2 = create();
+    assert(hwnd && hwnd2 && hwnd != hwnd2);
+    const uint64_t got = g.Alloc(8);
+
+    assert(g.Hr(factory, mwa.GetWindowAssociation, {0}) == DXGI_ERROR_INVALID_CALL);
+    for (uint32_t i = 0; i <= VALID; ++i) {
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {0, i}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, i}) == S_OK);
+        g.ex.WriteU64(got, 0xdeadbeef);
+        assert(g.Hr(factory, mwa.GetWindowAssociation, {got}) == S_OK && g.R64(got) == 0);
+    }
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, VALID + 1}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, 0x80000000u}) == DXGI_ERROR_INVALID_CALL);
+
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: Alt+Enter tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    const uint32_t dhr = static_cast<uint32_t>(g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}));
+    if (dhr == DXGI_ERROR_UNSUPPORTED) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: Alt+Enter tests skipped" << std::endl;
+        return;
+    }
+    assert(dhr == S_OK);
+    const uint64_t dev = g.R64(out);
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+
+    // The host window: every transition reaches HostWindowHooks::set_fullscreen with the top-level window.
+    std::vector<std::pair<uint64_t, bool>> host_calls;
+    macky::win32wnd::HostWindowHooks hooks;
+    hooks.set_fullscreen = [&host_calls](uint64_t h, bool on) { host_calls.emplace_back(h, on); };
+    macky::X64WindowingOf(g.ex)->SetHost(hooks);
+
+    const uint32_t sc_desc[12] = {64, 64, 87, 0, 1, 0, 0x20, 2, 0, 4, 0, 0};
+    assert(g.Hr(factory, slot::CreateSwapChainForHwnd, {queue, hwnd, g.Put(sc_desc, 48), 0, 0, out}) == S_OK);
+    const uint64_t sc = g.R64(out);
+    const uint64_t fs = g.Alloc(4), msg = g.Alloc(48);
+    auto fullscreen = [&]() {
+        assert(g.Hr(sc, slot2::GetFullscreenState, {fs, out}) == S_OK);
+        const bool on = g.R32(fs) != 0;
+        assert(on == (g.R64(out) != 0));   // the output only while full screen
+        if (g.R64(out)) assert(g.Release(g.R64(out)) == 0);
+        return on;
+    };
+    // Posts the key to the window and pumps the queue (PeekMessageW PM_REMOVE until it is empty).
+    const uint64_t alt_enter_lp = (0x1Cull << 16) | 0x20000001u;
+    auto post_and_pump = [&](uint32_t message, uint64_t lp) {
+        assert(g.Export("user32.dll", "PostMessageW", {hwnd, message, VK_RETURN, lp}) == 1);
+        int n = 0;
+        while (g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 1}) != 0) {
+            if (g.R32(msg + 8) == message) ++n;   // the game still gets the key
+        }
+        assert(n == 1);
+    };
+
+    assert(g.Hr(sc, slot2::SetFullscreenState, {1, 0}) == S_OK && fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    assert(host_calls.size() == 2 && host_calls[0] == std::make_pair(hwnd, true) && host_calls[1] == std::make_pair(hwnd, false));
+
+    struct Case { uint32_t flag; bool expect_fullscreen; };
+    const Case cases[] = {{0, true}, {0, false}, {NO_WINDOW_CHANGES, false}, {NO_WINDOW_CHANGES, false},
+                          {NO_ALT_ENTER, false}, {NO_ALT_ENTER, false}, {NO_PRINT_SCREEN, true}, {NO_PRINT_SCREEN, false},
+                          {0, true}, {0, false}};
+    for (const Case& t : cases) {
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd2, ~t.flag & VALID}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {t.flag ? hwnd : 0, t.flag}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd2, ~t.flag & VALID}) == S_OK);   // does not override
+        assert(g.Hr(factory2, mwa.MakeWindowAssociation, {hwnd, ~t.flag & VALID}) == S_OK);   // other factory: no effect
+        post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+        assert(fullscreen() == t.expect_fullscreen);
+    }
+    assert(!fullscreen());
+    // Not Alt+Enter: Enter without the Alt context bit, or as a WM_KEYDOWN.
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp & ~0x20000000ull);
+    post_and_pump(WM_KEYDOWN, alt_enter_lp);
+    assert(!fullscreen());
+    // PeekMessage(PM_NOREMOVE) does not report it; taking it off the queue toggles once.
+    assert(g.Export("user32.dll", "PostMessageW", {hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter_lp}) == 1);
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 0}) == 1 && !fullscreen());
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 0}) == 1 && !fullscreen());
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 1}) == 1 && fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    // A NULL window drops this factory's associations: Alt+Enter toggles again.
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, NO_ALT_ENTER}) == S_OK);
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+    assert(!fullscreen());
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {0, 0}) == S_OK);
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+    assert(fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    for (const auto& c : host_calls) assert(c.first == hwnd);
+
+    assert(g.Release(sc) == 0);
+    assert(g.Release(queue) == 0);
+    assert(g.Release(dev) == 0);
+    assert(g.Release(adapter) == 0);
+    assert(g.Release(factory) == 0);
+    assert(g.Release(factory2) == 0);
+    assert(g.bridge->LiveObjects() == 0);
+    std::cout << "[x64_d3d12_bridge] window association + Alt+Enter OK (" << host_calls.size() << " host transitions)"
+              << std::endl;
+}
+
 // AoM's driver check: LoadLibrary("gdi32.dll") (an import of the exe, so the module is loaded),
 // GetProcAddress of D3DKMTEnumAdapters3 / 2 and D3DKMTQueryAdapterInfo, EnumAdapters3 first;
 // LoadLibrary("Setupapi.dll") must fail so the game takes its other path.
@@ -1748,6 +1884,7 @@ int main() {
     TestRootBindingBridge();
     TestAomCreateDevice();
     TestDxgiSurface();
+    TestWindowAssociation();
     TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();

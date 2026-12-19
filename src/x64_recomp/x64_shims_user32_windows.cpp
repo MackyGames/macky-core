@@ -70,6 +70,29 @@ bool X64Windowing::ThreadsRunConcurrently() {
     return concurrent_;
 }
 
+uint64_t X64Windowing::AddGetMessageHook(GetMessageHook hook) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const uint64_t id = next_msg_hook_++;
+    msg_hooks_.emplace_back(id, std::move(hook));
+    return id;
+}
+
+void X64Windowing::RemoveGetMessageHook(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    msg_hooks_.erase(std::remove_if(msg_hooks_.begin(), msg_hooks_.end(), [id](const auto& h) { return h.first == id; }),
+                     msg_hooks_.end());
+}
+
+void X64Windowing::RunGetMessageHooks(X64HybridExecutor& e, uint32_t tid, const Message& m) {
+    std::vector<GetMessageHook> hooks;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (msg_hooks_.empty()) return;
+        for (const auto& h : msg_hooks_) hooks.push_back(h.second);
+    }
+    for (const auto& h : hooks) h(e, tid, m);   // outside the lock: a hook may add or remove hooks
+}
+
 namespace {
 
 std::mutex g_of_mu;
@@ -1241,11 +1264,12 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         ProcessSent(c);
         if (c.failed) return false;
         Message m;
-        if (!Next(c, FilterArg(A(c, 1)), static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)),
-                  (A(c, 4) & PM_REMOVE) != 0, m)) {
+        const bool remove = (A(c, 4) & PM_REMOVE) != 0;
+        if (!Next(c, FilterArg(A(c, 1)), static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), remove, m)) {
             Ret(c.cpu, 0);
             return true;
         }
+        if (remove) c.s.w->RunGetMessageHooks(c.e, c.tid, m);
         WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
         Ret(c.cpu, 1);
         return true;
@@ -1266,6 +1290,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             if (c.failed) return false;
             Message m;
             if (Next(c, filter, static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), true, m)) {
+                c.s.w->RunGetMessageHooks(c.e, c.tid, m);
                 WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
                 Ret(c.cpu, m.message == WM_QUIT ? 0 : 1);
                 return true;

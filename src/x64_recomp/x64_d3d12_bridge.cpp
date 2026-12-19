@@ -17,6 +17,7 @@
 #include "macky/dev_console.hpp"
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -220,6 +221,9 @@ struct Obj {
     // DXGI
     std::unique_ptr<DxgiFactory> factory;
     uint32_t factory_flags = 0;
+    // IDXGIFactory::MakeWindowAssociation: DXGI_MWA_* flags per window of this factory (a window
+    // never associated keeps DXGI's default, 0: Alt+Enter toggles its swap chain).
+    std::map<uint64_t, uint32_t> mwa;
     std::unique_ptr<DxgiAdapter> adapter;
     std::unique_ptr<DxgiSwapChain> swap;
     uint64_t hwnd = 0;
@@ -593,6 +597,13 @@ private:
     void RegisterKmtExports();
     // IDXGIOutput of output `index` (one more reference on `adapter`, its parent), or nullptr.
     Obj* NewOutput(uint64_t adapter, uint32_t index);
+    // Full screen state of a swap chain: SetFullscreenState and DXGI's Alt+Enter take this path.
+    void SetFullscreen(Obj* s, bool on);
+    // DXGI's message hook (Alt+Enter on a swap chain's window), installed on the USER32 model
+    // once a swap chain or a window association exists.
+    void EnsureMessageHook();
+    void OnGuestMessage(const win32wnd::Message& m);
+    std::weak_ptr<X64Windowing> hooked_windowing_;
     // Wide string in guest memory (caller frees with ex_.HeapFree).
     uint64_t GuestWide(const std::string& s);
 };
@@ -1020,8 +1031,33 @@ Impl Bridge::FactoryImpl() {
         W32(e.Arg(2), 1);
         return kOk;
     };
-    m["MakeWindowAssociation"] = [this](X64HybridExecutor&) -> uint64_t {
-        Pending("IDXGIFactory::MakeWindowAssociation (Alt+Enter / PrintScreen handling not modelled)", kOk);
+    // MakeWindowAssociation(WindowHandle, Flags), as Windows answers it (Wine dxgi/factory.c:171-191
+    // and its tests test_window_association, dxgi/tests/dxgi.c:7200, which pass on Windows):
+    // flags above DXGI_MWA_VALID (7) -> DXGI_ERROR_INVALID_CALL; a NULL window drops every
+    // association of this factory; otherwise the window's flags are replaced. The association is
+    // per factory: only the swap chain's own factory decides for its window (OnGuestMessage).
+    //  - DXGI_MWA_NO_WINDOW_CHANGES (1) / DXGI_MWA_NO_ALT_ENTER (2): Alt+Enter on the window is left
+    //    to the game.
+    //  - DXGI_MWA_NO_PRINT_SCREEN (4): kept, nothing to do on a Mac. Windows' DXGI only stops
+    //    its own PrintScreen capture of an exclusive-mode output; macOS has no PrintScreen key
+    //    (Cmd+Shift+3/4/5 are the system's and never reach the game) and there is no exclusive mode.
+    m["MakeWindowAssociation"] = [this](X64HybridExecutor& e) -> uint64_t {
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(2));
+        if (flags > 7u) return kDxgiInvalidCall;
+        Obj* f = Get(e.Arg(0), Kind::Factory);
+        if (!f) return kInvalidArg;
+        if (!e.Arg(1)) f->mwa.clear();
+        else f->mwa[e.Arg(1)] = flags;
+        EnsureMessageHook();
+        return kOk;
+    };
+    // GetWindowAssociation(pWindowHandle): NULL pointer -> DXGI_ERROR_INVALID_CALL; otherwise S_OK
+    // and a NULL window, even right after MakeWindowAssociation: what Windows returns (the Wine
+    // tests above check it there, dxgi/tests/dxgi.c:7283-7289; dxgi/factory.c:193-203).
+    m["GetWindowAssociation"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (!Get(e.Arg(0), Kind::Factory)) return kInvalidArg;
+        if (!e.Arg(1)) return kDxgiInvalidCall;
+        W64(e.Arg(1), 0);
         return kOk;
     };
     // CreateSwapChainForHwnd(pDevice = the D3D12 command queue, hWnd, pDesc, pFullscreenDesc,
@@ -1078,6 +1114,7 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     o->swap_factory = factory;
     Hold(o, queue);
     Hold(o, factory);
+    EnsureMessageHook();   // DXGI watches every swap chain's window for Alt+Enter by default
     // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: the latency semaphore, count = latency 1
     // (Wine dxgi/swapchain.c:3431-3435), through the kernel32 shim so the game can wait on it.
     if (d.Flags & dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
@@ -1091,6 +1128,57 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     }
     W64(pp, o->va);
     return kOk;
+}
+
+void Bridge::SetFullscreen(Obj* s, bool on) {
+    if (s->fullscreen == on) return;
+    s->fullscreen = on;
+    std::shared_ptr<X64Windowing> w = X64WindowingOf(ex_);
+    const win32wnd::HostWindowHooks hooks = w ? w->windows.Hooks() : win32wnd::HostWindowHooks{};
+    if (hooks.set_fullscreen) {
+        const uint64_t top = w->windows.TopLevelOf(s->hwnd);
+        hooks.set_fullscreen(top ? top : s->hwnd, on);
+    } else {
+        Pending("IDXGISwapChain fullscreen transition: no host window hook (state kept, window unchanged)", kOk);
+    }
+    // Windows' DXGI also restyles and resizes the window to the output (WM_WINDOWPOSCHANGED,
+    // WM_SIZE, WM_MOVE reach the game, which then calls ResizeBuffers). The guest window model
+    // has no host -> guest resize path yet, so the game keeps its size and the presenter fits
+    // the back buffer to the window.
+    Pending("IDXGISwapChain fullscreen transition: WM_SIZE / WM_WINDOWPOSCHANGED to the game window not modelled", kOk);
+}
+
+void Bridge::EnsureMessageHook() {
+    std::shared_ptr<X64Windowing> w = X64WindowingOf(ex_);
+    if (!w || hooked_windowing_.lock() == w) return;
+    std::weak_ptr<Bridge> weak = self_;
+    w->AddGetMessageHook([weak](X64HybridExecutor&, uint32_t, const win32wnd::Message& m) {
+        if (auto b = weak.lock()) b->OnGuestMessage(m);
+    });
+    hooked_windowing_ = w;
+}
+
+// Alt+Enter, as DXGI's message hook handles it (Wine wined3d_main.c:691-737, the reimplementation
+// whose results the Windows-run tests in dxgi/tests/dxgi.c:7294-7350 check): a WM_SYSKEYDOWN of
+// VK_RETURN with the Alt context bit (KF_ALTDOWN << 16) for a swap chain's own window toggles
+// that swap chain's full screen state, unless the swap chain's factory associated the window with
+// DXGI_MWA_NO_WINDOW_CHANGES or DXGI_MWA_NO_ALT_ENTER. Associations of other factories or other
+// windows do not count. The game still gets the message (a WH_GETMESSAGE hook cannot eat it).
+void Bridge::OnGuestMessage(const win32wnd::Message& m) {
+    constexpr uint32_t kVkReturn = 0x0D, kContextAlt = 1u << 29, kNoWindowChanges = 1, kNoAltEnter = 2;
+    if (m.message != win32wnd::WM_SYSKEYDOWN || static_cast<uint32_t>(m.wparam) != kVkReturn || !(m.lparam & kContextAlt))
+        return;
+    Obj* target = nullptr;   // the oldest swap chain of the window (lowest address: a stable order)
+    for (const auto& kv : objs_) {
+        Obj* s = kv.second.get();
+        if (s->kind != Kind::SwapChain || s->hwnd != m.hwnd || s->refs == 0) continue;
+        if (Obj* f = Get(s->swap_factory, Kind::Factory)) {
+            auto it = f->mwa.find(m.hwnd);
+            if (it != f->mwa.end() && (it->second & (kNoWindowChanges | kNoAltEnter))) continue;
+        }
+        if (!target || s->va < target->va) target = s;
+    }
+    if (target) SetFullscreen(target, !target->fullscreen);
 }
 
 Impl Bridge::AdapterImpl() {
@@ -1337,14 +1425,13 @@ Impl Bridge::SwapChainImpl() {
         W64(e.Arg(1), s->hwnd);
         return kOk;
     };
-    // SetFullscreenState(Fullscreen, pTarget): remembered and reported back, nothing else. The
-    // Mac's display mode never changes; the window stays as the host made it (a fullscreen
-    // window is the host's business, not exclusive mode).
+    // SetFullscreenState(Fullscreen, pTarget): remembered and reported back, and handed to the
+    // host window (SetFullscreen). The Mac's display mode never changes (no exclusive mode).
     m["SetFullscreenState"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
         if (e.Arg(2) && !Get(e.Arg(2), Kind::Output)) return kInvalidArg;
-        s->fullscreen = static_cast<uint32_t>(e.Arg(1)) != 0;
+        SetFullscreen(s, static_cast<uint32_t>(e.Arg(1)) != 0);
         return kOk;
     };
     // GetFullscreenState(pFullscreen, ppTarget): ppTarget gets the main output while "fullscreen".
