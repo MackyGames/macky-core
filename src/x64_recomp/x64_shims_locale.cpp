@@ -2563,6 +2563,86 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
         Ret(cpu, nls::IsValidCodePage(static_cast<uint32_t>(e.Arg(0))) ? 1 : 0);
         return true;
     });
+    // BOOL GetCPInfo(UINT cp, LPCPINFO): CPINFO { UINT MaxCharSize; BYTE DefaultChar[2]; BYTE LeadByte[12]; } (20 bytes
+    // with padding). CP_ACP / CP_OEMCP / CP_THREAD_ACP resolve to the user's pages; DefaultChar is '?' for every page; the
+    // lead-byte ranges of the DBCS pages are Windows' (pairs, ended by 0 0). Unknown page: FALSE, ERROR_INVALID_PARAMETER.
+    // The static CRT of fmod.dll / bink2w64.dll / BugSplat64.dll fills its mbctype tables with it (AoM Retold).
+    reg("GetCPInfo", [resolve_cp](X64CpuState& cpu, E& e) {
+        const uint32_t cp = resolve_cp(static_cast<uint32_t>(e.Arg(0)));
+        const uint64_t out = e.Arg(1);
+        if (!out || !(nls::IsValidCodePage(cp) || cp == kCpUtf7)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        uint8_t info[20] = {};
+        const uint32_t max = cp == kCpUtf7 ? 5u : static_cast<uint32_t>(MbCurMax(cp));
+        std::memcpy(info, &max, 4);
+        info[4] = '?';
+        static const struct { uint32_t cp; uint8_t ranges[12]; } kLead[] = {
+            {932, {0x81, 0x9F, 0xE0, 0xFC}},
+            {936, {0x81, 0xFE}},
+            {949, {0x81, 0xFE}},
+            {950, {0x81, 0xFE}},
+            {1361, {0x84, 0xD3, 0xD8, 0xDE, 0xE0, 0xF9}},
+        };
+        for (const auto& l : kLead)
+            if (l.cp == cp) std::memcpy(info + 6, l.ranges, 12);
+        if (!e.WriteMem(out, info, sizeof(info))) { SetLastError(e, 998); Ret(cpu, 0); return true; } // ERROR_NOACCESS
+        Ret(cpu, 1);
+        return true;
+    });
+    // int LCMapString{W,A}(LCID, flags, src, cchSrc, dst, cchDst) / LCMapStringEx(name, flags, src, cchSrc, dst, cchDst,
+    // version, reserved, sortHandle): the same mappings and sort keys as the 32-bit shim (nls::LcMapText / nls::SortKey).
+    // cchDst == 0 returns the size needed; cchSrc == -1 maps the NUL too. The A form converts through the locale's ACP.
+    auto lcmap = [st, read_src](bool wide, bool ex) {
+        return [st, read_src, wide, ex](X64CpuState& cpu, E& e) {
+            const Row* r = ex ? RowFromName(*st, e, e.Arg(0)) : RowFromLcid(*st, static_cast<uint32_t>(e.Arg(0)));
+            const uint32_t flags = static_cast<uint32_t>(e.Arg(1));
+            const uint64_t src = e.Arg(2), dst = e.Arg(4);
+            const int32_t cch = static_cast<int32_t>(e.Arg(3)), cap = static_cast<int32_t>(e.Arg(5));
+            auto fail = [&](uint32_t err) { SetLastError(e, err); Ret(cpu, 0); return true; };
+            if (!r || !src || cch == 0 || cch < -1 || cap < 0 || (cap > 0 && !dst)) return fail(kErrorInvalidParameter);
+            if (const uint32_t ferr = nls::LcMapFlagsError(flags)) return fail(ferr);
+            std::vector<uint8_t> raw;
+            if (!read_src(e, src, cch, wide ? 2 : 1, raw)) return fail(kErrorInvalidParameter);
+            std::u16string s;
+            if (wide) {
+                s.resize(raw.size() / 2);
+                std::memcpy(s.data(), raw.data(), s.size() * 2);
+            } else if (uint32_t err = NlsMbToWide(r->acp, 0, std::string(raw.begin(), raw.end()), s)) {
+                return fail(err);
+            }
+            const bool had_nul = cch == -1 && !s.empty();
+            if (had_nul) s.pop_back();
+            std::vector<uint8_t> bytes;
+            size_t units = 0, unit = 1;
+            if (flags & 0x400u) { // LCMAP_SORTKEY: bytes in both forms, NUL-terminated by the key itself
+                bytes = nls::SortKey(r->lcid, flags, s);
+                if (bytes.empty()) return fail(kErrorInvalidParameter);
+                units = bytes.size();
+            } else {
+                std::u16string m = nls::LcMapText(flags, s);
+                if (had_nul) m.push_back(u'\0');
+                if (wide) {
+                    unit = 2;
+                    units = m.size();
+                    bytes.resize(m.size() * 2);
+                    std::memcpy(bytes.data(), m.data(), bytes.size());
+                } else {
+                    std::string mb;
+                    bool used = false;
+                    if (uint32_t err = NlsWideToMb(r->acp, 0, m, nullptr, &used, mb)) return fail(err);
+                    bytes.assign(mb.begin(), mb.end());
+                    units = bytes.size();
+                }
+            }
+            if (cap == 0) { Ret(cpu, units); return true; }
+            if (static_cast<size_t>(cap) < units) return fail(kErrorInsufficientBuffer);
+            e.WriteMem(dst, bytes.data(), units * unit);
+            Ret(cpu, units);
+            return true;
+        };
+    };
+    reg("LCMapStringW", lcmap(true, false));
+    reg("LCMapStringA", lcmap(false, false));
+    reg("LCMapStringEx", lcmap(true, true));
     reg("IsValidLocaleName", [st](X64CpuState& cpu, E& e) {
         const std::string n = U16ToUtf8(ReadW(e, e.Arg(0), 85));
         Ret(cpu, e.Arg(0) && FindByName(n) ? 1 : 0);

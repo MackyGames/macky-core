@@ -310,6 +310,39 @@ void RegisterX64Oleaut32Shims(X64HybridExecutor& ex) {
     // void VariantInit(VARIANTARG*): vt = VT_EMPTY, nothing else touched; NULL is ignored.
     reg("VariantInit", kOrdVariantInit, [](X64CpuState&, X64HybridExecutor& e) { if (e.Arg(0)) SetVt(e, e.Arg(0), kVtEmpty); return true; });
     // HRESULT VariantClear(VARIANTARG*)
+    // HRESULT ole32!PropVariantClear(PROPVARIANT*) (24 bytes on x64: vt at 0, value at 8): frees what the value owns
+    // (BSTR, CoTaskMem strings and CLSID, BLOB data, interface references) and zero-fills the PROPVARIANT. FMOD's WASAPI
+    // enumeration clears the PKEY_Device_FriendlyName value with it. VT_VECTOR / VT_ARRAY / VT_CF are not modelled yet:
+    // pending, DISP_E_BADVARTYPE and the value is left as it is.
+    ex.RegisterImport("PropVariantClear", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t v = e.Arg(0);
+        if (!v) { Ret(cpu, kSOk); return true; } // NULL is accepted (S_OK)
+        const uint16_t vt = VtOf(e, v);
+        uint64_t p = 0;
+        e.ReadU64(v + 8, p);
+        if (!(vt & kVtByref)) {
+            if (vt & (kVtVector | kVtArray) || vt == 71) { // VT_CF
+                std::fprintf(stderr, "[x64 ole32] pending: PropVariantClear vt 0x%x not modelled\n", vt);
+                Ret(cpu, kDispEBadVarType);
+                return true;
+            }
+            switch (vt) {
+                case 8: BstrFree(e, p); break;                                              // VT_BSTR
+                case 9: case 13: case 66: case 67: case 68: case 69: if (p) CallComSlot(e, p, 2); break; // Release
+                case 30: case 31: case 72: if (p) e.HeapFree(p); break;                    // LPSTR, LPWSTR, CLSID*
+                case 65: case 70: {                                                        // BLOB, BLOB_OBJECT
+                    uint64_t data = 0;
+                    if (e.ReadU64(v + 16, data) && data) e.HeapFree(data);
+                    break;
+                }
+                default: break;
+            }
+        }
+        const uint8_t zero[24] = {};
+        e.WriteMem(v, zero, sizeof(zero));
+        Ret(cpu, kSOk);
+        return true;
+    });
     reg("VariantClear", kOrdVariantClear, [](X64CpuState& cpu, X64HybridExecutor& e) { Ret(cpu, VariantClearImpl(e, e.Arg(0))); return true; });
     // HRESULT VariantCopy(VARIANTARG* dst, const VARIANTARG* src)
     reg("VariantCopy", kOrdVariantCopy, [](X64CpuState& cpu, X64HybridExecutor& e) { Ret(cpu, VariantCopyImpl(e, e.Arg(0), e.Arg(1))); return true; });

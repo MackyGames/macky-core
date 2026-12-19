@@ -3985,6 +3985,61 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const uint64_t p = e.Arg(0);
         return GuestFill(e, p, 0, 104) && e.WriteU32(p, 104);
     });
+    // STARTUPINFOA has the same x64 layout and size (104 bytes) as STARTUPINFOW.
+    reg("GetStartupInfoA", [](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t p = e.Arg(0);
+        return GuestFill(e, p, 0, 104) && e.WriteU32(p, 104);
+    });
+    // UINT SetHandleCount(UINT): a no-op since Win32; it returns its argument.
+    reg("SetHandleCount", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.Arg(0) & 0xFFFFFFFFull);
+        return true;
+    });
+    // PVOID EncodePointer / DecodePointer (and the Rtl forms): ntdll's scheme, ror64(p ^ cookie, cookie & 63) and its
+    // inverse, with one random cookie per process (ProcessCookie). Only the round trip is observable by the guest.
+    auto cookie = std::make_shared<uint64_t>(0);
+    auto get_cookie = [cookie]() {
+        if (*cookie == 0) {
+            while (*cookie == 0) *cookie = (static_cast<uint64_t>(arc4random()) << 32) | arc4random();
+        }
+        return *cookie;
+    };
+    auto encode = [get_cookie](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t c = get_cookie(), v = e.Arg(0) ^ c;
+        const unsigned r = c & 63;
+        Ret(cpu, r ? (v >> r) | (v << (64 - r)) : v);
+        return true;
+    };
+    auto decode = [get_cookie](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t c = get_cookie(), v = e.Arg(0);
+        const unsigned r = c & 63;
+        Ret(cpu, (r ? (v << r) | (v >> (64 - r)) : v) ^ c);
+        return true;
+    };
+    reg("EncodePointer", encode);
+    reg("RtlEncodePointer", encode);
+    reg("DecodePointer", decode);
+    reg("RtlDecodePointer", decode);
+    // BOOL HeapSetInformation(HANDLE, HEAP_INFORMATION_CLASS, PVOID, SIZE_T). HeapCompatibilityInformation (0) accepts only
+    // HEAP_LFH (2, ULONG); HeapEnableTerminationOnCorruption (1) and HeapOptimizeResources (3, 8-byte struct, Version 1)
+    // succeed. The host allocator backs every heap, so nothing changes. Other classes: ERROR_INVALID_PARAMETER.
+    reg("HeapSetInformation", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t cls = static_cast<uint32_t>(e.Arg(1));
+        const uint64_t info = e.Arg(2), len = e.Arg(3);
+        bool ok = false;
+        if (cls == 0) {
+            uint32_t v = 0;
+            ok = info && len >= 4 && e.ReadU32(info, v) && v == 2;
+        } else if (cls == 1) {
+            ok = true;
+        } else if (cls == 3) {
+            uint32_t ver = 0;
+            ok = info && len >= 8 && e.ReadU32(info, ver) && ver == 1;
+        }
+        if (!ok) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
     reg("GetCommandLineA", [cmdline_a](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, cmdline_a(e));
         return true;
@@ -5654,6 +5709,76 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     // SLIST_HEADER (16 bytes): empty list = all zero.
     reg("InitializeSListHead", [](X64CpuState&, X64HybridExecutor& e) { return GuestFill(e, e.Arg(0), 0, 16); });
+    // x64 SLIST_HEADER (HeaderX64): qword 0 = Depth (bits 0-15) | Sequence (16-63); qword 1 = HeaderType/Init/Reserved
+    // (bits 0-3) | NextEntry (16-byte aligned address of the first entry). Each SLIST_ENTRY starts with its Next pointer.
+    // Guest threads hold the executor's serial token while a shim runs, so these updates are atomic for the guest.
+    struct SList {
+        uint64_t q0 = 0, q1 = 0;
+        uint64_t First() const { return q1 & ~0xFull; }
+        uint32_t Depth() const { return static_cast<uint32_t>(q0 & 0xFFFF); }
+        void Set(uint64_t first, uint32_t depth, bool bump) {
+            const uint64_t seq = (q0 >> 16) + (bump ? 1 : 0);
+            q0 = (seq << 16) | (depth & 0xFFFF);
+            q1 = (q1 & 0xF) | (first & ~0xFull);
+        }
+    };
+    auto slist_read = [](X64HybridExecutor& e, uint64_t h, SList& l) { return h && e.ReadU64(h, l.q0) && e.ReadU64(h + 8, l.q1); };
+    auto slist_write = [](X64HybridExecutor& e, uint64_t h, const SList& l) { e.WriteU64(h, l.q0); e.WriteU64(h + 8, l.q1); };
+    // PSLIST_ENTRY InterlockedPushEntrySList(head, entry): the previous first entry.
+    auto slist_push = [slist_read, slist_write](X64CpuState& cpu, X64HybridExecutor& e) {
+        SList l;
+        const uint64_t h = e.Arg(0), entry = e.Arg(1);
+        if (!slist_read(e, h, l) || !entry) return false;
+        const uint64_t prev = l.First();
+        e.WriteU64(entry, prev);
+        l.Set(entry, l.Depth() + 1, true);
+        slist_write(e, h, l);
+        Ret(cpu, prev);
+        return true;
+    };
+    reg("InterlockedPushEntrySList", slist_push);
+    reg("RtlInterlockedPushEntrySList", slist_push);
+    // PSLIST_ENTRY InterlockedPopEntrySList(head): the removed first entry, or NULL.
+    auto slist_pop = [slist_read, slist_write](X64CpuState& cpu, X64HybridExecutor& e) {
+        SList l;
+        const uint64_t h = e.Arg(0);
+        if (!slist_read(e, h, l)) return false;
+        const uint64_t first = l.First();
+        if (first) {
+            uint64_t next = 0;
+            if (!e.ReadU64(first, next)) return false;
+            l.Set(next, l.Depth() - 1, false);
+            slist_write(e, h, l);
+        }
+        Ret(cpu, first);
+        return true;
+    };
+    reg("InterlockedPopEntrySList", slist_pop);
+    reg("RtlInterlockedPopEntrySList", slist_pop);
+    // PSLIST_ENTRY InterlockedFlushSList(head): the whole chain (first entry), leaving the list empty.
+    auto slist_flush = [slist_read, slist_write](X64CpuState& cpu, X64HybridExecutor& e) {
+        SList l;
+        const uint64_t h = e.Arg(0);
+        if (!slist_read(e, h, l)) return false;
+        const uint64_t first = l.First();
+        if (first) {
+            l.Set(0, 0, false);
+            slist_write(e, h, l);
+        }
+        Ret(cpu, first);
+        return true;
+    };
+    reg("InterlockedFlushSList", slist_flush);
+    reg("RtlInterlockedFlushSList", slist_flush);
+    // USHORT QueryDepthSList(head)
+    auto slist_depth = [slist_read](X64CpuState& cpu, X64HybridExecutor& e) {
+        SList l;
+        if (!slist_read(e, e.Arg(0), l)) return false;
+        Ret(cpu, l.Depth());
+        return true;
+    };
+    reg("QueryDepthSList", slist_depth);
+    reg("RtlQueryDepthSList", slist_depth);
 
     // ---- modules ----
     auto module_path = [st](X64HybridExecutor& e, bool wide) {
@@ -5749,6 +5874,28 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("LoadLibraryExW", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });
     reg("FreeLibrary", [](X64CpuState& cpu, X64HybridExecutor&) {
         Ret(cpu, 1);
+        return true;
+    });
+    // VOID FreeLibraryAndExitThread(HMODULE, DWORD code): FreeLibrary (modules stay mapped) and then ExitThread(code).
+    reg("FreeLibraryAndExitThread", [](X64CpuState&, X64HybridExecutor& e) {
+        e.ExitCurrentThread(static_cast<uint32_t>(e.Arg(1)));
+        return true;
+    });
+    // PVOID RtlPcToFileHeader(PVOID pc, PVOID* base): the image (main exe, guest DLL or loader module) whose
+    // [base, base + SizeOfImage) holds pc; NULL (and *base = NULL) otherwise. The static vcruntime of guest DLLs
+    // calls it from _CxxThrowException to find the image of its ThrowInfo.
+    reg("RtlPcToFileHeader", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t pc = e.Arg(0);
+        uint64_t found = 0;
+        std::vector<uint64_t> bases = e.LoaderModuleBases();
+        bases.insert(bases.begin(), e.ImageBase());
+        for (uint64_t b : bases) {
+            uint32_t lfanew = 0, size = 0;
+            if (!b || pc < b || !e.ReadU32(b + 0x3C, lfanew) || !e.ReadU32(b + lfanew + 0x18 + 56, size)) continue;
+            if (pc - b < size) { found = b; break; }
+        }
+        if (e.Arg(1)) e.WriteU64(e.Arg(1), found);
+        Ret(cpu, found);
         return true;
     });
 

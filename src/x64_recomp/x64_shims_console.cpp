@@ -16,7 +16,8 @@ constexpr uint32_t kErrorInvalidHandle = 6;
 constexpr const char* kConsoleExports[] = {"GetConsoleWindow", "GetConsoleMode", "SetConsoleMode", "GetConsoleCP",
                                            "GetConsoleOutputCP", "SetConsoleCP", "SetConsoleOutputCP",
                                            "GetConsoleScreenBufferInfo", "GetConsoleTitleA", "GetConsoleTitleW",
-                                           "SetConsoleTitleA", "SetConsoleTitleW", "GetConsoleProcessList", "AttachConsole"};
+                                           "SetConsoleTitleA", "SetConsoleTitleW", "GetConsoleProcessList", "AttachConsole",
+                                           "WriteConsoleA", "WriteConsoleW", "ReadConsoleA", "ReadConsoleW"};
 
 uint64_t Teb(const X64CpuState& cpu) { return cpu.gs_base ? cpu.gs_base : X64HybridExecutor::kTebVa; }
 

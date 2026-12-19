@@ -1165,6 +1165,20 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, r);
         return true;
     });
+    // HWND GetTopWindow(HWND): the first child of the window (GetWindow GW_CHILD), or with NULL the first top-level
+    // window. A window without children returns NULL; an invalid handle also sets ERROR_INVALID_WINDOW_HANDLE.
+    reg("GetTopWindow", [A](Ctx& c) {
+        if (A(c, 0) == 0) {
+            const auto tops = c.wm().TopLevelWindows();
+            Ret(c.cpu, tops.empty() ? 0 : tops.front());
+            return true;
+        }
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const auto kids = c.wm().Children(A(c, 0));
+        Ret(c.cpu, kids.empty() ? 0 : kids.front());
+        return true;
+    });
     // ---- window enumeration and class names (AoMRT_s.exe's anti-tamper thread 0x1028 resolves EnumWindows by the FNV-1a hash
     // 0xd2be6263b1398dbd from the user32 export table and tail-jumps to it: a miss is rip 0) ----
     // int GetClassNameW/A(HWND, LPWSTR/LPSTR, int nMaxCount): the registered class name (the desktop is "#32769", the

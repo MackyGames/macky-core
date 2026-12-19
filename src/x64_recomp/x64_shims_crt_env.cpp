@@ -237,6 +237,41 @@ void RegisterX64CrtEnvShims(X64HybridExecutor& ex, X64CrtEnvEnv env) {
     reg("_wputenv", [](Env& s, X64HybridExecutor& e) { return s.PutEnv<W>(e); });
     reg("_putenv_s", [](Env& s, X64HybridExecutor& e) { return s.PutEnvS<A>(e); });
     reg("_wputenv_s", [](Env& s, X64HybridExecutor& e) { return s.PutEnvS<W>(e); });
+    // LPCH GetEnvironmentStrings{,A}() / LPWCH GetEnvironmentStringsW(): a copy of the block ("NAME=value\0...\0\0") on the
+    // process heap, released by FreeEnvironmentStrings{A,W} (TRUE). Old static CRTs (fmod.dll, bink2w64.dll) build their
+    // _environ from it at startup.
+    auto env_block = [st](bool wide) {
+        return [st, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            std::u16string block;
+            for (const std::string& kv : st->Table()) {
+                block += Widen(kv);
+                block.push_back(0);
+            }
+            if (block.empty()) block.push_back(0);
+            block.push_back(0);
+            const size_t unit = wide ? 2 : 1;
+            const uint64_t va = e.HeapAlloc(block.size() * unit, false);
+            if (!va) { Env::SetLastError(e, 8); Ret(cpu, 0); return true; } // ERROR_NOT_ENOUGH_MEMORY
+            if (wide) {
+                e.WriteMem(va, block.data(), block.size() * 2);
+            } else {
+                const std::string a = Narrow(block);
+                e.WriteMem(va, a.data(), a.size());
+            }
+            Ret(cpu, va);
+            return true;
+        };
+    };
+    ex.RegisterImport("GetEnvironmentStrings", env_block(false));
+    ex.RegisterImport("GetEnvironmentStringsA", env_block(false));
+    ex.RegisterImport("GetEnvironmentStringsW", env_block(true));
+    auto env_free = [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.HeapFree(e.Arg(0)); // kernelbase frees the block with RtlFreeHeap and returns TRUE regardless
+        Ret(cpu, 1);
+        return true;
+    };
+    ex.RegisterImport("FreeEnvironmentStringsA", env_free);
+    ex.RegisterImport("FreeEnvironmentStringsW", env_free);
     ex.RegisterImport("GetEnvironmentVariableA", [st](X64CpuState& cpu, X64HybridExecutor& e) { return st->GetVarA(cpu, e); });
     ex.RegisterImport("SetEnvironmentVariableA", [st](X64CpuState& cpu, X64HybridExecutor& e) { return st->SetVar<A>(cpu, e); });
     ex.RegisterImport("SetEnvironmentVariableW", [st](X64CpuState& cpu, X64HybridExecutor& e) { return st->SetVar<W>(cpu, e); });

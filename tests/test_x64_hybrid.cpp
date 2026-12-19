@@ -7097,6 +7097,32 @@ void TestLocale() {
     assert(k32("IsValidLocaleName", {putw(u"de-DE")}) == 1 && k32("IsValidLocaleName", {putw(u"zz")}) == 0);
     assert(k32("IsValidCodePage", {1252}) == 1 && k32("IsValidCodePage", {65001}) == 1 &&
            k32("IsValidCodePage", {437}) == 1 && k32("IsValidCodePage", {0}) == 0 && k32("IsValidCodePage", {12345}) == 0);
+    // GetCPInfo: CPINFO { MaxCharSize, DefaultChar[2], LeadByte[12] }
+    {
+        auto b8 = [&](uint64_t va) { uint8_t v = 0; ex.ReadMem(va, &v, 1); return v; };
+        ex.WriteMem(kBuf, std::string(20, '\x55').data(), 20);
+        assert(k32("GetCPInfo", {1252, kBuf}) == 1 && u32(kBuf) == 1 && b8(kBuf + 4) == '?' && b8(kBuf + 5) == 0 && b8(kBuf + 6) == 0);
+        assert(k32("GetCPInfo", {0, kBuf}) == 1 && u32(kBuf) == 1); // CP_ACP of es-CO: 1252
+        assert(k32("GetCPInfo", {932, kBuf}) == 1 && u32(kBuf) == 2 && b8(kBuf + 6) == 0x81 && b8(kBuf + 7) == 0x9F &&
+               b8(kBuf + 8) == 0xE0 && b8(kBuf + 9) == 0xFC && b8(kBuf + 10) == 0);
+        assert(k32("GetCPInfo", {65001, kBuf}) == 1 && u32(kBuf) == 4 && b8(kBuf + 6) == 0);
+        assert(k32("GetCPInfo", {12345, kBuf}) == 0 && u32(E::kTebVa + 0x68) == 87);
+        assert(k32("GetCPInfo", {1252, 0}) == 0 && u32(E::kTebVa + 0x68) == 87);
+    }
+    // LCMapString{W,A,Ex}
+    {
+        const uint64_t src = putw(u"abc\u00e9");
+        assert(k32("LCMapStringW", {0x0409, 0x200, src, ~0ull, kBuf, 16}) == 5 && wstr(kBuf) == "ABC\xC9"); // LCMAP_UPPERCASE, with NUL
+        assert(k32("LCMapStringW", {0x0409, 0x200, src, ~0ull, 0, 0}) == 5);                                 // size query
+        assert(k32("LCMapStringW", {0x0409, 0x200, src, 4, kBuf, 3}) == 0 && u32(E::kTebVa + 0x68) == 122);   // short buffer
+        assert(k32("LCMapStringW", {0x0409, 0, src, 4, kBuf, 16}) == 0 && u32(E::kTebVa + 0x68) == 1004);      // no mapping flag
+        assert(k32("LCMapStringW", {0x0409, 0x300, src, 4, kBuf, 16}) == 0 && u32(E::kTebVa + 0x68) == 1004);  // upper + lower
+        const uint64_t srca = put("ABC\xC9");
+        assert(k32("LCMapStringA", {0x0409, 0x100, srca, 4, kBuf, 16}) == 4 && cstr(kBuf).substr(0, 4) == "abc\xE9"); // ACP 1252
+        assert(k32("LCMapStringEx", {putw(u"en-US"), 0x100, src, ~0ull, kBuf, 16, 0, 0, 0}) == 5 && wstr(kBuf) == "abc\xE9");
+        const uint64_t key_n = k32("LCMapStringEx", {putw(u"en-US"), 0x400, src, ~0ull, 0, 0, 0, 0, 0}); // LCMAP_SORTKEY
+        assert(key_n > 0 && k32("LCMapStringEx", {putw(u"en-US"), 0x400, src, ~0ull, kBuf, 64, 0, 0, 0}) == key_n);
+    }
 
     // ---- mapping of macOS identifiers ----
     auto mapped = [](const char* id) { return macky::ResolveUserLocale(id); };
@@ -8592,6 +8618,97 @@ void TestProcessTokenAndSid() {
     std::cout << "[x64_hybrid] OpenProcessToken/GetTokenInformation + SID helpers: user, integrity, elevation, session, sizing OK" << std::endl;
 }
 
+// kernel32 / ole32 / user32 imports of the old static CRTs in guest DLLs (fmod.dll, bink2w64.dll, BugSplat64.dll).
+void TestOldStaticCrtImports() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    cfg.environment = {"PATH=C:\\Windows", "FOO=bar"};
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("kernel32.dll", fn, args); };
+    auto u32 = [&](uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; };
+    auto u64 = [&](uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; };
+    auto err = [&]() { return u32(E::kTebVa + 0x68); };
+    const uint64_t buf = kData + 0x100;
+
+    // environment block: "NAME=value\0...\0\0" on the process heap
+    const uint64_t bw = k32("GetEnvironmentStringsW", {});
+    std::u16string w;
+    for (uint64_t p = bw;; p += 2) { uint16_t ch = 0; assert(ex.ReadMem(p, &ch, 2)); w.push_back(ch); if (w.size() >= 2 && w[w.size() - 1] == 0 && w[w.size() - 2] == 0) break; }
+    assert(w.find(u"FOO=bar") != std::u16string::npos && w.find(u"PATH=C:\\Windows") != std::u16string::npos);
+    const uint64_t ba = k32("GetEnvironmentStrings", {});
+    std::string a;
+    for (uint64_t p = ba;; ++p) { char ch = 0; assert(ex.ReadMem(p, &ch, 1)); a.push_back(ch); if (a.size() >= 2 && a[a.size() - 1] == 0 && a[a.size() - 2] == 0) break; }
+    assert(a.size() == w.size() && a.find("FOO=bar") != std::string::npos);
+    assert(k32("FreeEnvironmentStringsW", {bw}) == 1 && k32("FreeEnvironmentStringsA", {ba}) == 1);
+
+    // Encode / Decode round trip; the encoded value is not the pointer
+    const uint64_t ptr = 0x00007FF612345678ull;
+    const uint64_t enc = k32("EncodePointer", {ptr});
+    assert(enc != ptr && k32("DecodePointer", {enc}) == ptr && call("ntdll.dll", "RtlDecodePointer", {enc}) == ptr);
+
+    // SList: push 2, depth 2, pop LIFO, flush returns the chain
+    const uint64_t head = kData + 0x200, e1 = kData + 0x220, e2 = kData + 0x240, e3 = kData + 0x260;
+    k32("InitializeSListHead", {head});
+    assert(k32("InterlockedPushEntrySList", {head, e1}) == 0 && k32("InterlockedPushEntrySList", {head, e2}) == e1);
+    assert(k32("QueryDepthSList", {head}) == 2 && u64(e2) == e1);
+    assert(k32("InterlockedPopEntrySList", {head}) == e2 && k32("QueryDepthSList", {head}) == 1);
+    k32("InterlockedPushEntrySList", {head, e3});
+    assert(k32("InterlockedFlushSList", {head}) == e3 && u64(e3) == e1 && k32("QueryDepthSList", {head}) == 0);
+    assert(k32("InterlockedFlushSList", {head}) == 0 && k32("InterlockedPopEntrySList", {head}) == 0);
+
+    // HeapSetInformation: LFH (2) and termination-on-corruption succeed; other values / classes fail
+    ex.WriteU32(buf, 2);
+    assert(k32("HeapSetInformation", {0, 0, buf, 4}) == 1);
+    ex.WriteU32(buf, 0);
+    assert(k32("HeapSetInformation", {0, 0, buf, 4}) == 0 && err() == 87);
+    assert(k32("HeapSetInformation", {0, 1, 0, 0}) == 1);
+    assert(k32("HeapSetInformation", {0, 7, 0, 0}) == 0 && err() == 87);
+
+    assert(k32("SetHandleCount", {40}) == 40);
+    ex.WriteU32(buf, 0xAAAAAAAA);
+    k32("GetStartupInfoA", {buf});
+    assert(u32(buf) == 104 && u32(buf + 0x3C) == 0); // cb, dwFlags
+
+    // RtlPcToFileHeader: inside the main image -> its base; elsewhere -> NULL
+    const uint64_t img = ex.ImageBase();
+    if (img) {
+        assert(k32("RtlPcToFileHeader", {img + 0x10, buf}) == img && u64(buf) == img);
+    }
+    assert(k32("RtlPcToFileHeader", {0x10, buf}) == 0 && u64(buf) == 0);
+
+    // console calls of a process without a console
+    assert(k32("WriteConsoleW", {0x1234, buf, 1, 0, 0}) == 0 && err() == 6);
+    assert(k32("ReadConsoleW", {0x1234, buf, 1, 0, 0}) == 0 && err() == 6);
+
+    // GetTopWindow: no top-level windows yet; an invalid handle fails
+    assert(call("user32.dll", "GetTopWindow", {0}) == 0);
+    assert(call("user32.dll", "GetTopWindow", {0xDEAD0}) == 0 && err() == 1400);
+
+    // PropVariantClear: LPWSTR freed (CoTaskMem), PROPVARIANT zeroed; vectors are pending
+    const uint64_t pv = kData + 0x300;
+    const uint64_t str = call("ole32.dll", "CoTaskMemAlloc", {16});
+    assert(str);
+    ex.WriteU32(pv, 31); // VT_LPWSTR
+    ex.WriteU64(pv + 8, str);
+    assert(call("ole32.dll", "PropVariantClear", {pv}) == 0 && u64(pv) == 0 && u64(pv + 8) == 0);
+    ex.WriteU32(pv, 0x1003); // VT_VECTOR | VT_I4
+    assert(call("ole32.dll", "PropVariantClear", {pv}) == 0x80020008u);
+    assert(call("ole32.dll", "PropVariantClear", {0}) == 0);
+    std::cout << "[x64_hybrid] old static CRT imports (GetCPInfo, LCMapString, environment block, Encode/DecodePointer, SList, "
+                 "HeapSetInformation, RtlPcToFileHeader, console, GetTopWindow, PropVariantClear) OK" << std::endl;
+}
+
 } // namespace loc
 
 // ---- UCRT string imports of AoMRT_s.exe (strtok family, wcsspn, wcspbrk, strcoll, wcscoll) ----
@@ -9003,6 +9120,7 @@ int main(int argc, char** argv) {
     TestOpenNamedObjectsAndMappings();
     TestIpHelper();
     loc::TestLocale();
+    loc::TestOldStaticCrtImports();
     loc::TestGuestLcid();
     loc::TestCrtUtilities();
     loc::TestStringCaseFamily();
