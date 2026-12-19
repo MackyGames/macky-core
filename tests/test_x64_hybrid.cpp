@@ -678,6 +678,46 @@ void TestSse41VariableBlend() {
     std::cout << "[x64_hybrid] SSE4.1 PBLENDVB / BLENDVPS / BLENDVPD without VEX OK" << std::endl;
 }
 
+// SSE3 horizontal and alternating arithmetic (HADDPS / HSUBPS / HADDPD / ADDSUBPS, legacy and VEX): AoMRT_s.exe's job thread
+// stopped at 0x1425bd8bd on `vhaddps xmm2, xmm1, xmm1` (c5 f3 7c d1) after the splash, at 62.6e9 steps.
+void TestSse3Horizontal() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0x0F, 0x10, 0x0D}); c.RipDisp(kData);                // movups xmm1, [A]
+    c.Emit({0x0F, 0x10, 0x15}); c.RipDisp(kData + 0x10);         // movups xmm2, [B]
+    c.Emit({0x0F, 0x28, 0xD9});                                  // movaps xmm3, xmm1
+    c.Emit({0xF2, 0x0F, 0x7C, 0xDA});                            // haddps xmm3, xmm2
+    c.Emit({0x0F, 0x28, 0xE1});                                  // movaps xmm4, xmm1
+    c.Emit({0xF2, 0x0F, 0x7D, 0xE2});                            // hsubps xmm4, xmm2
+    c.Emit({0xC5, 0xF3, 0x7C, 0xEA});                            // vhaddps xmm5, xmm1, xmm2
+    c.Emit({0x0F, 0x28, 0xF1});                                  // movaps xmm6, xmm1
+    c.Emit({0xF2, 0x0F, 0xD0, 0xF2});                            // addsubps xmm6, xmm2
+    c.Emit({0x66, 0x0F, 0x10, 0x3D}); c.RipDisp(kData + 0x20);   // movupd xmm7, [C]
+    c.Emit({0x66, 0x0F, 0x7C, 0xFF});                            // haddpd xmm7, xmm7
+    c.Emit({0xF3, 0x0F, 0x7F, 0x1D}); c.RipDisp(kData + 0x40);   // movdqu [..], xmm3
+    c.Emit({0xF3, 0x0F, 0x7F, 0x25}); c.RipDisp(kData + 0x50);   // xmm4
+    c.Emit({0xF3, 0x0F, 0x7F, 0x2D}); c.RipDisp(kData + 0x60);   // xmm5
+    c.Emit({0xF3, 0x0F, 0x7F, 0x35}); c.RipDisp(kData + 0x70);   // xmm6
+    c.Emit({0xF3, 0x0F, 0x7F, 0x3D}); c.RipDisp(kData + 0x80);   // xmm7
+    c.Emit({0xC3});
+    Setup(ex, c);
+    const float a[4] = {1, 2, 3, 4}, b[4] = {10, 20, 30, 40};
+    const double cd[2] = {1.5, 2.25};
+    assert(ex.WriteMem(kData, a, 16) && ex.WriteMem(kData + 0x10, b, 16) && ex.WriteMem(kData + 0x20, cd, 16));
+    std::memset(ex.Cpu().ymm[5] + 16, 0xAB, 16); // VEX.128 zeroes bits 255:128
+    X64RunResult r = ex.Run(kCode, 200);
+    assert(r.reason == X64StopReason::Returned);
+    for (int i = 16; i < 32; ++i) assert(r.final_cpu.ymm[5][i] == 0);
+    float f[4];
+    assert(ex.ReadMem(kData + 0x40, f, 16) && f[0] == 3 && f[1] == 7 && f[2] == 30 && f[3] == 70);
+    assert(ex.ReadMem(kData + 0x50, f, 16) && f[0] == -1 && f[1] == -1 && f[2] == -10 && f[3] == -10);
+    assert(ex.ReadMem(kData + 0x60, f, 16) && f[0] == 3 && f[1] == 7 && f[2] == 30 && f[3] == 70);
+    assert(ex.ReadMem(kData + 0x70, f, 16) && f[0] == -9 && f[1] == 22 && f[2] == -27 && f[3] == 44);
+    double dd[2];
+    assert(ex.ReadMem(kData + 0x80, dd, 16) && dd[0] == 3.75 && dd[1] == 3.75);
+    std::cout << "[x64_hybrid] SSE3 HADDPS / HSUBPS / VHADDPS / ADDSUBPS / HADDPD OK" << std::endl;
+}
+
 // DPPS / VDPPS / DPPD (66 0F 3A 40 / 41): AoMRT_s.exe's engine math (0x1404c33b7 is `vdpps xmm0, xmm2, xmm2, 0x7F`, a 3-component
 // dot product broadcast to every lane). Products picked by imm[7:4], summed as (p0 + p1) + (p2 + p3), result broadcast by imm[3:0];
 // the 256-bit form works on each 128-bit lane with the same immediate.
@@ -9084,6 +9124,7 @@ int main(int argc, char** argv) {
     TestSimd();
     TestVexTwoOperandCompares();
     TestSse41VariableBlend();
+    TestSse3Horizontal();
     TestDotProduct();
     TestPcmpStr();
     TestCpuidTopology();

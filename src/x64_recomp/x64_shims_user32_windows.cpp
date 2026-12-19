@@ -1560,7 +1560,34 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         };
     };
     reg("DialogBoxParamW", pending("DialogBoxParamW (dialog templates)", ~0ull, kErrorResourceNameNotFound));
-    reg("DialogBoxIndirectParamW", pending("DialogBoxIndirectParamW (dialog templates)", ~0ull, kErrorInvalidParameter));
+    // The pending line names the dialog (caption of the DLGTEMPLATE / DLGTEMPLATEEX) and the caller, so a run shows which
+    // dialog the guest wanted.
+    reg("DialogBoxIndirectParamW", [](Ctx& c) {
+        const uint64_t t = c.e.Arg(1);
+        std::u16string caption;
+        uint16_t w0 = 0, w1 = 0;
+        if (t && c.e.ReadMem(t, &w0, 2) && c.e.ReadMem(t + 2, &w1, 2)) {
+            uint64_t p = (w0 == 1 && w1 == 0xFFFF) ? t + 26 : t + 18; // past the fixed header of DLGTEMPLATEEX / DLGTEMPLATE
+            for (int field = 0; field < 2; ++field) {                  // menu, class: sz_Or_Ord
+                uint16_t v = 0;
+                c.e.ReadMem(p, &v, 2);
+                if (v == 0xFFFF) { p += 4; continue; }
+                while (c.e.ReadMem(p, &v, 2) && v) p += 2;
+                p += 2;
+            }
+            for (uint16_t v = 0; caption.size() < 120 && c.e.ReadMem(p, &v, 2) && v; p += 2) caption.push_back(v);
+        }
+        uint64_t ret_addr = 0;
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret_addr);
+        std::string cap8;
+        for (char16_t ch : caption) cap8.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\" from 0x%llx", static_cast<unsigned long long>(ret_addr));
+        c.s.LogOnce("pending: DialogBoxIndirectParamW (dialog templates) \"" + cap8 + buf);
+        SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+        Ret(c.cpu, ~0ull);
+        return true;
+    });
     reg("EndDialog", pending("EndDialog", 0, kErrorInvalidWindowHandle));
     reg("GetDlgItem", pending("GetDlgItem", 0, kErrorControlIdNotFound));
     reg("SetDlgItemTextW", pending("SetDlgItemTextW", 0, kErrorControlIdNotFound));

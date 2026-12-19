@@ -1067,6 +1067,40 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 }
                 return;
             }
+            case 0x7C: case 0x7D: { // HADDPD / HSUBPD (66), HADDPS / HSUBPS (F2): pairwise within each 128-bit lane
+                if (pp != 1 && pp != 3) Unsupported();
+                const int fop = op == 0x7C ? 0 : 4;
+                load2(w);
+                for (int l = 0; l < lanes; ++l) {
+                    const uint8_t* x = a + 16 * l;
+                    const uint8_t* y = b + 16 * l;
+                    uint8_t* o = r + 16 * l;
+                    if (pp == 3) {
+                        LaneSet<float>(o, 0, FpArith<float>(fop, LaneGet<float>(x, 0), LaneGet<float>(x, 1)));
+                        LaneSet<float>(o, 1, FpArith<float>(fop, LaneGet<float>(x, 2), LaneGet<float>(x, 3)));
+                        LaneSet<float>(o, 2, FpArith<float>(fop, LaneGet<float>(y, 0), LaneGet<float>(y, 1)));
+                        LaneSet<float>(o, 3, FpArith<float>(fop, LaneGet<float>(y, 2), LaneGet<float>(y, 3)));
+                    } else {
+                        LaneSet<double>(o, 0, FpArith<double>(fop, LaneGet<double>(x, 0), LaneGet<double>(x, 1)));
+                        LaneSet<double>(o, 1, FpArith<double>(fop, LaneGet<double>(y, 0), LaneGet<double>(y, 1)));
+                    }
+                }
+                commit(r, w);
+                return;
+            }
+            case 0xD0: { // ADDSUBPD (66), ADDSUBPS (F2): even elements subtract, odd elements add
+                if (pp != 1 && pp != 3) Unsupported();
+                load2(w);
+                if (pp == 3) {
+                    for (int i = 0; i < w / 4; ++i)
+                        LaneSet<float>(r, i, FpArith<float>((i & 1) ? 0 : 4, LaneGet<float>(a, i), LaneGet<float>(b, i)));
+                } else {
+                    for (int i = 0; i < w / 8; ++i)
+                        LaneSet<double>(r, i, FpArith<double>((i & 1) ? 0 : 4, LaneGet<double>(a, i), LaneGet<double>(b, i)));
+                }
+                commit(r, w);
+                return;
+            }
             case 0x52: case 0x53: { // RSQRTPS / VRSQRTPS / RSQRTSS / VRSQRTSS (0x52), RCPPS / VRCPPS / RCPSS / VRCPSS (0x53)
                 if (pp != 0 && pp != 2) Unsupported();
                 auto eval = [op](float y) -> float {
