@@ -360,7 +360,7 @@ void TestBridge() {
     assert(g.Hr(dev, slot::CreateHeap1, {g.Put(no_heap, 48), 0, g.Put(IID_ID3D12Heap), out}) == E_INVALIDARG);
     assert(br.PendingCalls().count("ID3D12Device::CreateHeap") == 0 && g.R64(out) == 0);
     assert(g.Hr(dev, slot::CreatePlacedResource, {0, 0, 0, 0, 0, 0, 0}) == E_INVALIDARG);
-    assert(br.PendingCalls().count("ID3D12Device5::CreatePlacedResource") == 0);
+    assert(br.PendingCalls().count("ID3D12Device10::CreatePlacedResource") == 0);
 
     // Queues of every type, allocator, list (CreateCommandList has two stack arguments).
     const uint32_t qdesc[4] = {0, 0, 0, 0};
@@ -1678,6 +1678,168 @@ void TestResourcesBridge() {
     std::cout << "[x64_d3d12_bridge] batch 3: heaps, placed aliases, footprints and texture copies OK" << std::endl;
 }
 
+// ID3D12Device6..10 and the debug-layer IIDs AoM asks for (wine/include/d3d12.idl,
+// d3d12sdklayers.idl; ID3D12DebugCommandList from microsoft/DirectX-Headers). The device answers
+// through Device10 with one vtable; the debug-layer interfaces are E_NOINTERFACE without a pending
+// line because Windows answers the same when d3d12SDKLayers.dll is not loaded.
+const Iid IID_ID3D12Device6 = MakeIid(0xc70b221b, 0x40e4, 0x4a17, {0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc});
+const Iid IID_ID3D12Device7 = MakeIid(0x5c014b53, 0x68a1, 0x4b9b, {0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b});
+const Iid IID_ID3D12Device8 = MakeIid(0x9218e6bb, 0xf944, 0x4f7e, {0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3});
+const Iid IID_ID3D12Device9 = MakeIid(0x4c80e962, 0xf032, 0x4f60, {0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c});
+const Iid IID_ID3D12Device10 = MakeIid(0x517f8718, 0xaa66, 0x49f9, {0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31});
+const Iid IID_ID3D12InfoQueue = MakeIid(0x0742a90b, 0xc387, 0x483f, {0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58});
+const Iid IID_ID3D12DebugCommandList = MakeIid(0x09e0bf36, 0x54ac, 0x484f, {0x88, 0x47, 0x4b, 0xae, 0xea, 0xb6, 0x05, 0x3f});
+const Iid IID_ID3D12GraphicsCommandList4 = MakeIid(0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74});
+const Iid IID_ID3D12GraphicsCommandList5 = MakeIid(0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea});
+
+void TestDeviceInterfaces() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: Device6..10 tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: Device6..10 tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t dev = g.R64(out);
+    // Device slots past Device5 (d3d12.idl order: Device5 ends at 64).
+    constexpr int SetBackgroundProcessingMode = 65, GetResourceAllocationInfo1 = 56, GetResourceAllocationInfo2 = 68,
+                  CreateCommittedResource2 = 69, CreatePlacedResource1 = 70, GetCopyableFootprints = 38,
+                  GetCopyableFootprints1 = 72, ShaderCacheControl = 74, CreateCommandQueue1 = 75,
+                  CreateCommittedResource3 = 76;
+
+    // QueryInterface: the same pointer for Device6..10, one reference each, balanced by Release.
+    assert(br.RefCount(dev) == 1);
+    for (const Iid* iid : {&IID_ID3D12Device6, &IID_ID3D12Device7, &IID_ID3D12Device8, &IID_ID3D12Device9,
+                           &IID_ID3D12Device10}) {
+        g.ex.WriteU64(out, 0);
+        assert(g.Hr(dev, slot::QI, {g.Put(*iid), out}) == S_OK && g.R64(out) == dev);
+        assert(br.RefCount(dev) == 2 && g.Release(dev) == 1);
+    }
+    // Debug-layer interfaces: E_NOINTERFACE, *ppv = NULL, no reference, no pending line.
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, slot::QI, {g.Put(IID_ID3D12InfoQueue), out}) == E_NOINTERFACE && g.R64(out) == 0);
+    assert(br.RefCount(dev) == 1);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12GraphicsCommandList4), out}) == S_OK && g.R64(out) == list);
+    assert(g.Release(list) == 1);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12DebugCommandList), out}) == E_NOINTERFACE && g.R64(out) == 0);
+    assert(br.RefCount(list) == 1);
+    for (const auto& kv : br.PendingCalls())
+        assert(kv.first.find("{0742a90b") == std::string::npos && kv.first.find("{09e0bf36") == std::string::npos);
+    // An interface the bridge does not have yet is still a pending line (CommandList5 here).
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12GraphicsCommandList5), out}) == E_NOINTERFACE);
+    assert(br.PendingCalls().count("ID3D12GraphicsCommandList4::QueryInterface {55050859-4024-474c-87f5-6472eaee44ea}") == 1);
+    assert(g.Hr(list, slot::Close) == S_OK);
+
+    // D3D12_RESOURCE_DESC1 (64 bytes): DESC's fields + SamplerFeedbackMipRegion at +52.
+    auto desc1 = [&](uint32_t dim, uint64_t w, uint32_t h, uint16_t mips, uint32_t fmt, uint32_t mip_region = 0) {
+        uint8_t b[64] = {};
+        const uint32_t one = 1, row_major = dim == 1 ? 1u : 0u;
+        const uint16_t one16 = 1;
+        std::memcpy(b, &dim, 4);
+        std::memcpy(b + 16, &w, 8);
+        std::memcpy(b + 24, &h, 4);
+        std::memcpy(b + 28, &one16, 2);
+        std::memcpy(b + 30, &mips, 2);
+        std::memcpy(b + 32, &fmt, 4);
+        std::memcpy(b + 36, &one, 4);
+        std::memcpy(b + 44, &row_major, 4);
+        std::memcpy(b + 52, &mip_region, 4);
+        return g.Put(b, 64);
+    };
+    // GetResourceAllocationInfo2 walks DESC1 (stride 64) and agrees with GetResourceAllocationInfo1 (stride 56).
+    const uint64_t tex1 = desc1(3, 16, 16, 0, 28), buf1 = desc1(1, 1000, 1, 1, 0);
+    uint8_t two1[128], two[112];
+    g.ex.ReadMem(tex1, two1, 64);
+    g.ex.ReadMem(buf1, two1 + 64, 64);
+    std::memcpy(two, two1, 56);
+    std::memcpy(two + 56, two1 + 64, 56);
+    std::memset(two + 52, 0, 4);
+    std::memset(two + 108, 0, 4);
+    const uint64_t ai = g.Alloc(16), ai1 = g.Alloc(48), bi = g.Alloc(16), bi1 = g.Alloc(48);
+    assert(g.Com(dev, GetResourceAllocationInfo1, {ai, 0, 2, g.Put(two, 112), ai1}) == ai);
+    assert(g.Com(dev, GetResourceAllocationInfo2, {bi, 0, 2, g.Put(two1, 128), bi1}) == bi);
+    uint8_t a[64], b[64];
+    g.ex.ReadMem(ai, a, 16);
+    g.ex.ReadMem(bi, b, 16);
+    assert(std::memcmp(a, b, 16) == 0 && g.R64(bi) != ~0ull);
+    g.ex.ReadMem(ai1, a, 48);
+    g.ex.ReadMem(bi1, b, 48);
+    assert(std::memcmp(a, b, 48) == 0 && g.R64(bi1 + 24) == 65536);   // the buffer at offset 64 KiB
+
+    // GetCopyableFootprints1 reads DESC1 as GetCopyableFootprints reads DESC.
+    const uint64_t t0 = g.Alloc(8), t1 = g.Alloc(8);
+    g.Com(dev, GetCopyableFootprints, {g.Put(two, 56), 0, 5, 0, 0, 0, 0, t0});
+    g.Com(dev, GetCopyableFootprints1, {tex1, 0, 5, 0, 0, 0, 0, t1});
+    assert(g.R64(t0) == 7684 && g.R64(t1) == 7684);
+
+    // CreateCommittedResource2: a DESC1 buffer; a mip region (no sampler feedback) or a protected
+    // session is E_INVALIDARG with *ppv = NULL.
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1};
+    const uint64_t hp = g.Put(default_heap, 20);
+    const uint64_t buffer = g.Create(dev, CreateCommittedResource2, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0},
+                                     IID_ID3D12Resource);
+    const uint64_t rd = g.Alloc(56);
+    assert(g.Com(buffer, slot::ResourceGetDesc, {rd}) == rd && g.R64(rd + 16) == 4096);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreateCommittedResource2, {hp, 0, desc1(3, 16, 16, 1, 28, 4), 0, 0, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreateCommittedResource2, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0x1234, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+
+    // CreatePlacedResource1 in a buffer heap keeps a reference on the heap.
+    uint8_t hdesc[48] = {};
+    const uint64_t hsize = 1 << 20;
+    const uint32_t upload = 2, one = 1, buffers_only = 0xC0;
+    std::memcpy(hdesc, &hsize, 8);
+    std::memcpy(hdesc + 8, &upload, 4);
+    std::memcpy(hdesc + 20, &one, 4);
+    std::memcpy(hdesc + 24, &one, 4);
+    std::memcpy(hdesc + 40, &buffers_only, 4);
+    const uint64_t heap = g.Create(dev, slot::CreateHeap, {g.Put(hdesc, 48)}, IID_ID3D12Heap);
+    const uint64_t placed = g.Create(dev, CreatePlacedResource1, {heap, 0, desc1(1, 8192, 1, 1, 0), 0xAC3, 0},
+                                     IID_ID3D12Resource);
+    assert(br.RefCount(heap) == 2);
+    assert(g.Hr(placed, slot::Map, {0, 0, out}) == S_OK && g.R64(out) != 0);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreatePlacedResource1, {heap, 0, desc1(1, 8192, 1, 1, 0, 2), 0xAC3, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+
+    // CreateCommandQueue1: the creator ID is accepted; the queue reports its description.
+    const uint32_t qdesc[4] = {2, 0, 0, 0};   // COMPUTE
+    const uint64_t queue = g.Create(dev, CreateCommandQueue1, {g.Put(qdesc, 16), g.Put(IID_ID3D12Device10)},
+                                    IID_ID3D12CommandQueue);
+    const uint64_t qd = g.Alloc(16);
+    assert(g.Com(queue, slot::QueueGetDesc, {qd}) == qd && g.R32(qd) == 2);
+
+    // Methods with no Metal mapping are pending slots with E_NOTIMPL.
+    assert(g.Hr(dev, SetBackgroundProcessingMode, {0, 0, 0, 0}) == E_NOTIMPL);
+    assert(g.Hr(dev, ShaderCacheControl, {1, 1}) == E_NOTIMPL);
+    assert(g.Hr(dev, CreateCommittedResource3, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0, 0, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_NOTIMPL);
+    assert(br.PendingCalls().count("ID3D12Device10::SetBackgroundProcessingMode") == 1);
+    assert(br.PendingCalls().count("ID3D12Device10::GetResourceAllocationInfo2") == 0);
+    assert(br.PendingCalls().count("ID3D12Device10::CreateCommandQueue1") == 0);
+
+    for (uint64_t o : {queue, placed, buffer, list, alloc}) g.Release(o);
+    assert(g.Release(heap) == 0);
+    assert(g.Release(dev) == 0);
+    assert(g.Release(adapter) == 0);
+    assert(g.Release(factory) == 0);
+    assert(br.LiveObjects() == 0);
+    std::cout << "[x64_d3d12_bridge] Device6..10 QueryInterface and Device8/9 methods OK" << std::endl;
+}
+
 // The identity every adapter query answers with (Esteban's rule, Lote 74): the real Apple GPU,
 // never another brand and never zeros -- VendorId 0x106B and a DeviceId != 0, the same in GetDesc,
 // GetDesc1, GetDesc2 and GetDesc3 and the same on a second enumeration, with the real VRAM. AoM
@@ -1751,6 +1913,7 @@ int main() {
     TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();
+    TestDeviceInterfaces();
     {
         std::string first;
         const size_t n = CountRts0(rts0_dir, &first);
