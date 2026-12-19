@@ -428,7 +428,7 @@ struct D3D12_RENDER_TARGET_BLEND_DESC {
     uint8_t RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 };
 
-constexpr uint32_t kMaxRenderTargets = 4;   // gpu::GpuPipelineDesc::color[4]
+constexpr uint32_t kMaxRenderTargets = 8;   // gpu::GpuPipelineDesc::color[8]
 
 struct D3D12_BLEND_DESC {
     int32_t AlphaToCoverageEnable = 0;   // unsupported: PSO creation fails

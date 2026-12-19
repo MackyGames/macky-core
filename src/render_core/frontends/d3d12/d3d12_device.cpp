@@ -811,7 +811,7 @@ void D3D12GraphicsCommandList::OMSetRenderTargets(uint32_t count, const D3D12_CP
                                                   bool single_handle_range, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
     if (!Recording("OMSetRenderTargets")) return;
     if (count > kMaxRenderTargets) {
-        Log("OMSetRenderTargets: more than 4 render targets (gpu::GpuRenderPassDesc limit)");
+        Log("OMSetRenderTargets: more than 8 render targets (gpu::GpuRenderPassDesc limit)");
         count = kMaxRenderTargets;
     }
     GpuTexture* next[kMaxRenderTargets]{};
@@ -2321,7 +2321,7 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreateGraphicsPipelineStateFrom
         return nullptr;
     };
     if (!desc.VS.msl || !desc.VS.entry) return fail("vertex shader missing");
-    if (desc.NumRenderTargets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (desc.NumRenderTargets > kMaxRenderTargets) return fail("more than 8 render targets");
     if (desc.SampleDesc.Count != 1) return fail("MSAA pipelines are not supported yet");
     if (desc.BlendState.AlphaToCoverageEnable) return fail("AlphaToCoverageEnable is not supported yet");
     const D3D12_RASTERIZER_DESC& rs = desc.RasterizerState;
@@ -2461,7 +2461,7 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
     if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
     if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
     if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
-    if (s.num_render_targets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (s.num_render_targets > kMaxRenderTargets) return fail("more than 8 render targets");
     if (s.sample_count > 1) return fail("MSAA pipelines are not supported yet");
     if (s.alpha_to_coverage) return fail("AlphaToCoverageEnable is not supported yet");
 

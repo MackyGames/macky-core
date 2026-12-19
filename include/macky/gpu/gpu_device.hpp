@@ -110,7 +110,7 @@ struct GpuRenderPassDesc {
         float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         bool store = true;
     };
-    Color color[4]{};
+    Color color[8]{};
     uint8_t color_count = 0;
     GpuTexture* depth_stencil = nullptr;
     bool clear_depth = false;

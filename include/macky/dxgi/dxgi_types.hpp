@@ -37,6 +37,8 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_R8G8B8A8_UNORM = 28,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29,
     DXGI_FORMAT_R8G8B8A8_UINT = 30,
+    DXGI_FORMAT_R8G8B8A8_SNORM = 31,
+    DXGI_FORMAT_R8G8B8A8_SINT = 32,
     DXGI_FORMAT_R16G16_FLOAT = 34,
     DXGI_FORMAT_R16G16_UNORM = 35,
     DXGI_FORMAT_R16G16_SNORM = 37,
@@ -113,6 +115,7 @@ constexpr gpu::GpuFormat ToGpuFormat(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16_FLOAT: return gpu::GpuFormat::RG16Float;
         case DXGI_FORMAT_R32_FLOAT: return gpu::GpuFormat::R32Float;
         case DXGI_FORMAT_D32_FLOAT: return gpu::GpuFormat::D32Float;
+        case DXGI_FORMAT_D16_UNORM: return gpu::GpuFormat::D32Float;
         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return gpu::GpuFormat::D32Float_S8;
         case DXGI_FORMAT_D24_UNORM_S8_UINT: return gpu::GpuFormat::D32Float_S8;
         case DXGI_FORMAT_R16_FLOAT: return gpu::GpuFormat::R16Float;
@@ -298,6 +301,8 @@ constexpr gpu::GpuVertexFormat ToGpuVertexFormat(DXGI_FORMAT f) {
         case DXGI_FORMAT_B8G8R8A8_UNORM: return gpu::GpuVertexFormat::UChar4N_BGRA;
         case DXGI_FORMAT_R8G8B8A8_UNORM: return gpu::GpuVertexFormat::UChar4N;
         case DXGI_FORMAT_R8G8B8A8_UINT: return gpu::GpuVertexFormat::UChar4;
+        case DXGI_FORMAT_R8G8B8A8_SNORM: return gpu::GpuVertexFormat::Char4N;
+        case DXGI_FORMAT_R8G8B8A8_SINT: return gpu::GpuVertexFormat::Char4;
         case DXGI_FORMAT_R16G16_SNORM: return gpu::GpuVertexFormat::Short2N;
         case DXGI_FORMAT_R16G16B16A16_SNORM: return gpu::GpuVertexFormat::Short4N;
         case DXGI_FORMAT_R16G16_SINT: return gpu::GpuVertexFormat::Short2;
@@ -320,6 +325,8 @@ constexpr uint32_t VertexFormatSize(DXGI_FORMAT f) {
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
         case DXGI_FORMAT_R16G16_SNORM:
         case DXGI_FORMAT_R16G16_SINT:
         case DXGI_FORMAT_R16G16_UNORM:

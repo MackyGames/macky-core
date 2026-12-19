@@ -240,6 +240,8 @@ MTLVertexFormat ToMtlVertexFormat(GpuVertexFormat f) {
         case GpuVertexFormat::UChar4N_BGRA: return MTLVertexFormatUChar4Normalized_BGRA;
         case GpuVertexFormat::UChar4N: return MTLVertexFormatUChar4Normalized;
         case GpuVertexFormat::UChar4: return MTLVertexFormatUChar4;
+        case GpuVertexFormat::Char4N: return MTLVertexFormatChar4Normalized;
+        case GpuVertexFormat::Char4: return MTLVertexFormatChar4;
         case GpuVertexFormat::Short2N: return MTLVertexFormatShort2Normalized;
         case GpuVertexFormat::Short4N: return MTLVertexFormatShort4Normalized;
         case GpuVertexFormat::Short2: return MTLVertexFormatShort2;
@@ -913,7 +915,7 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
             pd.vertexDescriptor = vd;
         }
 
-        for (uint32_t i = 0; i < desc.color_count && i < 4; ++i) {
+        for (uint32_t i = 0; i < desc.color_count && i < 8; ++i) {
             const GpuColorAttachmentDesc& c = desc.color[i];
             MTL4RenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
             ca.pixelFormat = ToMtlFormat(c.format);
@@ -1513,7 +1515,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
     @autoreleasepool {
         MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
         uint32_t w = 0, h = 0;
-        for (uint32_t i = 0; i < d.color_count && i < 4; ++i) {
+        for (uint32_t i = 0; i < d.color_count && i < 8; ++i) {
             const auto& c = d.color[i];
             if (!c.tex) continue;
             MTLRenderPassColorAttachmentDescriptor* ca = rp.colorAttachments[i];

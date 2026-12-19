@@ -78,6 +78,8 @@ enum class GpuVertexFormat : uint8_t {
     UChar4N_BGRA,
     UChar4N,
     UChar4,
+    Char4N,
+    Char4,
     Short2N,
     Short4N,
     Short2,
@@ -307,14 +309,14 @@ struct GpuPipelineDesc {
     uint8_t pad0 = 0;
     GpuFormat depth_stencil_format = GpuFormat::Invalid;
     uint16_t pad1 = 0;
-    GpuColorAttachmentDesc color[4]{};
+    GpuColorAttachmentDesc color[8]{};
     GpuVertexLayout layout{};
 
     bool operator==(const GpuPipelineDesc& o) const {
         return std::memcmp(this, &o, sizeof(*this)) == 0;
     }
 };
-static_assert(sizeof(GpuPipelineDesc) == 240, "GpuPipelineDesc must have no uninitialized padding");
+static_assert(sizeof(GpuPipelineDesc) == 288, "GpuPipelineDesc must have no uninitialized padding");
 
 inline uint64_t HashBytesFnv1a(const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);
