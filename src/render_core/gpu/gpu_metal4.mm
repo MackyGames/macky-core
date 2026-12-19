@@ -625,6 +625,12 @@ size_t GpuRingBuffer::FreeBlockCount() const {
 // GpuCompiler
 // ================================================================================================
 
+namespace {
+void RecordPipelineRefusal(prep::CompileGuard* guard, const std::string& key, const char* what,
+                           const std::string& metal_error);
+std::string RememberedPipelineReason(const prep::NegativeEntry& e, const char* what);
+} // namespace
+
 struct GpuCompiler::Impl {
     GpuDevice::Impl* dev = nullptr;
     id<MTL4Compiler> compiler;
@@ -660,6 +666,110 @@ struct GpuCompiler::Impl {
     // Guarded compiles still running in Metal (a compile past the cap keeps running after
     // GetPipeline gave up on it): no archive is serialized while any runs.
     std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
+
+    // A render pipeline (classic or mesh) not in the cache: the indexed archive segment that names
+    // `identity`, the OpenArchive'd files, then the compile, guarded under `key_text` when a guard
+    // is set. nil on failure with *why set (why may be null). Called without `mu` held.
+    id<MTLRenderPipelineState> BuildRender(MTL4PipelineDescriptor* pd, uint64_t identity, const std::string& key_text,
+                                           const char* stages, std::string* why, bool* from_archive) {
+        // Fast path: the one segment whose index names this pipeline (never a loop over every
+        // archive: Metal pays per archive asked). A miss falls through to the compiler.
+        id<MTL4Archive> segment = nil;
+        NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        std::shared_ptr<prep::CompileGuard> guard;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            guard = this->guard;
+            segment = SegmentFor(identity);
+            if (!segment && archives.count) explicit_archives = [archives copy];
+        }
+        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
+        // past the cap, or was refused): not compiled again, not even looked up.
+        const std::string guard_key = guard ? key_text : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
+                return nil;
+            }
+        }
+        id<MTLRenderPipelineState> pso = nil;
+        *from_archive = false;
+        if (segment) {
+            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
+        // archive): asked directly, as the caller chose them. The indexed store never loops.
+        for (id<MTL4Archive> archive in explicit_archives) {
+            if (pso) break;
+            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        NSError* err = nil;
+        std::string guard_error;
+        if (!pso && guard) {
+            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
+            // it, and the next start skips this key on this macOS build), and the wait stops at the
+            // cap. The synchronous call runs on its own thread so a hung compile only costs that
+            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
+            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
+            struct Box {
+                std::mutex mu;
+                id<MTLRenderPipelineState> pso = nil;
+            };
+            auto box = std::make_shared<Box>();
+            std::shared_ptr<std::atomic<int>> inflight = this->inflight;
+            const prep::CompileGuard::Outcome outcome = guard->Run(
+                guard_key, stages,
+                [&](prep::CompileGuard::Done done) {
+                    inflight->fetch_add(1);
+                    id<MTL4Compiler> c = compiler;
+                    MTL4CompilerTaskOptions* options = task_options;
+                    MTL4PipelineDescriptor* desc_copy = pd;
+                    std::thread([c, options, desc_copy, box, inflight, done] {
+                        @autoreleasepool {
+                            NSError* error = nil;
+                            id<MTLRenderPipelineState> state = [c newRenderPipelineStateWithDescriptor:desc_copy
+                                                                                          compilerTaskOptions:options
+                                                                                                        error:&error];
+                            {
+                                std::lock_guard<std::mutex> lock(box->mu);
+                                box->pso = state;
+                            }
+                            inflight->fetch_sub(1);   // before done(): a flush may follow it
+                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
+                        }
+                    }).detach();
+                },
+                &guard_error);
+            if (outcome == prep::CompileGuard::Outcome::Ok) {
+                std::lock_guard<std::mutex> lock(box->mu);
+                pso = box->pso;
+            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
+                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
+                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
+                if (why) *why = "compile timed out";
+                return nil;
+            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
+                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
+                return nil;
+            }
+        } else if (!pso) {
+            pso = [compiler newRenderPipelineStateWithDescriptor:pd
+                                                    compilerTaskOptions:task_options
+                                                                  error:&err];
+        }
+        if (!pso) {
+            const std::string metal_error = !guard_error.empty() ? guard_error
+                                            : err               ? std::string(err.localizedDescription.UTF8String)
+                                                                : std::string("unknown");
+            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
+            if (why) *why = "gpu pipeline build failed";
+            return nil;
+        }
+        return pso;
+    }
 
     MTL4FunctionDescriptor* FunctionDesc(GpuShader* s, uint32_t specialization) {
         MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
@@ -933,107 +1043,14 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         // Metal 4 pipelines take depth/stencil formats from the render pass, so
         // desc.depth_stencil_format only participates in the cache key.
 
-        // Fast path: the one segment whose index names this pipeline (never a loop over every
-        // archive: Metal pays per archive asked). A miss falls through to the compiler.
         const uint64_t identity = PipelineIdentity(desc);
-        id<MTL4Archive> segment = nil;
-        NSArray<id<MTL4Archive>>* explicit_archives = nil;
-        std::shared_ptr<prep::CompileGuard> guard;
-        {
-            std::lock_guard<std::mutex> lock(impl_->mu);
-            guard = impl_->guard;
-            segment = impl_->SegmentFor(identity);
-            if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
-        }
-        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
-        // past the cap, or was refused): not compiled again, not even looked up.
-        const std::string guard_key = guard ? GuardKey(desc) : std::string();
-        if (guard && guard->Negative()) {
-            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
-                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
-                return nullptr;
-            }
-        }
-        id<MTLRenderPipelineState> pso = nil;
+        char stages[64];
+        std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
+                      static_cast<unsigned long long>(desc.vertex_shader),
+                      static_cast<unsigned long long>(desc.fragment_shader));
         bool from_archive = false;
-        if (segment) {
-            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
-        // archive): asked directly, as the caller chose them. The indexed store never loops.
-        for (id<MTL4Archive> archive in explicit_archives) {
-            if (pso) break;
-            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        NSError* err = nil;
-        std::string guard_error;
-        if (!pso && guard) {
-            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
-            // it, and the next start skips this key on this macOS build), and the wait stops at the
-            // cap. The synchronous call runs on its own thread so a hung compile only costs that
-            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
-            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
-            struct Box {
-                std::mutex mu;
-                id<MTLRenderPipelineState> pso = nil;
-            };
-            auto box = std::make_shared<Box>();
-            std::shared_ptr<std::atomic<int>> inflight = impl_->inflight;
-            char stages[64];
-            std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
-                          static_cast<unsigned long long>(desc.vertex_shader),
-                          static_cast<unsigned long long>(desc.fragment_shader));
-            const prep::CompileGuard::Outcome outcome = guard->Run(
-                guard_key, stages,
-                [&](prep::CompileGuard::Done done) {
-                    inflight->fetch_add(1);
-                    id<MTL4Compiler> compiler = impl_->compiler;
-                    MTL4CompilerTaskOptions* options = impl_->task_options;
-                    MTL4RenderPipelineDescriptor* desc_copy = pd;
-                    std::thread([compiler, options, desc_copy, box, inflight, done] {
-                        @autoreleasepool {
-                            NSError* error = nil;
-                            id<MTLRenderPipelineState> state = [compiler newRenderPipelineStateWithDescriptor:desc_copy
-                                                                                          compilerTaskOptions:options
-                                                                                                        error:&error];
-                            {
-                                std::lock_guard<std::mutex> lock(box->mu);
-                                box->pso = state;
-                            }
-                            inflight->fetch_sub(1);   // before done(): a flush may follow it
-                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
-                        }
-                    }).detach();
-                },
-                &guard_error);
-            if (outcome == prep::CompileGuard::Outcome::Ok) {
-                std::lock_guard<std::mutex> lock(box->mu);
-                pso = box->pso;
-            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
-                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
-                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
-                if (why) *why = "compile timed out";
-                return nullptr;
-            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
-                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
-                return nullptr;
-            }
-        } else if (!pso) {
-            pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
-                                                    compilerTaskOptions:impl_->task_options
-                                                                  error:&err];
-        }
-        if (!pso) {
-            const std::string metal_error = !guard_error.empty() ? guard_error
-                                            : err               ? std::string(err.localizedDescription.UTF8String)
-                                                                : std::string("unknown");
-            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
-            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
-            if (why) *why = "gpu pipeline build failed";
-            return nullptr;
-        }
+        id<MTLRenderPipelineState> pso = impl_->BuildRender(pd, identity, GuardKey(desc), stages, why, &from_archive);
+        if (!pso) return nullptr;
         std::lock_guard<std::mutex> lock(impl_->mu);
         auto& bucket = impl_->pipelines[key];
         for (auto& p : bucket) {
