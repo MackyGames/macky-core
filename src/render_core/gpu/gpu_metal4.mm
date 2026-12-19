@@ -1417,7 +1417,7 @@ struct GpuCommandList::Impl {
     id<MTL4ArgumentTable> vtable;   // supportAttributeStrides: vertex streams + vertex-stage buffers
     id<MTL4ArgumentTable> ftable;
     id<MTL4ArgumentTable> ctable;   // compute stage (the caller's bindings)
-    id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments)
+    id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments, FillBuffer, FillTexture)
     GpuPipeline* pipeline = nullptr;
     GpuComputePipeline* compute = nullptr;          // set by SetComputePipeline
     GpuComputePipeline* encoder_compute = nullptr;  // the one set on `blit`
@@ -1748,6 +1748,167 @@ void GpuCommandList::CompactIndirectArguments(uint64_t dst, uint64_t src, uint32
     L.encoder_work = 0;
     L.ctable_set = false;
     L.encoder_compute = nullptr;
+}
+
+namespace {
+
+// UAV clears (D3D12 ClearUnorderedAccessView*): one thread per texel / 32-bit word. Compiled at
+// runtime like kCompactIndirectMsl (no Metal Toolchain needed). The value comes as raw bits.
+const char* kFillMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct FillTex {
+    uint4 value;
+    uint x, y, w, h;
+    uint slice, slices, level, pad;
+};
+struct FillBuf {
+    device uint* dst;
+    uint words;
+    uint value;
+};
+kernel void macky_fill_buffer(constant FillBuf& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < p.words) p.dst[gid] = p.value;
+}
+#define FILL_GUARD if (g.x >= p.w || g.y >= p.h || g.z >= p.slices) return; const uint2 c = uint2(p.x + g.x, p.y + g.y);
+kernel void macky_fill_2d_f(texture2d<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), c, p.level);
+}
+kernel void macky_fill_2d_u(texture2d<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, c, p.level);
+}
+kernel void macky_fill_2da_f(texture2d_array<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                             uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), c, p.slice + g.z, p.level);
+}
+kernel void macky_fill_2da_u(texture2d_array<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                             uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, c, p.slice + g.z, p.level);
+}
+kernel void macky_fill_3d_f(texture3d<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), uint3(c, p.slice + g.z), p.level);
+}
+kernel void macky_fill_3d_u(texture3d<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, uint3(c, p.slice + g.z), p.level);
+}
+)MSL";
+// Fixed keys: the source never changes. 0x6d61636b7966.. = "mackyf" + kernel index.
+constexpr uint64_t kFillHashBase = 0x6d61636b79660000ull;
+constexpr uint32_t kFillBufferThreads = 64;
+
+GpuComputePipeline* FillPipeline(GpuCompiler& c, uint32_t index, const char* entry, const uint32_t threads[3]) {
+    const uint64_t hash = kFillHashBase + index;
+    if (!c.CompileMsl(kFillMsl, entry, hash)) return nullptr;
+    return c.GetComputePipeline(hash, threads);
+}
+
+bool IsIntegerFormat(GpuFormat f) {
+    return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint;
+}
+
+} // namespace
+
+void GpuCommandList::FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern) {
+    Impl& L = *impl_;
+    assert(!(dst & 3) && !(bytes & 3));
+    if (!bytes) return;
+    size_t off = 0;
+    id<MTLBuffer> buf = L.dev->Resolve(dst, &off);
+    assert(buf && "FillBuffer: address is not a GPU allocation of this device");
+    if (!buf) return;
+    const uint8_t b0 = pattern & 0xFF;
+    const bool bytewise = pattern == b0 * 0x01010101u;
+    GpuComputePipeline* p = nullptr;
+    if (!bytewise) {
+        const uint32_t threads[3] = {kFillBufferThreads, 1, 1};
+        p = FillPipeline(*L.dev->compiler, 0, "macky_fill_buffer", threads);
+        assert(p && "FillBuffer: internal kernel failed to build");
+        if (!p) return;
+    }
+    L.OpenCompute();
+    // Earlier transfers and dispatches may touch the range (D3D12 orders a clear like a copy).
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    if (bytewise) {
+        [L.blit fillBuffer:buf range:NSMakeRange(off, bytes) value:b0];
+    } else {
+        struct Params {
+            uint64_t dst;
+            uint32_t words, value;
+        };
+        const Params prm{dst, static_cast<uint32_t>(bytes / 4), pattern};
+        GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+        std::memcpy(a.cpu, &prm, sizeof(prm));
+        [L.itable setAddress:a.gpu_address atIndex:0];
+        [L.blit setArgumentTable:L.itable];
+        [L.blit setComputePipelineState:p->pso];
+        [L.blit dispatchThreads:MTLSizeMake(prm.words, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kFillBufferThreads, 1, 1)];
+    }
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+}
+
+bool GpuCommandList::FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x,
+                                 uint32_t y, uint32_t w, uint32_t h, const uint32_t value[4]) {
+    Impl& L = *impl_;
+    assert(tex && value);
+    if (!tex || !value) return false;
+    const GpuTextureDesc& d = tex->desc;
+    if (IsBlockCompressed(d.format) || d.format == GpuFormat::D32Float || d.format == GpuFormat::D32Float_S8 ||
+        d.format == GpuFormat::RGB9E5Float || d.sample_count > 1 || !(d.usage & kUsageStorage))
+        return false;
+    if (d.type == GpuTextureType::Cube) return false;   // D3D12 has no cube UAVs
+    if (!w || !h || !slices) return true;
+    const bool integer = IsIntegerFormat(d.format);
+    uint32_t index = 0;
+    const char* entry = nullptr;
+    switch (d.type) {
+        case GpuTextureType::Tex2D: index = integer ? 2 : 1; entry = integer ? "macky_fill_2d_u" : "macky_fill_2d_f"; break;
+        case GpuTextureType::Tex2DArray:
+            index = integer ? 4 : 3;
+            entry = integer ? "macky_fill_2da_u" : "macky_fill_2da_f";
+            break;
+        case GpuTextureType::Tex3D: index = integer ? 6 : 5; entry = integer ? "macky_fill_3d_u" : "macky_fill_3d_f"; break;
+        default: return false;
+    }
+    const uint32_t threads[3] = {8, 8, 1};
+    GpuComputePipeline* p = FillPipeline(*L.dev->compiler, index, entry, threads);
+    assert(p && "FillTexture: internal kernel failed to build");
+    if (!p) return false;
+    struct Params {
+        uint32_t value[4];
+        uint32_t x, y, w, h;
+        uint32_t slice, slices, level, pad;
+    };
+    Params prm{{value[0], value[1], value[2], value[3]}, x, y, w, h, slice, slices, level, 0};
+    GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+    std::memcpy(a.cpu, &prm, sizeof(prm));
+    L.OpenCompute();
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [L.itable setAddress:a.gpu_address atIndex:0];
+    [L.itable setTexture:ToResourceID(tex->resource_id) atIndex:0];
+    [L.blit setArgumentTable:L.itable];
+    [L.blit setComputePipelineState:p->pso];
+    [L.blit dispatchThreads:MTLSizeMake(w, h, slices) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [L.blit barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+    return true;
 }
 
 void GpuCommandList::EndRenderPass() {
@@ -2570,7 +2731,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
         ad.label = @"macky.gpu.ctable";
         li->ctable = [I.device newArgumentTableWithDescriptor:ad error:&err];
         ad.maxBufferBindCount = 1;
-        ad.maxTextureBindCount = 0;
+        ad.maxTextureBindCount = 1;   // FillTexture
         ad.maxSamplerStateBindCount = 0;
         ad.label = @"macky.gpu.itable";
         li->itable = [I.device newArgumentTableWithDescriptor:ad error:&err];

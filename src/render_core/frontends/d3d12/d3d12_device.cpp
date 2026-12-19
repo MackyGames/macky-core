@@ -3,6 +3,7 @@
 #include "macky/dxgi/dxgi_device.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -889,6 +890,362 @@ void D3D12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE
         return;
     }
     depth_clears_.push_back({d->texture, cd, cs, depth, stencil});
+}
+
+// ---- UAV clears ----------------------------------------------------------------------------
+
+namespace {
+
+// Channel layout of a format, logical RGBA order (DXGI values: dxgiformat.h).
+enum class ChKind : uint8_t { kUnorm, kSnorm, kFloat, kUint, kSint };
+struct ChLayout {
+    uint8_t n = 0;          // 0: not a format a UAV clear handles
+    ChKind kind[4]{};
+    uint8_t bits[4]{};
+};
+
+ChLayout Layout(ChKind k, uint8_t n, uint8_t b0, uint8_t b1 = 0, uint8_t b2 = 0, uint8_t b3 = 0) {
+    ChLayout l;
+    l.n = n;
+    const uint8_t b[4] = {b0, b1 ? b1 : b0, b2 ? b2 : b0, b3 ? b3 : b0};
+    for (uint8_t i = 0; i < n; ++i) {
+        l.kind[i] = k;
+        l.bits[i] = b[i];
+    }
+    return l;
+}
+
+ChLayout ViewLayout(uint32_t f) {
+    using K = ChKind;
+    switch (f) {
+        case 2: return Layout(K::kFloat, 4, 32);    // R32G32B32A32_FLOAT
+        case 3: return Layout(K::kUint, 4, 32);     // _UINT
+        case 4: return Layout(K::kSint, 4, 32);     // _SINT
+        case 6: return Layout(K::kFloat, 3, 32);    // R32G32B32_FLOAT
+        case 7: return Layout(K::kUint, 3, 32);
+        case 8: return Layout(K::kSint, 3, 32);
+        case 10: return Layout(K::kFloat, 4, 16);   // R16G16B16A16_FLOAT
+        case 11: return Layout(K::kUnorm, 4, 16);
+        case 12: return Layout(K::kUint, 4, 16);
+        case 13: return Layout(K::kSnorm, 4, 16);
+        case 14: return Layout(K::kSint, 4, 16);
+        case 16: return Layout(K::kFloat, 2, 32);   // R32G32_FLOAT
+        case 17: return Layout(K::kUint, 2, 32);
+        case 18: return Layout(K::kSint, 2, 32);
+        case 24: return Layout(K::kUnorm, 4, 10, 10, 10, 2);   // R10G10B10A2_UNORM
+        case 25: return Layout(K::kUint, 4, 10, 10, 10, 2);    // R10G10B10A2_UINT
+        case 26: {                                              // R11G11B10_FLOAT
+            ChLayout l = Layout(K::kFloat, 3, 11, 11, 10);
+            return l;
+        }
+        case 28: return Layout(K::kUnorm, 4, 8);    // R8G8B8A8_UNORM
+        case 30: return Layout(K::kUint, 4, 8);
+        case 31: return Layout(K::kSnorm, 4, 8);
+        case 32: return Layout(K::kSint, 4, 8);
+        case 34: return Layout(K::kFloat, 2, 16);   // R16G16_FLOAT
+        case 35: return Layout(K::kUnorm, 2, 16);
+        case 36: return Layout(K::kUint, 2, 16);
+        case 37: return Layout(K::kSnorm, 2, 16);
+        case 38: return Layout(K::kSint, 2, 16);
+        case 41: return Layout(K::kFloat, 1, 32);   // R32_FLOAT
+        case 42: return Layout(K::kUint, 1, 32);
+        case 43: return Layout(K::kSint, 1, 32);
+        case 49: return Layout(K::kUnorm, 2, 8);    // R8G8_UNORM
+        case 50: return Layout(K::kUint, 2, 8);
+        case 51: return Layout(K::kSnorm, 2, 8);
+        case 52: return Layout(K::kSint, 2, 8);
+        case 54: return Layout(K::kFloat, 1, 16);   // R16_FLOAT
+        case 56: return Layout(K::kUnorm, 1, 16);
+        case 57: return Layout(K::kUint, 1, 16);
+        case 58: return Layout(K::kSnorm, 1, 16);
+        case 59: return Layout(K::kSint, 1, 16);
+        case 61: return Layout(K::kUnorm, 1, 8);    // R8_UNORM
+        case 62: return Layout(K::kUint, 1, 8);
+        case 63: return Layout(K::kSnorm, 1, 8);
+        case 64: return Layout(K::kSint, 1, 8);
+        case 87: return Layout(K::kUnorm, 4, 8);    // B8G8R8A8_UNORM (channels stay logical RGBA)
+        default: return {};
+    }
+}
+
+ChLayout StorageLayout(GpuFormat f) {
+    using K = ChKind;
+    switch (f) {
+        case GpuFormat::BGRA8: case GpuFormat::RGBA8: return Layout(K::kUnorm, 4, 8);
+        case GpuFormat::R8Uint: return Layout(K::kUint, 1, 8);
+        case GpuFormat::R16Uint: return Layout(K::kUint, 1, 16);
+        case GpuFormat::R32Uint: return Layout(K::kUint, 1, 32);
+        case GpuFormat::R16Float: return Layout(K::kFloat, 1, 16);
+        case GpuFormat::RG16Float: return Layout(K::kFloat, 2, 16);
+        case GpuFormat::RGBA16Float: return Layout(K::kFloat, 4, 16);
+        case GpuFormat::R32Float: return Layout(K::kFloat, 1, 32);
+        case GpuFormat::RG32Float: return Layout(K::kFloat, 2, 32);
+        case GpuFormat::RGBA32Float: return Layout(K::kFloat, 4, 32);
+        case GpuFormat::BGR10A2Unorm: case GpuFormat::RGB10A2Unorm: return Layout(K::kUnorm, 4, 10, 10, 10, 2);
+        case GpuFormat::RG11B10Float: return Layout(K::kFloat, 3, 11, 11, 10);
+        case GpuFormat::R8Unorm: return Layout(K::kUnorm, 1, 8);
+        case GpuFormat::RG8Unorm: return Layout(K::kUnorm, 2, 8);
+        case GpuFormat::RGBA16Unorm: return Layout(K::kUnorm, 4, 16);
+        default: return {};   // sRGB, depth, block-compressed, shared exponent: not UAV formats
+    }
+}
+
+uint32_t Mask(uint8_t bits) { return bits >= 32 ? 0xFFFFFFFFu : (1u << bits) - 1u; }
+
+uint32_t F32Bits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+float BitsF32(uint32_t b) {
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+
+// float16 <-> float, round to nearest even (IEEE half). NaN keeps a quiet NaN.
+uint32_t ToHalf(float f) {
+    const uint32_t x = F32Bits(f);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t ax = x & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) return sign | 0x7E00u;   // NaN
+    if (ax >= 0x47800000u) return sign | 0x7C00u;  // >= 65536 (and inf): inf
+    if (ax < 0x38800000u) {                        // below the smallest normal half: subnormal or 0
+        if (ax < 0x33000000u) return sign;         // under half of the smallest subnormal: zero
+        // value = m * 2^(e - 150); in units of the smallest subnormal (2^-24): m >> (126 - e).
+        const uint32_t e = ax >> 23, m = (ax & 0x7FFFFFu) | 0x800000u;
+        const uint32_t sh = 126 - e;               // >= 14
+        const uint32_t q = m >> sh, r = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+        return sign | (q + (r > half || (r == half && (q & 1u))));
+    }
+    uint32_t h = ((ax - 0x38000000u) >> 13);       // rebias 127 -> 15
+    const uint32_t r = ax & 0x1FFFu;
+    if (r > 0x1000u || (r == 0x1000u && (h & 1))) ++h;
+    return sign | h;
+}
+
+float FromHalf(uint32_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    if (e == 0) {
+        const float v = std::ldexp(static_cast<float>(m), -24);
+        return sign ? -v : v;
+    }
+    if (e == 31) return BitsF32(sign | 0x7F800000u | (m << 13));
+    return BitsF32(sign | ((e + 112) << 23) | (m << 13));
+}
+
+// Unsigned small floats (5-bit exponent, bias 15): float11 (6-bit mantissa), float10 (5-bit).
+float FromSmallFloat(uint32_t v, uint8_t bits) {
+    const uint32_t mb = bits - 5;
+    const uint32_t e = v >> mb, m = v & ((1u << mb) - 1u);
+    if (e == 0) return std::ldexp(static_cast<float>(m), -14 - static_cast<int>(mb));
+    if (e == 31) return m ? BitsF32(0x7FC00000u) : BitsF32(0x7F800000u);
+    return std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mb), static_cast<int>(e) - 15);
+}
+
+uint32_t EncodeFloat(ChKind k, uint8_t bits, float f) {
+    switch (k) {
+        case ChKind::kFloat:
+            if (bits == 32) return F32Bits(f);
+            if (bits == 16) {
+                if (f == f) f = std::max(-65504.0f, std::min(65504.0f, f));
+                return ToHalf(f);
+            }
+            // float11 / float10: no sign; finite values clamp to the largest, then truncate.
+            if (f != f) return bits == 11 ? 0x7C1u : 0x3E1u;
+            if (!(f > 0.0f)) return 0;
+            f = std::min(f, bits == 11 ? 65024.0f : 64512.0f);
+            return (ToHalf(f) >> (15 - bits)) & Mask(bits);   // drop the low mantissa bits
+        case ChKind::kUnorm: {
+            if (f != f) return 0;
+            f = std::max(0.0f, std::min(1.0f, f));
+            return static_cast<uint32_t>(std::nearbyint(f * static_cast<float>(Mask(bits))));
+        }
+        case ChKind::kSnorm: {
+            if (f != f) return 0;
+            f = std::max(-1.0f, std::min(1.0f, f));
+            const int32_t v = static_cast<int32_t>(std::nearbyint(f * static_cast<float>(Mask(bits - 1))));
+            return static_cast<uint32_t>(v) & Mask(bits);
+        }
+        default: return 0;
+    }
+}
+
+uint32_t DecodeToStorage(ChKind k, uint8_t bits, uint32_t v) {
+    switch (k) {
+        case ChKind::kUint: case ChKind::kSint: return v;
+        case ChKind::kFloat:
+            if (bits == 32) return v;
+            if (bits == 16) return F32Bits(FromHalf(v));
+            return F32Bits(FromSmallFloat(v, bits));
+        case ChKind::kUnorm: return F32Bits(static_cast<float>(v) / static_cast<float>(Mask(bits)));
+        case ChKind::kSnorm: {
+            const uint32_t sign = 1u << (bits - 1);
+            const int32_t s = static_cast<int32_t>((v ^ sign) - sign);   // sign-extend
+            return F32Bits(std::max(-1.0f, static_cast<float>(s) / static_cast<float>(Mask(bits - 1))));
+        }
+    }
+    return 0;
+}
+
+void LogUavOnce(const std::string& what) {
+    static std::set<std::string> seen;
+    if (seen.insert(what).second) std::fprintf(stderr, "[d3d12] %s\n", what.c_str());
+}
+
+} // namespace
+
+bool D3D12UavClearValue(DXGI_FORMAT view_format, GpuFormat storage, const uint32_t raw[4], bool is_float,
+                        uint32_t out[4], const char** why) {
+    const ChLayout v = ViewLayout(view_format), s = StorageLayout(storage);
+    if (!v.n) {
+        *why = "view format a UAV clear does not handle (typeless, sRGB, depth, packed 16-bit or compressed)";
+        return false;
+    }
+    if (!s.n) {
+        *why = "resource storage format a UAV clear does not handle";
+        return false;
+    }
+    if (v.n != s.n) {
+        *why = "view and resource formats have different channel counts";
+        return false;
+    }
+    for (uint8_t i = 0; i < v.n; ++i) {
+        if (v.bits[i] != s.bits[i]) {
+            *why = "view and resource formats have different channel sizes";
+            return false;
+        }
+    }
+    if (is_float)
+        for (uint8_t i = 0; i < v.n; ++i)
+            if (v.kind[i] == ChKind::kUint || v.kind[i] == ChKind::kSint) {
+                *why = "ClearUnorderedAccessViewFloat on an integer view format (invalid in D3D12; dropped like DXVK)";
+                return false;
+            }
+    for (uint8_t i = 0; i < 4; ++i) {
+        if (i >= v.n) {
+            out[i] = 0;
+            continue;
+        }
+        const uint32_t bits = is_float ? EncodeFloat(v.kind[i], v.bits[i], BitsF32(raw[i])) : raw[i] & Mask(v.bits[i]);
+        out[i] = DecodeToStorage(s.kind[i], s.bits[i], bits);
+    }
+    return true;
+}
+
+void D3D12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                            D3D12Resource* resource, const uint32_t values[4],
+                                                            uint32_t num_rects, const D3D12_RECT* rects) {
+    if (!Recording("ClearUnorderedAccessViewUint") || !values) return;
+    ClearUav(cpu, resource, values, false, num_rects, rects);
+}
+
+void D3D12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                             D3D12Resource* resource, const float values[4],
+                                                             uint32_t num_rects, const D3D12_RECT* rects) {
+    if (!Recording("ClearUnorderedAccessViewFloat") || !values) return;
+    uint32_t raw[4];
+    std::memcpy(raw, values, sizeof(raw));
+    ClearUav(cpu, resource, raw, true, num_rects, rects);
+}
+
+void D3D12GraphicsCommandList::ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Resource* resource, const uint32_t raw[4],
+                                        bool is_float, uint32_t num_rects, const D3D12_RECT* rects) {
+    const char* what = is_float ? "ClearUnorderedAccessViewFloat" : "ClearUnorderedAccessViewUint";
+    auto skip = [&](const char* why) { LogUavOnce(std::string(what) + ": " + why + ": skipped"); };
+    const auto* entry = reinterpret_cast<const D3D12GpuDescriptor*>(cpu.ptr);
+    if (!resource || !entry) return skip("null resource or descriptor");
+    // The view as created (format, mip, slices, element size) when the slot still holds it;
+    // otherwise what the entry and the resource say (resource format, mip 0, every slice).
+    const D3D12UavView* view = nullptr;
+    if (uav_views_) {
+        auto it = uav_views_->find(cpu.ptr);
+        if (it != uav_views_->end() && it->second.resource == resource &&
+            std::memcmp(&it->second.entry, entry, sizeof(*entry)) == 0)
+            view = &it->second;
+    }
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = view && view->has_desc ? &view->desc : nullptr;
+    FlushBarriers();
+    EndPass();
+
+    if (GpuBuffer* b = resource->Buffer()) {
+        uint64_t va = entry->gpu_va, bytes = entry->metadata & 0xFFFFFFFFu;
+        uint32_t stride = 4;
+        if (desc) {
+            if (desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return skip("buffer with a texture view");
+            const bool is_raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
+            stride = is_raw ? 4u : desc->BufferStride();
+            if (!stride) return skip("typed buffer views (pending: not implemented in CreateUnorderedAccessView)");
+        }
+        if (!va || !bytes) return skip("empty buffer view");
+        if (va < b->gpu_address || va + bytes > b->gpu_address + b->size) return skip("buffer view outside the resource");
+        if (is_float) return skip("float clear of a raw / structured buffer (no format: invalid, as in vkd3d-proton)");
+        if ((va | bytes | stride) & 3) return skip("buffer view not 4-byte aligned");
+        const uint64_t elements = bytes / stride;
+        auto fill = [&](uint64_t first, uint64_t last) {
+            if (first >= last) return;
+            list_->FillBuffer(va + first * stride, static_cast<size_t>((last - first) * stride), raw[0]);
+        };
+        if (!num_rects || !rects) {
+            fill(0, elements);
+        } else {
+            for (uint32_t i = 0; i < num_rects; ++i)
+                fill(static_cast<uint64_t>(std::max<int32_t>(0, rects[i].left)),
+                     std::min<uint64_t>(elements, static_cast<uint64_t>(std::max<int32_t>(0, rects[i].right))));
+        }
+        return;
+    }
+
+    GpuTexture* t = resource->Texture();
+    if (!t) return skip("resource without storage");
+    if (!entry->texture_view_id) return skip("empty texture view");
+    MaterializeClears(t);   // a pending RTV clear of this texture comes first
+    ResourceShape shape;
+    if (!ShapeOf(resource->GetDesc(), &shape)) return skip("invalid resource description");
+    uint32_t mip = 0, first = 0, count = 0xFFFFFFFFu;
+    DXGI_FORMAT format = resource->GetDesc().Format;
+    if (desc) {
+        if (desc->Format != dxgi::DXGI_FORMAT_UNKNOWN) format = desc->Format;
+        switch (desc->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->u[0]; first = 0; count = 1; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE3D:   // FirstWSlice / WSize (-1: to the end)
+                mip = desc->u[0];
+                first = desc->u[1];
+                count = desc->u[2];
+                break;
+            default: return skip("texture view dimension not handled (MSAA or buffer)");
+        }
+    }
+    if (desc && desc->u[1] != 0 &&
+        (desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D))
+        return skip("plane slice != 0");
+    if (mip >= shape.mips) return skip("mip slice outside the resource");
+    const uint32_t w = std::max(1u, static_cast<uint32_t>(shape.width >> mip));
+    const uint32_t h = std::max(1u, shape.height >> mip);
+    const uint32_t layers = t->desc.type == GpuTextureType::Tex3D ? std::max(1u, shape.depth >> mip) : shape.array;
+    if (first >= layers) return skip("array / depth slice outside the resource");
+    count = std::min(count, layers - first);
+    uint32_t value[4];
+    const char* why = nullptr;
+    if (!D3D12UavClearValue(format, t->desc.format, raw, is_float, value, &why)) return skip(why);
+    auto fill = [&](int64_t l, int64_t tp, int64_t r, int64_t bt) {
+        l = std::max<int64_t>(l, 0);
+        tp = std::max<int64_t>(tp, 0);
+        r = std::min<int64_t>(r, w);
+        bt = std::min<int64_t>(bt, h);
+        if (l >= r || tp >= bt) return;
+        if (!list_->FillTexture(t, mip, first, count, static_cast<uint32_t>(l), static_cast<uint32_t>(tp),
+                                static_cast<uint32_t>(r - l), static_cast<uint32_t>(bt - tp), value))
+            skip("texture the gpu core cannot write from a kernel (no ALLOW_UNORDERED_ACCESS or format)");
+    };
+    if (!num_rects || !rects) {
+        fill(0, 0, w, h);
+    } else {
+        for (uint32_t i = 0; i < num_rects; ++i) fill(rects[i].left, rects[i].top, rects[i].right, rects[i].bottom);
+    }
 }
 
 void D3D12GraphicsCommandList::RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports) {
@@ -1818,6 +2175,7 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_
     if (!IsQueueType(type) || !allocator) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
     l->clock_ = &clock_;
+    l->uav_views_ = &uav_views_;
     if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
     return l;
 }
@@ -1826,6 +2184,7 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateClosedCommandList(D
     if (!IsQueueType(type)) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
     l->clock_ = &clock_;
+    l->uav_views_ = &uav_views_;
     return l;
 }
 
@@ -2123,6 +2482,7 @@ std::unique_ptr<D3D12RootSignature> D3D12Device::CreateRootSignature(const RootS
 void D3D12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
+    if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
     *e = {};
     if (!desc) return;   // null CBV
     // IRDescriptorTableSetBuffer(entry, gpu_va, metadata = size).
@@ -2134,6 +2494,7 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
+    if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
     *e = {};
     if (!resource) return;   // null descriptor
     if (GpuBuffer* b = resource->Buffer()) {
@@ -2184,7 +2545,21 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
     *e = {};
-    if (!resource) return;
+    if (!resource) {
+        if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
+        return;
+    }
+    WriteUnorderedAccessView(resource, desc, e);
+    // Recorded even when the entry could not be filled (typed buffers): the clear then says why.
+    D3D12UavView& v = uav_views_[dest.ptr];
+    v.resource = resource;
+    v.has_desc = desc != nullptr;
+    v.desc = desc ? *desc : D3D12_UNORDERED_ACCESS_VIEW_DESC{};
+    v.entry = *e;
+}
+
+void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                           D3D12GpuDescriptor* e) {
     if (GpuBuffer* b = resource->Buffer()) {
         if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
             Pending("CreateUnorderedAccessView: buffer without a BUFFER view description");
@@ -2252,6 +2627,16 @@ void D3D12Device::CopyDescriptorsSimple(uint32_t count, D3D12_CPU_DESCRIPTOR_HAN
     // Entries are plain data (no references held), so a copy is a byte copy, as on Windows.
     std::memmove(reinterpret_cast<void*>(dest.ptr), reinterpret_cast<const void*>(src.ptr),
                  size_t(count) * GetDescriptorHandleIncrementSize(type));
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || uav_views_.empty()) return;
+    // The UAV records travel with the entries (read all first: the ranges may overlap).
+    const size_t inc = sizeof(D3D12GpuDescriptor);
+    std::vector<std::pair<size_t, D3D12UavView>> moved;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto it = uav_views_.find(src.ptr + i * inc);
+        if (it != uav_views_.end()) moved.emplace_back(dest.ptr + i * inc, it->second);
+    }
+    for (uint32_t i = 0; i < count; ++i) uav_views_.erase(dest.ptr + i * inc);
+    for (auto& m : moved) uav_views_[m.first] = m.second;
 }
 
 void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,

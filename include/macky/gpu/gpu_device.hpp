@@ -287,6 +287,18 @@ public:
     void CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
                                   uint32_t max_count, uint64_t count_address);
 
+    // Fills (D3D12 ClearUnorderedAccessView*). Compute work of the transfer encoder, in recording
+    // order, with barriers on both sides (earlier transfers and dispatches finish first; later ones
+    // see the result). FillBuffer writes the 32-bit `pattern` over [dst, dst + bytes) (both 4-byte
+    // aligned; fillBuffer when its four bytes are equal, a kernel otherwise). FillTexture writes
+    // `value` into texels [x, x + w) x [y, y + h) of `level`, array layers (Tex3D: depth slices)
+    // [slice, slice + slices). `value` is in the texture's sample type: raw uint4 for the integer
+    // formats (R8Uint, R16Uint, R32Uint), float4 bits otherwise (Metal converts to the format).
+    // The texture needs kUsageStorage; block-compressed and depth formats are refused (false).
+    void FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern);
+    bool FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x, uint32_t y,
+                     uint32_t w, uint32_t h, const uint32_t value[4]);
+
     // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
     // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of
     // the same command list; one query is active at a time. The caller must not reuse an index still in flight.
