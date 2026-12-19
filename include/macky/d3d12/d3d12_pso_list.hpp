@@ -1,5 +1,7 @@
 #pragma once
 
+#include "macky/d3d12/dxil_translator.hpp"
+
 // D3D12 pipeline list and the local DXIL source store (the D3D9 design of macky/pipeline_key.hpp,
 // with D3D12 keys; NX2Apple "Prewarm lists" / "The prepare step").
 //
@@ -90,6 +92,10 @@ static_assert(sizeof(D3D12PsoState) % 4 == 0, "D3D12PsoState is written in 32-bi
 void NormalizePsoState(D3D12PsoState* s);
 // FNV-1a 32 of the upper-cased semantic name ("TEXCOORD"); the converter reports "texcoord1".
 uint32_t SemanticHash(std::string_view name);
+
+// The emulation settings of a PSO with HS/DS/GS (DxilTranslator::TranslateEmulated): input
+// topology from its topology type, and its input layout for the vertex stage's stage-in function.
+DxilEmulation PsoEmulation(const D3D12PsoState& state);
 
 struct D3D12PsoKey {
     // DXIL content hashes (DxilContentHash). Graphics: VS, PS, DS, HS, GS. Compute: CS in [0].

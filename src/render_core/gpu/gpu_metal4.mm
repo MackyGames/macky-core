@@ -400,6 +400,8 @@ struct GpuPipeline {
     GpuPipelineDesc desc;
     id<MTLRenderPipelineState> pso;
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    bool mesh = false;               // emulation pipeline: DrawEmulated only
+    GpuEmulationPipelineDesc emu{};  // mesh: its desc (draw configuration)
 };
 
 struct GpuComputePipeline {
@@ -625,6 +627,12 @@ size_t GpuRingBuffer::FreeBlockCount() const {
 // GpuCompiler
 // ================================================================================================
 
+namespace {
+void RecordPipelineRefusal(prep::CompileGuard* guard, const std::string& key, const char* what,
+                           const std::string& metal_error);
+std::string RememberedPipelineReason(const prep::NegativeEntry& e, const char* what);
+} // namespace
+
 struct GpuCompiler::Impl {
     GpuDevice::Impl* dev = nullptr;
     id<MTL4Compiler> compiler;
@@ -637,6 +645,7 @@ struct GpuCompiler::Impl {
     mutable std::mutex mu;
     std::unordered_map<uint64_t, std::unique_ptr<GpuShader>> shaders;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> pipelines;
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> emu_pipelines;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuComputePipeline>>> compute_pipelines;
     size_t pipeline_count = 0;
     size_t archive_hits = 0;
@@ -660,6 +669,110 @@ struct GpuCompiler::Impl {
     // Guarded compiles still running in Metal (a compile past the cap keeps running after
     // GetPipeline gave up on it): no archive is serialized while any runs.
     std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
+
+    // A render pipeline (classic or mesh) not in the cache: the indexed archive segment that names
+    // `identity`, the OpenArchive'd files, then the compile, guarded under `key_text` when a guard
+    // is set. nil on failure with *why set (why may be null). Called without `mu` held.
+    id<MTLRenderPipelineState> BuildRender(MTL4PipelineDescriptor* pd, uint64_t identity, const std::string& key_text,
+                                           const char* stages, std::string* why, bool* from_archive) {
+        // Fast path: the one segment whose index names this pipeline (never a loop over every
+        // archive: Metal pays per archive asked). A miss falls through to the compiler.
+        id<MTL4Archive> segment = nil;
+        NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        std::shared_ptr<prep::CompileGuard> guard;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            guard = this->guard;
+            segment = SegmentFor(identity);
+            if (!segment && archives.count) explicit_archives = [archives copy];
+        }
+        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
+        // past the cap, or was refused): not compiled again, not even looked up.
+        const std::string guard_key = guard ? key_text : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
+                return nil;
+            }
+        }
+        id<MTLRenderPipelineState> pso = nil;
+        *from_archive = false;
+        if (segment) {
+            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
+        // archive): asked directly, as the caller chose them. The indexed store never loops.
+        for (id<MTL4Archive> archive in explicit_archives) {
+            if (pso) break;
+            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        NSError* err = nil;
+        std::string guard_error;
+        if (!pso && guard) {
+            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
+            // it, and the next start skips this key on this macOS build), and the wait stops at the
+            // cap. The synchronous call runs on its own thread so a hung compile only costs that
+            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
+            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
+            struct Box {
+                std::mutex mu;
+                id<MTLRenderPipelineState> pso = nil;
+            };
+            auto box = std::make_shared<Box>();
+            std::shared_ptr<std::atomic<int>> inflight = this->inflight;
+            const prep::CompileGuard::Outcome outcome = guard->Run(
+                guard_key, stages,
+                [&](prep::CompileGuard::Done done) {
+                    inflight->fetch_add(1);
+                    id<MTL4Compiler> c = compiler;
+                    MTL4CompilerTaskOptions* options = task_options;
+                    MTL4PipelineDescriptor* desc_copy = pd;
+                    std::thread([c, options, desc_copy, box, inflight, done] {
+                        @autoreleasepool {
+                            NSError* error = nil;
+                            id<MTLRenderPipelineState> state = [c newRenderPipelineStateWithDescriptor:desc_copy
+                                                                                          compilerTaskOptions:options
+                                                                                                        error:&error];
+                            {
+                                std::lock_guard<std::mutex> lock(box->mu);
+                                box->pso = state;
+                            }
+                            inflight->fetch_sub(1);   // before done(): a flush may follow it
+                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
+                        }
+                    }).detach();
+                },
+                &guard_error);
+            if (outcome == prep::CompileGuard::Outcome::Ok) {
+                std::lock_guard<std::mutex> lock(box->mu);
+                pso = box->pso;
+            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
+                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
+                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
+                if (why) *why = "compile timed out";
+                return nil;
+            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
+                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
+                return nil;
+            }
+        } else if (!pso) {
+            pso = [compiler newRenderPipelineStateWithDescriptor:pd
+                                                    compilerTaskOptions:task_options
+                                                                  error:&err];
+        }
+        if (!pso) {
+            const std::string metal_error = !guard_error.empty() ? guard_error
+                                            : err               ? std::string(err.localizedDescription.UTF8String)
+                                                                : std::string("unknown");
+            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
+            if (why) *why = "gpu pipeline build failed";
+            return nil;
+        }
+        return pso;
+    }
 
     MTL4FunctionDescriptor* FunctionDesc(GpuShader* s, uint32_t specialization) {
         MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
@@ -933,107 +1046,14 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         // Metal 4 pipelines take depth/stencil formats from the render pass, so
         // desc.depth_stencil_format only participates in the cache key.
 
-        // Fast path: the one segment whose index names this pipeline (never a loop over every
-        // archive: Metal pays per archive asked). A miss falls through to the compiler.
         const uint64_t identity = PipelineIdentity(desc);
-        id<MTL4Archive> segment = nil;
-        NSArray<id<MTL4Archive>>* explicit_archives = nil;
-        std::shared_ptr<prep::CompileGuard> guard;
-        {
-            std::lock_guard<std::mutex> lock(impl_->mu);
-            guard = impl_->guard;
-            segment = impl_->SegmentFor(identity);
-            if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
-        }
-        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
-        // past the cap, or was refused): not compiled again, not even looked up.
-        const std::string guard_key = guard ? GuardKey(desc) : std::string();
-        if (guard && guard->Negative()) {
-            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
-                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
-                return nullptr;
-            }
-        }
-        id<MTLRenderPipelineState> pso = nil;
+        char stages[64];
+        std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
+                      static_cast<unsigned long long>(desc.vertex_shader),
+                      static_cast<unsigned long long>(desc.fragment_shader));
         bool from_archive = false;
-        if (segment) {
-            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
-        // archive): asked directly, as the caller chose them. The indexed store never loops.
-        for (id<MTL4Archive> archive in explicit_archives) {
-            if (pso) break;
-            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        NSError* err = nil;
-        std::string guard_error;
-        if (!pso && guard) {
-            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
-            // it, and the next start skips this key on this macOS build), and the wait stops at the
-            // cap. The synchronous call runs on its own thread so a hung compile only costs that
-            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
-            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
-            struct Box {
-                std::mutex mu;
-                id<MTLRenderPipelineState> pso = nil;
-            };
-            auto box = std::make_shared<Box>();
-            std::shared_ptr<std::atomic<int>> inflight = impl_->inflight;
-            char stages[64];
-            std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
-                          static_cast<unsigned long long>(desc.vertex_shader),
-                          static_cast<unsigned long long>(desc.fragment_shader));
-            const prep::CompileGuard::Outcome outcome = guard->Run(
-                guard_key, stages,
-                [&](prep::CompileGuard::Done done) {
-                    inflight->fetch_add(1);
-                    id<MTL4Compiler> compiler = impl_->compiler;
-                    MTL4CompilerTaskOptions* options = impl_->task_options;
-                    MTL4RenderPipelineDescriptor* desc_copy = pd;
-                    std::thread([compiler, options, desc_copy, box, inflight, done] {
-                        @autoreleasepool {
-                            NSError* error = nil;
-                            id<MTLRenderPipelineState> state = [compiler newRenderPipelineStateWithDescriptor:desc_copy
-                                                                                          compilerTaskOptions:options
-                                                                                                        error:&error];
-                            {
-                                std::lock_guard<std::mutex> lock(box->mu);
-                                box->pso = state;
-                            }
-                            inflight->fetch_sub(1);   // before done(): a flush may follow it
-                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
-                        }
-                    }).detach();
-                },
-                &guard_error);
-            if (outcome == prep::CompileGuard::Outcome::Ok) {
-                std::lock_guard<std::mutex> lock(box->mu);
-                pso = box->pso;
-            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
-                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
-                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
-                if (why) *why = "compile timed out";
-                return nullptr;
-            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
-                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
-                return nullptr;
-            }
-        } else if (!pso) {
-            pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
-                                                    compilerTaskOptions:impl_->task_options
-                                                                  error:&err];
-        }
-        if (!pso) {
-            const std::string metal_error = !guard_error.empty() ? guard_error
-                                            : err               ? std::string(err.localizedDescription.UTF8String)
-                                                                : std::string("unknown");
-            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
-            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
-            if (why) *why = "gpu pipeline build failed";
-            return nullptr;
-        }
+        id<MTLRenderPipelineState> pso = impl_->BuildRender(pd, identity, GuardKey(desc), stages, why, &from_archive);
+        if (!pso) return nullptr;
         std::lock_guard<std::mutex> lock(impl_->mu);
         auto& bucket = impl_->pipelines[key];
         for (auto& p : bucket) {
@@ -1048,6 +1068,155 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         p->desc = desc;
         p->pso = pso;
         p->primitive = ToMtlPrimitive(desc.topology);
+        GpuPipeline* out = p.get();
+        bucket.push_back(std::move(p));
+        ++impl_->pipeline_count;
+        return out;
+    }
+}
+
+uint64_t GpuCompiler::EmulationPipelineIdentity(const GpuEmulationPipelineDesc& desc) {
+    // Tagged like compute identities, so a mesh pipeline never collides with a classic one.
+    uint64_t h = HashBytesFnv1a("mackymsh", 8);
+    const auto* b = reinterpret_cast<const uint8_t*>(&desc);
+    for (size_t i = 0; i < sizeof(desc); ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h | 1u;
+}
+
+GpuPipeline* GpuCompiler::GetEmulationPipeline(const GpuEmulationPipelineDesc& desc, std::string* why) {
+    @autoreleasepool {
+        if (why) why->clear();
+        const uint64_t identity = EmulationPipelineIdentity(desc);
+        GpuShader *vs = nullptr, *fs = nullptr, *stage_in = nullptr, *hs = nullptr, *ds = nullptr, *gs = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            for (auto& p : impl_->emu_pipelines[identity])
+                if (p->emu == desc) return p.get();
+            auto find = [&](uint64_t hash, GpuShader** out, const char* what) {
+                if (!hash) return true;
+                auto it = impl_->shaders.find(hash);
+                if (it == impl_->shaders.end()) {
+                    std::fprintf(stderr, "[gpu] GetEmulationPipeline: %s %016llx not loaded\n", what,
+                                 static_cast<unsigned long long>(hash));
+                    return false;
+                }
+                *out = it->second.get();
+                return true;
+            };
+            if (!desc.base.vertex_shader || !desc.stage_in || (!desc.geometry && !desc.domain) ||
+                (desc.hull != 0) != (desc.domain != 0)) {
+                if (why) *why = "emulation pipeline: incomplete stage set";
+                return nullptr;
+            }
+            if (!find(desc.base.vertex_shader, &vs, "vertex shader") || !find(desc.stage_in, &stage_in, "stage-in") ||
+                !find(desc.base.fragment_shader, &fs, "fragment shader") || !find(desc.hull, &hs, "hull shader") ||
+                !find(desc.domain, &ds, "domain shader") || !find(desc.geometry, &gs, "geometry shader")) {
+                if (why) *why = "emulation pipeline: shader not loaded";
+                return nullptr;
+            }
+        }
+        auto fn = [](id<MTLLibrary> lib, NSString* name, MTLFunctionConstantValues* cv) -> MTL4FunctionDescriptor* {
+            MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
+            fd.library = lib;
+            fd.name = name;
+            if (!cv) return fd;
+            MTL4SpecializedFunctionDescriptor* sd = [MTL4SpecializedFunctionDescriptor new];
+            sd.functionDescriptor = fd;
+            sd.constantValues = cv;
+            return sd;
+        };
+        // Function constants as IRRuntimeNewGeometryEmulationPipeline /
+        // IRRuntimeNewGeometryTessellationEmulationPipeline set them.
+        const bool tess = desc.hull != 0;
+        BOOL tess_enabled = tess ? YES : NO, stream_out = NO;
+        int32_t vs_size = static_cast<int32_t>(desc.vs_output_size);
+        float max_tf = desc.max_tess_factor;
+        MTLFunctionConstantValues* object_cv = [MTLFunctionConstantValues new];
+        [object_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+
+        MTL4MeshRenderPipelineDescriptor* pd = [MTL4MeshRenderPipelineDescriptor new];
+        pd.objectFunctionDescriptor = fn(vs->library, vs->entry, object_cv);
+        MTL4StaticLinkingDescriptor* object_link = [MTL4StaticLinkingDescriptor new];
+        MTL4StaticLinkingDescriptor* mesh_link = [MTL4StaticLinkingDescriptor new];
+        MTL4FunctionDescriptor* stage_in_fn = fn(stage_in->library, @"irconverter_stage_in_shader", nil);
+        if (tess) {
+            MTLFunctionConstantValues* hull_cv = [MTLFunctionConstantValues new];
+            [hull_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+            [hull_cv setConstantValue:&max_tf type:MTLDataTypeFloat withName:@"max_tessellation_factor_fc"];
+            // The stage-in and hull functions are linked to the object stage, the tessellator and
+            // the domain function to the mesh stage.
+            object_link.functionDescriptors = @[ stage_in_fn, fn(hs->library, @"irconverter_hull_shader", hull_cv) ];
+            mesh_link.functionDescriptors = @[ fn(hs->library, @"irconverter_tessellator", hull_cv),
+                                               fn(ds->library, @"irconverter_dxil_domain_shader", nil) ];
+            pd.meshStaticLinkingDescriptor = mesh_link;
+            if (gs) {
+                MTLFunctionConstantValues* gs_cv = [MTLFunctionConstantValues new];
+                [gs_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+                [gs_cv setConstantValue:&stream_out type:MTLDataTypeBool withName:@"streamOutEnabled"];
+                [gs_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+                pd.meshFunctionDescriptor = fn(gs->library, gs->entry, gs_cv);
+            } else {
+                NSString* passthrough = desc.tess_output_primitive == 1   ? @"irconverter_domain_shader_point_passthrough"
+                                        : desc.tess_output_primitive == 2 ? @"irconverter_domain_shader_line_passthrough"
+                                                                          : @"irconverter_domain_shader_triangle_passthrough";
+                pd.meshFunctionDescriptor = fn(ds->library, passthrough, nil);
+            }
+        } else {
+            MTLFunctionConstantValues* gs_cv = [MTLFunctionConstantValues new];
+            [gs_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+            [gs_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+            pd.meshFunctionDescriptor = fn(gs->library, gs->entry, gs_cv);
+            object_link.functionDescriptors = @[ stage_in_fn ];
+        }
+        pd.objectStaticLinkingDescriptor = object_link;
+        if (fs) {
+            pd.fragmentFunctionDescriptor = fn(fs->library, fs->entry, nil);
+        } else {
+            pd.rasterizationEnabled = NO;
+        }
+        const GpuPipelineDesc& b = desc.base;
+        for (uint32_t i = 0; i < b.color_count && i < 8; ++i) {
+            const GpuColorAttachmentDesc& c = b.color[i];
+            MTL4RenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
+            ca.pixelFormat = ToMtlFormat(c.format);
+            ca.blendingState = c.blend_enable ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+            ca.sourceRGBBlendFactor = ToMtlBlend(c.src_rgb);
+            ca.destinationRGBBlendFactor = ToMtlBlend(c.dst_rgb);
+            ca.rgbBlendOperation = ToMtlBlendOp(c.op_rgb);
+            ca.sourceAlphaBlendFactor = ToMtlBlend(c.src_alpha);
+            ca.destinationAlphaBlendFactor = ToMtlBlend(c.dst_alpha);
+            ca.alphaBlendOperation = ToMtlBlendOp(c.op_alpha);
+            ca.writeMask = ToMtlWriteMask(c.write_mask);
+        }
+        pd.rasterSampleCount = b.sample_count ? b.sample_count : 1;
+
+        char stages[128];
+        std::snprintf(stages, sizeof(stages), "vs:%016llx hs:%016llx ds:%016llx gs:%016llx fs:%016llx",
+                      static_cast<unsigned long long>(desc.base.vertex_shader),
+                      static_cast<unsigned long long>(desc.hull), static_cast<unsigned long long>(desc.domain),
+                      static_cast<unsigned long long>(desc.geometry),
+                      static_cast<unsigned long long>(desc.base.fragment_shader));
+        bool from_archive = false;
+        id<MTLRenderPipelineState> pso =
+            impl_->BuildRender(pd, identity, "mpso:" + prep::Hex64(identity), stages, why, &from_archive);
+        if (!pso) return nullptr;
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& bucket = impl_->emu_pipelines[identity];
+        for (auto& p : bucket)
+            if (p->emu == desc) return p.get();   // another thread built it meanwhile
+        if (from_archive) {
+            ++impl_->archive_hits;
+        } else if (!impl_->store_dir.empty() && !impl_->segment_of.count(identity)) {
+            impl_->unsaved.push_back(identity);
+        }
+        auto p = std::make_unique<GpuPipeline>();
+        p->desc = desc.base;
+        p->pso = pso;
+        p->mesh = true;
+        p->emu = desc;
         GpuPipeline* out = p.get();
         bucket.push_back(std::move(p));
         ++impl_->pipeline_count;
@@ -1416,6 +1585,7 @@ struct GpuCommandList::Impl {
     id<MTL4ComputeCommandEncoder> blit;
     id<MTL4ArgumentTable> vtable;   // supportAttributeStrides: vertex streams + vertex-stage buffers
     id<MTL4ArgumentTable> ftable;
+    id<MTL4ArgumentTable> mtable;   // object + mesh stages (emulation pipelines); mirrors vtable bindings
     id<MTL4ArgumentTable> ctable;   // compute stage (the caller's bindings)
     id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments, FillBuffer, FillTexture)
     GpuPipeline* pipeline = nullptr;
@@ -1551,6 +1721,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
     L.OpenBarrier(L.render, MTLStageVertex | MTLStageFragment);
     [L.render setArgumentTable:L.vtable atStages:MTLRenderStageVertex];
     [L.render setArgumentTable:L.ftable atStages:MTLRenderStageFragment];
+    [L.render setArgumentTable:L.mtable atStages:MTLRenderStageObject | MTLRenderStageMesh];
     L.pipeline = nullptr;
     if (L.active_query >= 0) L.SetQueryMode();
 }
@@ -1608,6 +1779,7 @@ void GpuCommandList::SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_addre
     assert(slot < kVertexBufferBase);
     if (stages & kStageVertex)
         [impl_->vtable setAddress:gpu_address attributeStride:MTLAttributeStrideStatic atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setAddress:gpu_address atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setAddress:gpu_address atIndex:slot];
     if (stages & kStageCompute) [impl_->ctable setAddress:gpu_address atIndex:slot];
 }
@@ -1617,6 +1789,7 @@ void GpuCommandList::SetTexture(uint8_t stages, uint32_t slot, const GpuTexture*
     const MTLResourceID id = ToResourceID(use_srgb && tex->srgb_resource_id ? tex->srgb_resource_id
                                                                             : tex->resource_id);
     if (stages & kStageVertex) [impl_->vtable setTexture:id atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setTexture:id atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setTexture:id atIndex:slot];
 }
 
@@ -1624,11 +1797,12 @@ void GpuCommandList::SetSampler(uint8_t stages, uint32_t slot, const GpuSampler*
     assert(slot < kMaxSamplerSlots && s);
     const MTLResourceID id = ToResourceID(s->resource_id);
     if (stages & kStageVertex) [impl_->vtable setSamplerState:id atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setSamplerState:id atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setSamplerState:id atIndex:slot];
 }
 
 void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, uint32_t base_instance) {
-    assert(impl_->render && impl_->pipeline);
+    assert(impl_->render && impl_->pipeline && !impl_->pipeline->mesh);
     [impl_->render drawPrimitives:impl_->pipeline->primitive
                       vertexStart:first
                       vertexCount:count
@@ -1808,6 +1982,29 @@ GpuComputePipeline* FillPipeline(GpuCompiler& c, uint32_t index, const char* ent
 
 bool IsIntegerFormat(GpuFormat f) {
     return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint;
+// metal_irconverter_runtime.h (MSC 4.0.3) structures and helpers, rebuilt here so the gpu core does
+// not depend on the converter: IRRuntimeDrawInfo, IRRuntimePrimitiveTypeVertexCount / Overlap,
+// IRRuntimeCalculateDrawInfoForGSEmulation / ForGSTSEmulation and the threadgroup counts.
+struct EmuDrawInfo {
+    uint16_t index_type;           // 0 non-indexed, 1 uint16, 2 uint32 (MTLIndexType + 1)
+    uint8_t primitive_topology;    // IRRuntimePrimitiveType
+    uint8_t threads_per_patch;
+    uint16_t max_input_prims_per_mesh_tg;
+    uint16_t object_tg_vertex_stride;
+    uint16_t mesh_tg_primitive_stride;
+    uint16_t gs_instance_count;
+    uint16_t patches_per_object_tg;
+    uint16_t input_control_points_per_patch;
+    uint64_t index_buffer;
+};
+static_assert(sizeof(EmuDrawInfo) == 24, "IRRuntimeDrawInfo layout");
+
+uint32_t EmuPrimitiveVertexCount(uint8_t p) {
+    static const uint8_t k[8] = {1, 2, 2, 3, 3, 4, 6, 4};   // point, line, line strip, tri, tri strip, line adj, tri adj, line strip adj
+    return p < 8 ? k[p] : 0;
+}
+uint32_t EmuPrimitiveOverlap(uint8_t p) {
+    return p == 2 ? 1u : p == 4 ? 2u : p == 7 ? 3u : 0u;   // strips only
 }
 
 } // namespace
@@ -1909,6 +2106,74 @@ bool GpuCommandList::FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice
     L.ctable_set = false;
     L.encoder_compute = nullptr;
     return true;
+void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
+    Impl& L = *impl_;
+    assert(L.render && L.pipeline && L.pipeline->mesh);
+    const GpuEmulationPipelineDesc& e = L.pipeline->emu;
+    const bool tess = e.hull != 0;
+    EmuDrawInfo info{};
+    info.index_type = d.indexed ? (d.index32 ? 2 : 1) : 0;
+    info.primitive_topology = d.primitive;
+    info.index_buffer = d.indexed ? d.index_buffer : 0;
+    uint32_t object_tg_threads = 0, mesh_tg_threads = 0, stride = 0, non_provoking = 0;
+    if (tess) {
+        // IRRuntimeCalculateDrawInfoForGSTSEmulation: the mesh threadgroup overlaps tessellated
+        // primitives by 0 (points), 1 (lines) or 2 (triangles).
+        const uint32_t overlap = e.tess_output_primitive == 1 ? 0u : e.tess_output_primitive == 2 ? 1u : 2u;
+        info.mesh_tg_primitive_stride = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg - overlap);
+        stride = e.hs_patches_per_object_tg * e.hs_input_control_points;
+        info.object_tg_vertex_stride = static_cast<uint16_t>(stride);
+        info.patches_per_object_tg = static_cast<uint16_t>(e.hs_patches_per_object_tg);
+        info.threads_per_patch = static_cast<uint8_t>(e.hs_object_threads_per_patch);
+        info.input_control_points_per_patch = static_cast<uint16_t>(e.hs_input_control_points);
+        info.gs_instance_count = static_cast<uint16_t>(e.gs_instance_count);
+        info.max_input_prims_per_mesh_tg = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        object_tg_threads = e.hs_patches_per_object_tg * e.hs_object_threads_per_patch;
+        mesh_tg_threads = e.max_input_prims_per_mesh_tg;
+    } else {
+        // IRRuntimeCalculateDrawInfoForGSEmulation: 16 KB of payload (32 for metadata) and 256
+        // object threads bound the primitives one object threadgroup takes.
+        const uint32_t pv = EmuPrimitiveVertexCount(d.primitive);
+        if (!pv || !e.vs_output_size) return;
+        const uint32_t max_vertices_by_payload = ((16384u - 32u) / e.vs_output_size) / pv * pv;
+        uint32_t prims = std::min(max_vertices_by_payload / pv, 1024u * e.max_input_prims_per_mesh_tg);
+        prims = std::min(prims, 256u / pv);
+        stride = prims * pv;
+        info.threads_per_patch = static_cast<uint8_t>(pv);
+        info.max_input_prims_per_mesh_tg = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        info.object_tg_vertex_stride = static_cast<uint16_t>(stride);
+        info.mesh_tg_primitive_stride = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        info.gs_instance_count = static_cast<uint16_t>(d.instances);   // as the runtime passes it
+        info.patches_per_object_tg = static_cast<uint16_t>(prims);
+        info.input_control_points_per_patch = static_cast<uint16_t>(pv);
+        non_provoking = EmuPrimitiveOverlap(d.primitive);
+        object_tg_threads = stride + non_provoking;
+        mesh_tg_threads = e.max_input_prims_per_mesh_tg;
+    }
+    if (!stride || !object_tg_threads || !mesh_tg_threads || d.count <= non_provoking || !d.instances) return;
+    const uint32_t groups = (d.count - non_provoking + stride - 1) / stride;
+
+    // IRRuntimeDrawParams (IRRuntimeDrawArgument or IRRuntimeDrawIndexedArgument) then the info.
+    uint32_t dp[6] = {};
+    dp[0] = d.count;
+    dp[1] = d.instances;
+    dp[2] = d.start;
+    if (d.indexed) {
+        std::memcpy(&dp[3], &d.base_vertex, 4);
+        dp[4] = d.base_instance;
+    } else {
+        dp[3] = d.base_instance;
+    }
+    GpuAllocation a = L.ring->Allocate(sizeof(dp) + sizeof(info), 16);
+    std::memcpy(a.cpu, dp, sizeof(dp));
+    std::memcpy(static_cast<uint8_t*>(a.cpu) + sizeof(dp), &info, sizeof(info));
+    [L.mtable setAddress:a.gpu_address atIndex:4];                   // kIRArgumentBufferDrawArgumentsBindPoint
+    [L.mtable setAddress:a.gpu_address + sizeof(dp) atIndex:5];      // kIRArgumentBufferUniformsBindPoint
+    if (d.vertex_buffers) [L.mtable setAddress:d.vertex_buffers atIndex:6];   // kIRVertexBufferBindPoint
+    if (tess) [L.render setObjectThreadgroupMemoryLength:15360 atIndex:0];
+    [L.render drawMeshThreadgroups:MTLSizeMake(groups, d.instances, 1)
+       threadsPerObjectThreadgroup:MTLSizeMake(object_tg_threads, 1, 1)
+         threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg_threads, 1, 1)];
 }
 
 void GpuCommandList::EndRenderPass() {
@@ -2728,6 +2993,8 @@ GpuCommandList* GpuDevice::BeginCommandList() {
         ad.supportAttributeStrides = NO;
         ad.label = @"macky.gpu.ftable";
         li->ftable = [I.device newArgumentTableWithDescriptor:ad error:&err];
+        ad.label = @"macky.gpu.mtable";
+        li->mtable = [I.device newArgumentTableWithDescriptor:ad error:&err];
         ad.label = @"macky.gpu.ctable";
         li->ctable = [I.device newArgumentTableWithDescriptor:ad error:&err];
         ad.maxBufferBindCount = 1;
@@ -2735,7 +3002,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
         ad.maxSamplerStateBindCount = 0;
         ad.label = @"macky.gpu.itable";
         li->itable = [I.device newArgumentTableWithDescriptor:ad error:&err];
-        if (!li->vtable || !li->ftable || !li->ctable || !li->itable) {
+        if (!li->vtable || !li->ftable || !li->mtable || !li->ctable || !li->itable) {
             std::fprintf(stderr, "[gpu] newArgumentTable failed: %s\n",
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;

@@ -433,6 +433,13 @@ public:
     // Usable compute PSOs: the gpu pipeline (threadgroup size from the shader's reflection).
     gpu::GpuComputePipeline* ComputePipeline() const { return compute_pipeline_; }
     bool FromMetallib() const { return metallib_; }
+    // A PSO with HS/DS/GS: one Metal Shader Converter emulation (mesh) pipeline for every IA
+    // topology; draws go through gpu::GpuCommandList::DrawEmulated. Null otherwise.
+    gpu::GpuPipeline* EmulationPipeline() const { return emulation_; }
+    // Emulated PSOs: HS input control points (0 without tessellation) and the GS input primitive
+    // (IRInputPrimitive, 0 without a GS), to check the IA topology of each draw.
+    uint32_t ControlPoints() const { return control_points_; }
+    uint32_t GeometryInputPrimitive() const { return gs_input_primitive_; }
     // D3D12RootSignature::LayoutHash of the root signature the shaders were converted with (0 when
     // the PSO named none: its shaders carry their own RTS0 and nothing is checked at the draw).
     uint64_t RootLayoutHash() const { return root_layout_hash_; }
@@ -450,6 +457,9 @@ private:
     gpu::GpuPipelineDesc desc_{};
     gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
     gpu::GpuComputePipeline* compute_pipeline_ = nullptr;
+    gpu::GpuPipeline* emulation_ = nullptr;
+    uint32_t control_points_ = 0;
+    uint32_t gs_input_primitive_ = 0;
     gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     std::string unusable_reason_;
@@ -465,6 +475,11 @@ struct D3D12MetallibPipelineDesc {
     const DxilTranslation* vs = nullptr;
     const DxilTranslation* ps = nullptr;   // may be null (depth-only)
     bool other_stages = false;             // HS / DS / GS present
+    // With other_stages: every stage converted with TranslateEmulated (VS with the PSO input layout,
+    // ps too when present). hs and ds come together; gs may be alone or follow them.
+    const DxilTranslation* hs = nullptr;
+    const DxilTranslation* ds = nullptr;
+    const DxilTranslation* gs = nullptr;
     D3D12PsoState state;
     const RootSignatureDesc* root_signature = nullptr;   // the one the shaders were converted with
 };
@@ -631,6 +646,11 @@ private:
     void SetRootSignature(RootBindings& b, const D3D12RootSignature* sig);
     void BindConverterArguments();
     void BindComputeArguments();
+    // A draw with an emulation PSO (EmulationPipeline): IRRuntimeVertexBuffers from the bound
+    // vertex buffer views, then gpu::GpuCommandList::DrawEmulated.
+    void EncodeEmulatedDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
+                            bool index32, uint32_t start_instance);
+    uint8_t emu_primitive_ = 3;   // IRRuntimePrimitiveType of the draw PrepareDraw accepted
     void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
                         bool index32, uint32_t start_instance);
     bool InPass(const gpu::GpuTexture* t) const;
@@ -841,6 +861,9 @@ public:
     // slice cannot express it.
     bool BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& desc, gpu::GpuPipelineDesc* out,
                                    std::string* why);
+    // The same for a PSO with HS/DS/GS (desc.other_stages): the emulation pipeline description.
+    bool BuildEmulationPipelineDesc(const D3D12MetallibPipelineDesc& desc, gpu::GpuEmulationPipelineDesc* out,
+                                    std::string* why);
     D3D12DropCounter& Drops() { return drops_; }
     // IDXGISwapChain::GetBuffer(index, ID3D12Resource): non-owning wrapper; while it lives the
     // swap chain refuses ResizeBuffers (DXGI_ERROR_INVALID_CALL).

@@ -2547,15 +2547,25 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
         key.root_signature = DxilContentHash(rs->root_sig_blob.data(), rs->root_sig_blob.size());
         sources_.PutRootSignature(key.root_signature, rs->root_sig_blob);
     }
-    std::vector<uint8_t> code;
+    std::vector<uint8_t> code[5];
+    bool present[5] = {};
+    for (size_t i = 0; i < stages.size(); ++i) present[i] = ReadBytecode(ex_, desc + stages[i].off, code[i]);
+    // HS / DS / GS: every stage converted for Metal Shader Converter's geometry/tessellation
+    // emulation (mesh pipeline), the VS with this PSO's input layout for its stage-in function.
+    const bool emulate = !compute && (present[2] || present[3] || present[4]);
+    const DxilEmulation emu = emulate ? PsoEmulation(key.state) : DxilEmulation{};
+    // D3D12_STREAM_OUTPUT_DESC.NumEntries (@96): stream output is not implemented (ignored).
+    if (!compute && R32(desc + 96) != 0) Pending("CreateGraphicsPipelineState with stream output (ignored)", 0);
     DxilTranslation t[5];
     size_t translated = 0;
     std::string reason;
     for (size_t i = 0; i < stages.size(); ++i) {
-        if (!ReadBytecode(ex_, desc + stages[i].off, code)) continue;
-        key.shaders[i] = DxilContentHash(code.data(), code.size());
-        sources_.PutShader(key.shaders[i], code.data(), code.size());
-        t[i] = translator_->Translate(code.data(), code.size(), stages[i].stage, rs ? &rs->root_sig : nullptr);
+        if (!present[i]) continue;
+        key.shaders[i] = DxilContentHash(code[i].data(), code[i].size());
+        sources_.PutShader(key.shaders[i], code[i].data(), code[i].size());
+        const RootSignatureDesc* root = rs ? &rs->root_sig : nullptr;
+        t[i] = emulate ? translator_->TranslateEmulated(code[i].data(), code[i].size(), stages[i].stage, root, emu)
+                       : translator_->Translate(code[i].data(), code[i].size(), stages[i].stage, root);
         if (!t[i].ok && reason.empty())
             reason = std::string(ShaderStageName(stages[i].stage)) + " shader rejected: " +
                      (t[i].reason.empty() ? t[i].error : t[i].reason);
@@ -2579,7 +2589,10 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
         D3D12MetallibPipelineDesc md;
         md.vs = t[0].ok ? &t[0] : nullptr;
         md.ps = t[1].ok ? &t[1] : nullptr;
-        md.other_stages = t[2].ok || t[3].ok || t[4].ok;
+        md.other_stages = emulate;
+        md.ds = present[2] ? &t[2] : nullptr;
+        md.hs = present[3] ? &t[3] : nullptr;
+        md.gs = present[4] ? &t[4] : nullptr;
         md.state = key.state;
         md.root_signature = rs ? &rs->root_sig : nullptr;
         pso = d->dev->CreatePipelineStateFromMetallib(md);

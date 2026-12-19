@@ -318,6 +318,52 @@ struct GpuPipelineDesc {
 };
 static_assert(sizeof(GpuPipelineDesc) == 288, "GpuPipelineDesc must have no uninitialized padding");
 
+// A Metal Shader Converter geometry / tessellation emulation pipeline: a mesh pipeline whose object
+// stage runs the converted VS (its "<entry>.dxil_irconverter_object_shader" function, plus the hull
+// stage with tessellation) and whose mesh stage runs the GS, or the DS behind a passthrough mesh
+// function (metal_irconverter_runtime.h, IRRuntimeNewGeometryEmulationPipeline and
+// IRRuntimeNewGeometryTessellationEmulationPipeline, rebuilt on MTL4MeshRenderPipelineDescriptor).
+// Shader fields are GpuCompiler shader hashes (LoadLibrary). The config fields come from the
+// converter's reflection and drive the draws (GpuCommandList::DrawEmulated).
+struct GpuEmulationPipelineDesc {
+    // fragment_shader, colors, sample count and depth format as usual; vertex_shader = the VS
+    // (entry = its object function); layout, topology and specialization stay zero.
+    GpuPipelineDesc base{};
+    uint64_t stage_in = 0;   // "irconverter_stage_in_shader" (synthesized for the PSO input layout)
+    uint64_t hull = 0;       // "irconverter_hull_shader"; its library also has "irconverter_tessellator". 0: GS only
+    uint64_t domain = 0;     // "irconverter_dxil_domain_shader"; its library also has the passthroughs
+    uint64_t geometry = 0;   // GS entry. 0 with tessellation: the domain library's passthrough
+    uint32_t vs_output_size = 0;                   // IRVSInfo vertex_output_size_in_bytes
+    uint32_t max_input_prims_per_mesh_tg = 0;      // GS reflection; DS reflection with a passthrough
+    uint32_t gs_instance_count = 1;                // GS [instance]; 1 for a passthrough
+    uint32_t hs_patches_per_object_tg = 0;         // IRHSInfo max_patches_per_object_threadgroup
+    uint32_t hs_input_control_points = 0;
+    uint32_t hs_object_threads_per_patch = 0;
+    float max_tess_factor = 0.0f;
+    uint8_t tess_output_primitive = 0;             // IRRuntimeTessellatorOutputPrimitive: 1 point, 2 line, 3/4 triangle
+    uint8_t pad[3] = {};
+
+    bool operator==(const GpuEmulationPipelineDesc& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+static_assert(sizeof(GpuEmulationPipelineDesc) == 352, "GpuEmulationPipelineDesc must have no uninitialized padding");
+
+// One draw of an emulation pipeline: what IRRuntime4Draw{,Indexed}{Primitives,Patches}*Emulation
+// encode (metal_irconverter_runtime.h).
+struct GpuEmulatedDraw {
+    // IRRuntimePrimitiveType: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip, 5 line
+    // with adjacency, 6 triangle with adjacency, 7 line strip with adjacency; patch lists use 3.
+    uint8_t primitive = 3;
+    bool indexed = false;
+    bool index32 = false;
+    uint32_t count = 0;            // vertices or indices per instance
+    uint32_t instances = 1;
+    uint32_t start = 0;            // first vertex, or first index
+    int32_t base_vertex = 0;
+    uint32_t base_instance = 0;
+    uint64_t index_buffer = 0;     // indexed: GPU address of the index buffer (index 0, not `start`)
+    uint64_t vertex_buffers = 0;   // GPU address of IRRuntimeVertexBuffers: 31 x {u64 address, u32 length, u32 stride}
+};
+
 inline uint64_t HashBytesFnv1a(const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);
     uint64_t h = 14695981039346656037ull;
