@@ -17,6 +17,7 @@
 #include "macky/dev_console.hpp"
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -99,6 +100,34 @@ const Iid kIidDevice2 = MakeIid(0x30baa41e, 0xb15b, 0x475c, 0xa0, 0xbb, 0x1a, 0x
 const Iid kIidDevice3 = MakeIid(0x81dadc15, 0x2bad, 0x4392, 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98);
 const Iid kIidDevice4 = MakeIid(0xe865df17, 0xa9ee, 0x46f9, 0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5);
 const Iid kIidDevice5 = MakeIid(0x8b4f173b, 0x2fea, 0x4b80, 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d);
+// ID3D12Device6..10 (wine/include/d3d12.idl; the same IIDs sit in AoM's AoMRT_s.exe at file offset
+// 0x480ee80 / 0x480ee90 and in its Agility SDK D3D12Core.dll).
+const Iid kIidDevice6 = MakeIid(0xc70b221b, 0x40e4, 0x4a17, 0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc);
+const Iid kIidDevice7 = MakeIid(0x5c014b53, 0x68a1, 0x4b9b, 0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b);
+const Iid kIidDevice8 = MakeIid(0x9218e6bb, 0xf944, 0x4f7e, 0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3);
+const Iid kIidDevice9 = MakeIid(0x4c80e962, 0xf032, 0x4f60, 0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c);
+const Iid kIidDevice10 = MakeIid(0x517f8718, 0xaa66, 0x49f9, 0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31);
+// Debug-layer interfaces (d3d12sdklayers.idl: Wine for InfoQueue / DebugDevice, microsoft/DirectX-Headers
+// for ID3D12DebugCommandList*). They are implemented by d3d12SDKLayers.dll, not by the runtime: the
+// Agility SDK D3D12Core.dll AoM ships does not even contain the ID3D12DebugCommandList IID. Without
+// the debug layer (D3D12GetDebugInterface answers DXGI_ERROR_SDK_COMPONENT_MISSING here) Windows
+// answers E_NOINTERFACE, so the bridge does the same without a "pending:" line (vkd3d's crosstest
+// d3d12_crosstest.h:549 reads the same contract: InfoQueue needs d3d12sdklayers.dll).
+const Iid kIidInfoQueue = MakeIid(0x0742a90b, 0xc387, 0x483f, 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58);
+const Iid kIidInfoQueue1 = MakeIid(0x2852dd88, 0xb484, 0x4c0c, 0xb6, 0xb1, 0x67, 0x16, 0x85, 0x00, 0xe6, 0x00);
+const Iid kIidDebugDevice = MakeIid(0x3febd6dd, 0x4973, 0x4787, 0x81, 0x94, 0xe4, 0x5f, 0x9e, 0x28, 0x92, 0x3e);
+const Iid kIidDebugDevice1 = MakeIid(0xa9b71770, 0xd099, 0x4a65, 0xa6, 0x98, 0x3d, 0xee, 0x10, 0x02, 0x0f, 0x88);
+const Iid kIidDebugDevice2 = MakeIid(0x60eccbc1, 0x378d, 0x4df1, 0x89, 0x4c, 0xf8, 0xac, 0x5c, 0xe4, 0xd7, 0xdd);
+const Iid kIidDebugCommandList = MakeIid(0x09e0bf36, 0x54ac, 0x484f, 0x88, 0x47, 0x4b, 0xae, 0xea, 0xb6, 0x05, 0x3f);
+const Iid kIidDebugCommandList1 = MakeIid(0x102ca951, 0x311b, 0x4b01, 0xb1, 0x1f, 0xec, 0xb8, 0x3e, 0x06, 0x1b, 0x37);
+const Iid kIidDebugCommandList2 = MakeIid(0xaeb575cf, 0x4e06, 0x48be, 0xba, 0x3b, 0xc4, 0x50, 0xfc, 0x96, 0x65, 0x2e);
+const Iid kIidDebugCommandList3 = MakeIid(0x197d5e15, 0x4d37, 0x4d34, 0xaf, 0x78, 0x72, 0x4c, 0xd7, 0x0f, 0xdb, 0x1f);
+bool IsDebugLayerIid(const Iid& iid) {
+    for (const Iid* x : {&kIidInfoQueue, &kIidInfoQueue1, &kIidDebugDevice, &kIidDebugDevice1, &kIidDebugDevice2,
+                         &kIidDebugCommandList, &kIidDebugCommandList1, &kIidDebugCommandList2, &kIidDebugCommandList3})
+        if (*x == iid) return true;
+    return false;
+}
 const Iid kIidBlob = MakeIid(0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02);
 const Iid kIidDxgiObject = MakeIid(0xaec22fb8, 0x76f3, 0x4639, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e);
 const Iid kIidDxgiDeviceSubObject = MakeIid(0x3d3e0379, 0xf9de, 0x4d58, 0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6);
@@ -144,7 +173,7 @@ const char* KindInterface(Kind k) {
     switch (k) {
         case Kind::Factory: return "IDXGIFactory6";
         case Kind::Adapter: return "IDXGIAdapter4";
-        case Kind::Device: return "ID3D12Device5";
+        case Kind::Device: return "ID3D12Device10";
         case Kind::Queue: return "ID3D12CommandQueue";
         case Kind::Allocator: return "ID3D12CommandAllocator";
         case Kind::List: return "ID3D12GraphicsCommandList4";
@@ -182,7 +211,7 @@ std::vector<Iid> KindIids(Kind k) {
                     kIidSwapChain2, kIidSwapChain3, kIidSwapChain4};
         case Kind::Device:
             return {kIidUnknown, kIidD3D12Object, kIidDevice, kIidDevice1, kIidDevice2, kIidDevice3, kIidDevice4,
-                    kIidDevice5};
+                    kIidDevice5, kIidDevice6, kIidDevice7, kIidDevice8, kIidDevice9, kIidDevice10};
         case Kind::Queue: return with(d3d12_base, {kIidPageable, kIidCommandQueue});
         case Kind::Allocator: return with(d3d12_base, {kIidPageable, kIidCommandAllocator});
         case Kind::List:
@@ -220,6 +249,9 @@ struct Obj {
     // DXGI
     std::unique_ptr<DxgiFactory> factory;
     uint32_t factory_flags = 0;
+    // IDXGIFactory::MakeWindowAssociation: DXGI_MWA_* flags per window of this factory (a window
+    // never associated keeps DXGI's default, 0: Alt+Enter toggles its swap chain).
+    std::map<uint64_t, uint32_t> mwa;
     std::unique_ptr<DxgiAdapter> adapter;
     std::unique_ptr<DxgiSwapChain> swap;
     uint64_t hwnd = 0;
@@ -434,7 +466,7 @@ private:
             return kOk;
         }
         W64(ppv, 0);
-        if (o && ReadIid(riid, iid)) LogUnknownIid(o->kind, iid);
+        if (o && ReadIid(riid, iid) && !IsDebugLayerIid(iid)) LogUnknownIid(o->kind, iid);
         return kNoInterface;
     }
     // Hands a freshly created object (refs == 1) to the guest as `riid` through `ppv`.
@@ -593,6 +625,13 @@ private:
     void RegisterKmtExports();
     // IDXGIOutput of output `index` (one more reference on `adapter`, its parent), or nullptr.
     Obj* NewOutput(uint64_t adapter, uint32_t index);
+    // Full screen state of a swap chain: SetFullscreenState and DXGI's Alt+Enter take this path.
+    void SetFullscreen(Obj* s, bool on);
+    // DXGI's message hook (Alt+Enter on a swap chain's window), installed on the USER32 model
+    // once a swap chain or a window association exists.
+    void EnsureMessageHook();
+    void OnGuestMessage(const win32wnd::Message& m);
+    std::weak_ptr<X64Windowing> hooked_windowing_;
     // Wide string in guest memory (caller frees with ex_.HeapFree).
     uint64_t GuestWide(const std::string& s);
 };
@@ -777,7 +816,18 @@ const std::vector<std::string> kDevice = {
     // ID3D12Device5
     "CreateLifetimeTracker", "RemoveDevice", "EnumerateMetaCommands", "EnumerateMetaCommandParameters",
     "CreateMetaCommand", "CreateStateObject", "GetRaytracingAccelerationStructurePrebuildInfo",
-    "CheckDriverMatchingIdentifier"};
+    "CheckDriverMatchingIdentifier",
+    // ID3D12Device6
+    "SetBackgroundProcessingMode",
+    // ID3D12Device7
+    "AddToStateObject", "CreateProtectedResourceSession1",
+    // ID3D12Device8
+    "GetResourceAllocationInfo2", "CreateCommittedResource2", "CreatePlacedResource1",
+    "CreateSamplerFeedbackUnorderedAccessView", "GetCopyableFootprints1",
+    // ID3D12Device9
+    "CreateShaderCacheSession", "ShaderCacheControl", "CreateCommandQueue1",
+    // ID3D12Device10
+    "CreateCommittedResource3", "CreatePlacedResource2", "CreateReservedResource2"};
 const std::vector<std::string> kDeviceChild = {"GetDevice"};
 const std::vector<std::string> kQueue = {"UpdateTileMappings", "CopyTileMappings", "ExecuteCommandLists",
                                          "SetMarker", "BeginEvent", "EndEvent", "Signal", "Wait",
@@ -1020,8 +1070,33 @@ Impl Bridge::FactoryImpl() {
         W32(e.Arg(2), 1);
         return kOk;
     };
-    m["MakeWindowAssociation"] = [this](X64HybridExecutor&) -> uint64_t {
-        Pending("IDXGIFactory::MakeWindowAssociation (Alt+Enter / PrintScreen handling not modelled)", kOk);
+    // MakeWindowAssociation(WindowHandle, Flags), as Windows answers it (Wine dxgi/factory.c:171-191
+    // and its tests test_window_association, dxgi/tests/dxgi.c:7200, which pass on Windows):
+    // flags above DXGI_MWA_VALID (7) -> DXGI_ERROR_INVALID_CALL; a NULL window drops every
+    // association of this factory; otherwise the window's flags are replaced. The association is
+    // per factory: only the swap chain's own factory decides for its window (OnGuestMessage).
+    //  - DXGI_MWA_NO_WINDOW_CHANGES (1) / DXGI_MWA_NO_ALT_ENTER (2): Alt+Enter on the window is left
+    //    to the game.
+    //  - DXGI_MWA_NO_PRINT_SCREEN (4): kept, nothing to do on a Mac. Windows' DXGI only stops
+    //    its own PrintScreen capture of an exclusive-mode output; macOS has no PrintScreen key
+    //    (Cmd+Shift+3/4/5 are the system's and never reach the game) and there is no exclusive mode.
+    m["MakeWindowAssociation"] = [this](X64HybridExecutor& e) -> uint64_t {
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(2));
+        if (flags > 7u) return kDxgiInvalidCall;
+        Obj* f = Get(e.Arg(0), Kind::Factory);
+        if (!f) return kInvalidArg;
+        if (!e.Arg(1)) f->mwa.clear();
+        else f->mwa[e.Arg(1)] = flags;
+        EnsureMessageHook();
+        return kOk;
+    };
+    // GetWindowAssociation(pWindowHandle): NULL pointer -> DXGI_ERROR_INVALID_CALL; otherwise S_OK
+    // and a NULL window, even right after MakeWindowAssociation: what Windows returns (the Wine
+    // tests above check it there, dxgi/tests/dxgi.c:7283-7289; dxgi/factory.c:193-203).
+    m["GetWindowAssociation"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (!Get(e.Arg(0), Kind::Factory)) return kInvalidArg;
+        if (!e.Arg(1)) return kDxgiInvalidCall;
+        W64(e.Arg(1), 0);
         return kOk;
     };
     // CreateSwapChainForHwnd(pDevice = the D3D12 command queue, hWnd, pDesc, pFullscreenDesc,
@@ -1078,6 +1153,7 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     o->swap_factory = factory;
     Hold(o, queue);
     Hold(o, factory);
+    EnsureMessageHook();   // DXGI watches every swap chain's window for Alt+Enter by default
     // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: the latency semaphore, count = latency 1
     // (Wine dxgi/swapchain.c:3431-3435), through the kernel32 shim so the game can wait on it.
     if (d.Flags & dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
@@ -1091,6 +1167,57 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     }
     W64(pp, o->va);
     return kOk;
+}
+
+void Bridge::SetFullscreen(Obj* s, bool on) {
+    if (s->fullscreen == on) return;
+    s->fullscreen = on;
+    std::shared_ptr<X64Windowing> w = X64WindowingOf(ex_);
+    const win32wnd::HostWindowHooks hooks = w ? w->windows.Hooks() : win32wnd::HostWindowHooks{};
+    if (hooks.set_fullscreen) {
+        const uint64_t top = w->windows.TopLevelOf(s->hwnd);
+        hooks.set_fullscreen(top ? top : s->hwnd, on);
+    } else {
+        Pending("IDXGISwapChain fullscreen transition: no host window hook (state kept, window unchanged)", kOk);
+    }
+    // Windows' DXGI also restyles and resizes the window to the output (WM_WINDOWPOSCHANGED,
+    // WM_SIZE, WM_MOVE reach the game, which then calls ResizeBuffers). The guest window model
+    // has no host -> guest resize path yet, so the game keeps its size and the presenter fits
+    // the back buffer to the window.
+    Pending("IDXGISwapChain fullscreen transition: WM_SIZE / WM_WINDOWPOSCHANGED to the game window not modelled", kOk);
+}
+
+void Bridge::EnsureMessageHook() {
+    std::shared_ptr<X64Windowing> w = X64WindowingOf(ex_);
+    if (!w || hooked_windowing_.lock() == w) return;
+    std::weak_ptr<Bridge> weak = self_;
+    w->AddGetMessageHook([weak](X64HybridExecutor&, uint32_t, const win32wnd::Message& m) {
+        if (auto b = weak.lock()) b->OnGuestMessage(m);
+    });
+    hooked_windowing_ = w;
+}
+
+// Alt+Enter, as DXGI's message hook handles it (Wine wined3d_main.c:691-737, the reimplementation
+// whose results the Windows-run tests in dxgi/tests/dxgi.c:7294-7350 check): a WM_SYSKEYDOWN of
+// VK_RETURN with the Alt context bit (KF_ALTDOWN << 16) for a swap chain's own window toggles
+// that swap chain's full screen state, unless the swap chain's factory associated the window with
+// DXGI_MWA_NO_WINDOW_CHANGES or DXGI_MWA_NO_ALT_ENTER. Associations of other factories or other
+// windows do not count. The game still gets the message (a WH_GETMESSAGE hook cannot eat it).
+void Bridge::OnGuestMessage(const win32wnd::Message& m) {
+    constexpr uint32_t kVkReturn = 0x0D, kContextAlt = 1u << 29, kNoWindowChanges = 1, kNoAltEnter = 2;
+    if (m.message != win32wnd::WM_SYSKEYDOWN || static_cast<uint32_t>(m.wparam) != kVkReturn || !(m.lparam & kContextAlt))
+        return;
+    Obj* target = nullptr;   // the oldest swap chain of the window (lowest address: a stable order)
+    for (const auto& kv : objs_) {
+        Obj* s = kv.second.get();
+        if (s->kind != Kind::SwapChain || s->hwnd != m.hwnd || s->refs == 0) continue;
+        if (Obj* f = Get(s->swap_factory, Kind::Factory)) {
+            auto it = f->mwa.find(m.hwnd);
+            if (it != f->mwa.end() && (it->second & (kNoWindowChanges | kNoAltEnter))) continue;
+        }
+        if (!target || s->va < target->va) target = s;
+    }
+    if (target) SetFullscreen(target, !target->fullscreen);
 }
 
 Impl Bridge::AdapterImpl() {
@@ -1337,14 +1464,13 @@ Impl Bridge::SwapChainImpl() {
         W64(e.Arg(1), s->hwnd);
         return kOk;
     };
-    // SetFullscreenState(Fullscreen, pTarget): remembered and reported back, nothing else. The
-    // Mac's display mode never changes; the window stays as the host made it (a fullscreen
-    // window is the host's business, not exclusive mode).
+    // SetFullscreenState(Fullscreen, pTarget): remembered and reported back, and handed to the
+    // host window (SetFullscreen). The Mac's display mode never changes (no exclusive mode).
     m["SetFullscreenState"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
         if (e.Arg(2) && !Get(e.Arg(2), Kind::Output)) return kInvalidArg;
-        s->fullscreen = static_cast<uint32_t>(e.Arg(1)) != 0;
+        SetFullscreen(s, static_cast<uint32_t>(e.Arg(1)) != 0);
         return kOk;
     };
     // GetFullscreenState(pFullscreen, ppTarget): ppTarget gets the main output while "fullscreen".
@@ -1559,6 +1685,23 @@ Impl Bridge::DeviceImpl() {
         o->queue = std::move(q);
         return Out(o, e.Arg(2), e.Arg(3));
     };
+    // CreateCommandQueue1(pDesc, CreatorID, riid, ppCommandQueue) (ID3D12Device9): the creator ID only
+    // tags the queue for the driver's scheduling; the queue is the one CreateCommandQueue makes.
+    m["CreateCommandQueue1"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (!d || !e.Arg(1)) {
+            if (e.Arg(4)) W64(e.Arg(4), 0);
+            return kInvalidArg;
+        }
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        e.ReadMem(e.Arg(1), &desc, sizeof(desc));
+        auto q = d->dev->CreateCommandQueue(desc);
+        if (!q) return kInvalidArg;
+        Obj* o = New(Kind::Queue, d->va);
+        if (!o) return kOutOfMemory;
+        o->queue = std::move(q);
+        return Out(o, e.Arg(3), e.Arg(4));
+    };
     m["CreateCommandAllocator"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d) return kInvalidArg;
@@ -1734,6 +1877,30 @@ Impl Bridge::DeviceImpl() {
         }
         return committed(e, e.Arg(7), e.Arg(8));
     };
+    // ID3D12Device8 takes a D3D12_RESOURCE_DESC1 (64 bytes): D3D12_RESOURCE_DESC's 52 bytes of fields,
+    // then SamplerFeedbackMipRegion {Width, Height, Depth} at +52 (where DESC has 4 bytes of padding).
+    // A mip region is only valid for the sampler-feedback formats, and OPTIONS7 reports
+    // SamplerFeedbackTier 0, so a non-zero one is the caller's error (E_INVALIDARG).
+    auto desc1_ok = [this](X64HybridExecutor& e, uint64_t desc1, const char* what) {
+        uint32_t mip[3] = {};
+        if (desc1) e.ReadMem(desc1 + 52, mip, sizeof(mip));
+        if (!mip[0] && !mip[1] && !mip[2]) return true;
+        Pending(std::string("ID3D12Device8::") + what + " SamplerFeedbackMipRegion (no sampler feedback)", kInvalidArg);
+        return false;
+    };
+    // CreateCommittedResource2(pHeapProperties, HeapFlags, pDesc1, InitialState, pOptimizedClearValue,
+    // pProtectedSession, riid, ppv): CreateCommittedResource1 with a DESC1.
+    m["CreateCommittedResource2"] = [this, committed, desc1_ok](X64HybridExecutor& e) -> uint64_t {
+        if (e.Arg(6)) {
+            if (e.Arg(8)) W64(e.Arg(8), 0);
+            return Pending("ID3D12Device8::CreateCommittedResource2 protected session", kInvalidArg);
+        }
+        if (!desc1_ok(e, e.Arg(3), "CreateCommittedResource2")) {
+            if (e.Arg(8)) W64(e.Arg(8), 0);
+            return kInvalidArg;
+        }
+        return committed(e, e.Arg(7), e.Arg(8));
+    };
     // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap).
     // D3D12_HEAP_DESC (48 bytes). Buffer heaps of UPLOAD / READBACK memory are zero-copy over the
     // guest heap like committed buffers; their placed buffers Map to guest_block + offset.
@@ -1790,7 +1957,7 @@ Impl Bridge::DeviceImpl() {
     // over the same bytes share the memory (gpu_device.hpp, GpuHeap); ALIASING barriers go through
     // ResourceBarrier. CreateReservedResource stays pending: tiled resources are not announced
     // (OPTIONS.TiledResourcesTier 0), so a first frame does not need them.
-    m["CreatePlacedResource"] = [this, read_clear](X64HybridExecutor& e) -> uint64_t {
+    auto placed = [this, read_clear](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         Obj* h = Get(e.Arg(1), Kind::Heap);
         if (!d || !h || !h->mem_heap || !e.Arg(3)) {
@@ -1815,6 +1982,16 @@ Impl Bridge::DeviceImpl() {
             o->shadow_borrowed = true;
         }
         return Out(o, e.Arg(6), e.Arg(7));
+    };
+    m["CreatePlacedResource"] = placed;
+    // CreatePlacedResource1(pHeap, HeapOffset, pDesc1, InitialState, pOptimizedClearValue, riid, ppv):
+    // the same arguments with a DESC1 (ID3D12Device8).
+    m["CreatePlacedResource1"] = [placed, desc1_ok](X64HybridExecutor& e) -> uint64_t {
+        if (!desc1_ok(e, e.Arg(3), "CreatePlacedResource1")) {
+            if (e.Arg(7)) e.WriteU64(e.Arg(7), 0);
+            return kInvalidArg;
+        }
+        return placed(e);
     };
     // CreateCommandList1(nodeMask, type, flags, riid, ppCommandList): a closed list, no allocator.
     m["CreateCommandList1"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -2185,13 +2362,17 @@ Impl Bridge::DeviceImpl() {
     // (one {Offset, Alignment, SizeInBytes} per desc). D3D12Device::GetResourceAllocationInfo has
     // the rules (64 KiB, 4 MiB MSAA, 4 KiB small textures, never below Metal's heap size/alignment).
     static_assert(sizeof(D3D12_RESOURCE_DESC) == 56, "D3D12_RESOURCE_DESC is 56 bytes on x64");
-    auto alloc_info = [this](X64HybridExecutor& e, uint64_t infos1) -> uint64_t {
+    // GetResourceAllocationInfo2 (ID3D12Device8) walks an array of 64-byte D3D12_RESOURCE_DESC1.
+    auto alloc_info = [this](X64HybridExecutor& e, uint64_t infos1, uint64_t stride = sizeof(D3D12_RESOURCE_DESC)) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         if (!ret) return ret;
         Obj* d = Get(e.Arg(0), Kind::Device);
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(e.Arg(3) & 0xFFFFFFFFu, 65536));
         std::vector<D3D12_RESOURCE_DESC> descs(n);
-        if (n && e.Arg(4)) e.ReadMem(e.Arg(4), descs.data(), sizeof(D3D12_RESOURCE_DESC) * n);
+        if (n && e.Arg(4)) {
+            if (stride == sizeof(D3D12_RESOURCE_DESC)) e.ReadMem(e.Arg(4), descs.data(), sizeof(D3D12_RESOURCE_DESC) * n);
+            else for (uint32_t i = 0; i < n; ++i) e.ReadMem(e.Arg(4) + stride * i, &descs[i], sizeof(D3D12_RESOURCE_DESC));
+        }
         std::vector<D3D12_RESOURCE_ALLOCATION_INFO1> out(n);
         D3D12_RESOURCE_ALLOCATION_INFO info{~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
         if (d && (e.Arg(4) || !n)) info = d->dev->GetResourceAllocationInfo(n, descs.data(), out.data());
@@ -2202,11 +2383,12 @@ Impl Bridge::DeviceImpl() {
     };
     m["GetResourceAllocationInfo"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, 0); };
     m["GetResourceAllocationInfo1"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, e.Arg(5)); };
+    m["GetResourceAllocationInfo2"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, e.Arg(5), 64); };
     // GetCopyableFootprints(pResourceDesc, FirstSubresource, NumSubresources, BaseOffset, pLayouts,
     // pNumRows, pRowSizeInBytes, pTotalBytes): D3D12GetCopyableFootprints (buffers, 1D/2D/3D, arrays,
     // mips, BC blocks, depth-stencil planes). GetCopyableFootprints1 (ID3D12Device8) takes a
-    // D3D12_RESOURCE_DESC1, whose first 56 bytes are the same; the body is ready for when the
-    // vtable reaches Device8.
+    // D3D12_RESOURCE_DESC1, whose first 52 bytes are the same (+52 is padding in DESC and the
+    // SamplerFeedbackMipRegion in DESC1, which a copy layout does not read).
     static_assert(sizeof(D3D12_PLACED_SUBRESOURCE_FOOTPRINT) == 32, "D3D12_PLACED_SUBRESOURCE_FOOTPRINT is 32 bytes");
     auto footprints = [this](X64HybridExecutor& e) -> uint64_t {
         const uint64_t layouts = e.Arg(5), rows = e.Arg(6), row_size = e.Arg(7), total = e.Arg(8);
@@ -2365,15 +2547,25 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
         key.root_signature = DxilContentHash(rs->root_sig_blob.data(), rs->root_sig_blob.size());
         sources_.PutRootSignature(key.root_signature, rs->root_sig_blob);
     }
-    std::vector<uint8_t> code;
+    std::vector<uint8_t> code[5];
+    bool present[5] = {};
+    for (size_t i = 0; i < stages.size(); ++i) present[i] = ReadBytecode(ex_, desc + stages[i].off, code[i]);
+    // HS / DS / GS: every stage converted for Metal Shader Converter's geometry/tessellation
+    // emulation (mesh pipeline), the VS with this PSO's input layout for its stage-in function.
+    const bool emulate = !compute && (present[2] || present[3] || present[4]);
+    const DxilEmulation emu = emulate ? PsoEmulation(key.state) : DxilEmulation{};
+    // D3D12_STREAM_OUTPUT_DESC.NumEntries (@96): stream output is not implemented (ignored).
+    if (!compute && R32(desc + 96) != 0) Pending("CreateGraphicsPipelineState with stream output (ignored)", 0);
     DxilTranslation t[5];
     size_t translated = 0;
     std::string reason;
     for (size_t i = 0; i < stages.size(); ++i) {
-        if (!ReadBytecode(ex_, desc + stages[i].off, code)) continue;
-        key.shaders[i] = DxilContentHash(code.data(), code.size());
-        sources_.PutShader(key.shaders[i], code.data(), code.size());
-        t[i] = translator_->Translate(code.data(), code.size(), stages[i].stage, rs ? &rs->root_sig : nullptr);
+        if (!present[i]) continue;
+        key.shaders[i] = DxilContentHash(code[i].data(), code[i].size());
+        sources_.PutShader(key.shaders[i], code[i].data(), code[i].size());
+        const RootSignatureDesc* root = rs ? &rs->root_sig : nullptr;
+        t[i] = emulate ? translator_->TranslateEmulated(code[i].data(), code[i].size(), stages[i].stage, root, emu)
+                       : translator_->Translate(code[i].data(), code[i].size(), stages[i].stage, root);
         if (!t[i].ok && reason.empty())
             reason = std::string(ShaderStageName(stages[i].stage)) + " shader rejected: " +
                      (t[i].reason.empty() ? t[i].error : t[i].reason);
@@ -2397,7 +2589,10 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
         D3D12MetallibPipelineDesc md;
         md.vs = t[0].ok ? &t[0] : nullptr;
         md.ps = t[1].ok ? &t[1] : nullptr;
-        md.other_stages = t[2].ok || t[3].ok || t[4].ok;
+        md.other_stages = emulate;
+        md.ds = present[2] ? &t[2] : nullptr;
+        md.hs = present[3] ? &t[3] : nullptr;
+        md.gs = present[4] ? &t[4] : nullptr;
         md.state = key.state;
         md.root_signature = rs ? &rs->root_sig : nullptr;
         pso = d->dev->CreatePipelineStateFromMetallib(md);
@@ -3208,6 +3403,39 @@ Impl Bridge::ListImpl() {
                                  rects.empty() ? nullptr : rects.data());
         return 0;
     };
+    // ClearUnorderedAccessViewUint / Float(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource,
+    // Values[4], NumRects, pRects): both handles are 8-byte structs passed by value. The CPU handle
+    // must be a slot of a live CBV_SRV_UAV heap (it is what the clear reads).
+    for (const bool is_float : {false, true}) {
+        const char* name = is_float ? "ClearUnorderedAccessViewFloat" : "ClearUnorderedAccessViewUint";
+        m[name] = [this, L, is_float, name](X64HybridExecutor& e) -> uint64_t {
+            auto* l = L(e);
+            if (!l || !e.Arg(4)) return 0;
+            D3D12DescriptorHeap* h = HeapOf(e.Arg(2));
+            if (!h || h->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                Pending(std::string("ID3D12GraphicsCommandList::") + name + " with a CPU handle outside a live heap", 0);
+                return 0;
+            }
+            uint32_t v[4];
+            e.ReadMem(e.Arg(4), v, sizeof(v));
+            const uint64_t n = e.Arg(5) & 0xFFFFFFFFu;
+            std::vector<D3D12_RECT> rects(e.Arg(6) ? std::min<uint64_t>(n, 64) : 0);   // no pRects: whole view
+            if (!rects.empty()) e.ReadMem(e.Arg(6), rects.data(), sizeof(D3D12_RECT) * rects.size());
+            if (e.Arg(6) && n > rects.size()) Pending(std::string("ID3D12GraphicsCommandList::") + name + " with more than 64 rects", 0);
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{e.Arg(1)};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{static_cast<size_t>(e.Arg(2))};
+            const uint32_t nr = static_cast<uint32_t>(rects.size());
+            const D3D12_RECT* pr = rects.empty() ? nullptr : rects.data();
+            if (is_float) {
+                float f[4];
+                std::memcpy(f, v, sizeof(f));
+                l->ClearUnorderedAccessViewFloat(gpu, cpu, HostResource(e.Arg(3)), f, nr, pr);
+            } else {
+                l->ClearUnorderedAccessViewUint(gpu, cpu, HostResource(e.Arg(3)), v, nr, pr);
+            }
+            return 0;
+        };
+    }
     // Markers and discard hints have no effect the slice has to reproduce.
     for (const char* n : {"SetMarker", "BeginEvent", "EndEvent", "DiscardResource"})
         m[n] = [](X64HybridExecutor&) -> uint64_t { return 0; };

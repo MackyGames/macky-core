@@ -175,6 +175,10 @@ struct HostWindowHooks {
     std::function<void(uint64_t hwnd, const std::string& title_utf8)> set_title;      // optional
     std::function<void(uint64_t hwnd, uint32_t style, uint32_t ex_style)> set_style;   // optional
     std::function<void(uint64_t hwnd)> activate;                                       // optional
+    // The guest's swap chain went to / left full screen (IDXGISwapChain::SetFullscreenState, or
+    // DXGI's Alt+Enter): the host may take the top-level window to native macOS full screen and
+    // back. Optional; without it the state is only remembered and the window stays as it is.
+    std::function<void(uint64_t hwnd, bool fullscreen)> set_fullscreen;
     // Cursor: warp (SetCursorPos) and confinement (ClipCursor; clipped == false releases it).
     std::function<void(int32_t x, int32_t y)> set_cursor_pos;
     std::function<void(bool clipped, int32_t left, int32_t top, int32_t right, int32_t bottom)> clip_cursor;

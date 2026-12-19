@@ -173,6 +173,11 @@ public:
     // (remembered)"), "compile timed out" or "gpu pipeline build failed". With a guard, a Metal
     // refusal is recorded (key GuardKey, reason with Metal's message, this macOS build only).
     GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
+    // Geometry / tessellation emulation pipeline (GpuEmulationPipelineDesc): a mesh pipeline,
+    // drawn only with GpuCommandList::DrawEmulated. Same cache, archive store and compile guard as
+    // GetPipeline (identity EmulationPipelineIdentity, guard key "mpso:<hex>").
+    GpuPipeline* GetEmulationPipeline(const GpuEmulationPipelineDesc& desc, std::string* why = nullptr);
+    static uint64_t EmulationPipelineIdentity(const GpuEmulationPipelineDesc& desc);
 
     // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
     // guard set, a pipeline that is neither cached nor in an archive is compiled on a helper thread
@@ -254,6 +259,9 @@ public:
     void SetScissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
     void SetVertexBuffer(uint32_t stream, uint64_t gpu_address, uint32_t stride);
     // stages: kStageVertex / kStageFragment / kStageCompute (each stage has its own table).
+    // kStageObject / kStageMesh share one table (emulation pipelines), which also receives every
+    // kStageVertex binding: root arguments bound for the vertex stage reach the VS of an emulated
+    // pipeline (object stage) and its DS / GS (mesh stage) the same way.
     void SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_address);
     // use_srgb binds srgb_resource_id (falls back to resource_id when there is no view).
     void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb = false);
@@ -268,6 +276,10 @@ public:
     // `index_bytes` long; the arguments' start index is relative to it.
     void DrawIndirect(uint64_t args);
     void DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args);
+    // Draw with an emulation pipeline (GetEmulationPipeline, bound with SetPipeline): the object
+    // threadgroup grid and the IRRuntimeDrawParams / IRRuntimeDrawInfo at object/mesh buffers 4 and
+    // 5 as metal_irconverter_runtime.h computes them, IRRuntimeVertexBuffers at buffer 6.
+    void DrawEmulated(const GpuEmulatedDraw& draw);
     void EndRenderPass();
 
     // ---- Compute (outside a render pass) ----
@@ -286,6 +298,18 @@ public:
     // Runs in order on the GPU, with barriers so later indirect commands read the result.
     void CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
                                   uint32_t max_count, uint64_t count_address);
+
+    // Fills (D3D12 ClearUnorderedAccessView*). Compute work of the transfer encoder, in recording
+    // order, with barriers on both sides (earlier transfers and dispatches finish first; later ones
+    // see the result). FillBuffer writes the 32-bit `pattern` over [dst, dst + bytes) (both 4-byte
+    // aligned; fillBuffer when its four bytes are equal, a kernel otherwise). FillTexture writes
+    // `value` into texels [x, x + w) x [y, y + h) of `level`, array layers (Tex3D: depth slices)
+    // [slice, slice + slices). `value` is in the texture's sample type: raw uint4 for the integer
+    // formats (R8Uint, R16Uint, R32Uint), float4 bits otherwise (Metal converts to the format).
+    // The texture needs kUsageStorage; block-compressed and depth formats are refused (false).
+    void FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern);
+    bool FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x, uint32_t y,
+                     uint32_t w, uint32_t h, const uint32_t value[4]);
 
     // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
     // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of

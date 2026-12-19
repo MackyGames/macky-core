@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -82,9 +83,22 @@ public:
     uint64_t MessagePumpCount() const { return msg_pump_count_.load(std::memory_order_relaxed); }
     void NoteMessagePump() { msg_pump_count_.fetch_add(1, std::memory_order_relaxed); }
 
+    // In-process message hooks, what a WH_GETMESSAGE hook of a system DLL sees: each runs on the
+    // guest thread inside GetMessageW / PeekMessageW(PM_REMOVE), right before the message is
+    // copied to the guest's MSG (the guest still gets it). Only messages taken off the queue are
+    // shown, so a PeekMessage(PM_NOREMOVE) followed by GetMessage reports the message once. DXGI's
+    // Alt+Enter handling (IDXGIFactory::MakeWindowAssociation) uses one. A hook must not run guest
+    // code. Returns an id for RemoveGetMessageHook.
+    using GetMessageHook = std::function<void(X64HybridExecutor& e, uint32_t tid, const win32wnd::Message& m)>;
+    uint64_t AddGetMessageHook(GetMessageHook hook);
+    void RemoveGetMessageHook(uint64_t id);
+    void RunGetMessageHooks(X64HybridExecutor& e, uint32_t tid, const win32wnd::Message& m);
+
 private:
     friend struct X64WindowingAccess;
     std::mutex mu_;
+    std::vector<std::pair<uint64_t, GetMessageHook>> msg_hooks_;
+    uint64_t next_msg_hook_ = 1;
     bool concurrent_ = false;
     std::atomic<uint64_t> msg_pump_count_{0};
 };

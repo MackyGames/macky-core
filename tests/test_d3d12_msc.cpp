@@ -33,7 +33,9 @@
 
 #include "macky/d3d12/d3d12_device.hpp"
 #include "macky/d3d12/d3d12_pso_list.hpp"
+#include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/formats/dxbc.hpp"
 #include "macky/dxgi/dxgi_types.hpp"
 #include "macky/shader_prep.hpp"
 
@@ -377,6 +379,123 @@ void TestConverter() {
     }
     std::filesystem::remove_all(cache);
     std::printf("[test_d3d12_msc] metallib pipeline: built, archived, prepared from the list OK\n");
+}
+
+// Geometry / tessellation emulation with real shaders (no dxc here to build synthetic HS/DS/GS):
+// MACKY_EMU_SHADERS = a folder with .hlslc files extracted from Age of Mythology: Retold's
+// ShaderCacheDX12.bar (debuglines VS/GS/PS, materialshore VS/HS/DS/PS), MACKY_EMU_RTS0 = one of
+// its captured root signatures. Checks the converter reflection the draws depend on and that the
+// mesh pipelines build on Metal 4 (object = VS [+ HS], mesh = GS or DS passthrough).
+void TestEmulation() {
+    const char* dir = std::getenv("MACKY_EMU_SHADERS");
+    const char* rts = std::getenv("MACKY_EMU_RTS0");
+    if (!MetalShaderConverterLinked() || !dir || !rts) {
+        std::printf("[test_d3d12_msc] MACKY_EMU_SHADERS / MACKY_EMU_RTS0 not set: emulation test skipped\n");
+        return;
+    }
+    const std::vector<uint8_t> rs_blob = ReadFile(rts);
+    RootSignatureDesc rs;
+    std::string err;
+    assert(ParseRootSignature(rs_blob.data(), rs_blob.size(), rs, err));
+    auto tr = CreateMetalShaderConverterTranslator("");
+    auto dxil = [&](const char* name) {
+        formats::Hlslc h;
+        const std::vector<uint8_t> blob = ReadFile(std::string(dir) + "/" + name);
+        assert(!blob.empty() && formats::ParseHlslc(blob, h, &err));
+        return h.dxbc;
+    };
+    // An input layout with every VS input as R32G32B32A32 in slot 0 (what the game declares does
+    // not change which functions are produced, only the fetch code).
+    auto layout = [&](const std::vector<uint8_t>& vs, uint32_t topology) {
+        const DxilTranslation plain = tr->Translate(vs.data(), vs.size(), ShaderStage::Vertex, &rs);
+        assert(plain.ok);
+        D3D12PsoState st;
+        st.topology_type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(topology);
+        st.num_render_targets = 1;
+        st.rtv_formats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+        st.sample_count = 1;
+        st.blend[0].write_mask = 0xF;
+        st.cull_mode = D3D12_CULL_MODE_NONE;
+        for (const DxilVertexInput& v : plain.vertex_inputs) {
+            std::string n = v.name;
+            size_t end = n.size();
+            while (end && n[end - 1] >= '0' && n[end - 1] <= '9') --end;
+            const uint32_t index = end < n.size() ? static_cast<uint32_t>(std::stoul(n.substr(end))) : 0u;
+            st.elements[st.num_elements] = {SemanticHash(n.substr(0, end)), index, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+                                            16 * st.num_elements, 0, 0};
+            ++st.num_elements;
+        }
+        NormalizePsoState(&st);
+        return st;
+    };
+    auto dev = D3D12Device::Create();
+    assert(dev);
+
+    // GS: debuglines (line list in, IRInputPrimitive 2).
+    {
+        const auto vs = dxil("debuglines_VSMain_vs_964ad94c8.hlslc");
+        const auto gs = dxil("debuglines_GSMain_gs_c14fdb848.hlslc");
+        const auto ps = dxil("debuglines_PSMain_ps_759a4cbe8.hlslc");
+        D3D12MetallibPipelineDesc md;
+        md.state = layout(vs, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
+        const DxilEmulation emu = PsoEmulation(md.state);
+        assert(emu.input_topology == 2 && !emu.input_layout.empty());
+        const DxilTranslation tv = tr->TranslateEmulated(vs.data(), vs.size(), ShaderStage::Vertex, &rs, emu);
+        const DxilTranslation tg = tr->TranslateEmulated(gs.data(), gs.size(), ShaderStage::Geometry, &rs, emu);
+        const DxilTranslation tp = tr->TranslateEmulated(ps.data(), ps.size(), ShaderStage::Pixel, &rs, emu);
+        assert(tv.ok && tg.ok && tp.ok && tv.emulated && tg.emulated);
+        assert(tv.entry.find(".dxil_irconverter_object_shader") != std::string::npos && !tv.stage_in_metallib.empty());
+        assert(tv.emulation.vs_output_size == 32);
+        assert(tg.emulation.gs_input_primitive == 2 && tg.emulation.gs_max_input_prims_per_mesh_tg == 32);
+        md.vs = &tv;
+        md.gs = &tg;
+        md.ps = &tp;
+        md.other_stages = true;
+        std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+        assert(pso->Usable() && pso->EmulationPipeline() && pso->GeometryInputPrimitive() == 2 && !pso->ControlPoints());
+        // Same desc, same pipeline object (cached).
+        gpu::GpuEmulationPipelineDesc ed;
+        std::string why;
+        assert(dev->BuildEmulationPipelineDesc(md, &ed, &why));
+        assert(dev->Gpu().Compiler().GetEmulationPipeline(ed) == pso->EmulationPipeline());
+        // The plain path refuses it with the reason.
+        gpu::GpuPipelineDesc pd;
+        assert(!dev->BuildMetallibPipelineDesc(md, &pd, &why) && why.find("emulation") != std::string::npos);
+    }
+    // Tessellation: materialshore (4-control-point quad patches, triangle output, passthrough DS).
+    {
+        const auto vs = dxil("materialshore_VSMain_vs_61d5b5798.hlslc");
+        const auto hs = dxil("materialshore_HSMain_hs_4c9da7f78.hlslc");
+        const auto ds = dxil("materialshore_DSMain_ds_4d72fc0d8.hlslc");
+        const auto ps = dxil("materialshore_PSMain_ps_9ed6e4468.hlslc");
+        D3D12MetallibPipelineDesc md;
+        md.state = layout(vs, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+        const DxilEmulation emu = PsoEmulation(md.state);
+        assert(emu.input_topology == 4);
+        const DxilTranslation tv = tr->TranslateEmulated(vs.data(), vs.size(), ShaderStage::Vertex, &rs, emu);
+        const DxilTranslation th = tr->TranslateEmulated(hs.data(), hs.size(), ShaderStage::Hull, &rs, emu);
+        const DxilTranslation td = tr->TranslateEmulated(ds.data(), ds.size(), ShaderStage::Domain, &rs, emu);
+        const DxilTranslation tp = tr->TranslateEmulated(ps.data(), ps.size(), ShaderStage::Pixel, &rs, emu);
+        assert(tv.ok && th.ok && td.ok && tp.ok);
+        const DxilEmulationInfo& h = th.emulation;
+        assert(h.hs_input_control_points == 4 && h.hs_output_control_points == 4 && h.hs_output_control_point_size == 48);
+        assert(h.hs_patches_per_object_tg == 32 && h.hs_object_threads_per_patch == 4 && h.hs_max_tessellation_factor == 64.0f);
+        assert(td.emulation.ds_input_control_points == 4 && td.emulation.ds_max_input_prims_per_mesh_tg == 256);
+        assert(tv.emulation.vs_output_size == h.hs_output_control_point_size);
+        md.vs = &tv;
+        md.hs = &th;
+        md.ds = &td;
+        md.ps = &tp;
+        md.other_stages = true;
+        std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+        assert(pso->Usable() && pso->EmulationPipeline() && pso->ControlPoints() == 4);
+        // A hull shader needs the PATCH topology type (and only it takes one).
+        D3D12MetallibPipelineDesc tri = md;
+        tri.state.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        std::unique_ptr<D3D12PipelineState> bad = dev->CreatePipelineStateFromMetallib(tri);
+        assert(!bad->Usable() && bad->UnusableReason().find("PATCH") != std::string::npos);
+    }
+    std::printf("[test_d3d12_msc] emulation: GS and HS/DS reflection, mesh pipelines built OK\n");
 }
 
 size_t InflightMarkers(const std::string& cache) {
@@ -760,6 +879,7 @@ int main() {
     std::unique_ptr<D3D12Device> dev = D3D12Device::Create();
     TestFormats(dev ? &dev->Gpu() : nullptr);
     TestConverter();
+    TestEmulation();
     TestConverterGuard();
     if (!dev) {
         std::printf("[test_d3d12_msc] no Metal 4 device: GPU tests skipped\n");

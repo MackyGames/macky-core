@@ -8,6 +8,7 @@
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
 #include <array>
 #include <cassert>
@@ -360,7 +361,7 @@ void TestBridge() {
     assert(g.Hr(dev, slot::CreateHeap1, {g.Put(no_heap, 48), 0, g.Put(IID_ID3D12Heap), out}) == E_INVALIDARG);
     assert(br.PendingCalls().count("ID3D12Device::CreateHeap") == 0 && g.R64(out) == 0);
     assert(g.Hr(dev, slot::CreatePlacedResource, {0, 0, 0, 0, 0, 0, 0}) == E_INVALIDARG);
-    assert(br.PendingCalls().count("ID3D12Device5::CreatePlacedResource") == 0);
+    assert(br.PendingCalls().count("ID3D12Device10::CreatePlacedResource") == 0);
 
     // Queues of every type, allocator, list (CreateCommandList has two stack arguments).
     const uint32_t qdesc[4] = {0, 0, 0, 0};
@@ -1440,6 +1441,141 @@ void TestDxgiSurface() {
               << cur_w << "x" << cur_h << std::endl;
 }
 
+// IDXGIFactory::MakeWindowAssociation / GetWindowAssociation and DXGI's Alt+Enter, after Wine's
+// test_window_association (dxgi/tests/dxgi.c:7200-7350, which passes on Windows): flags above
+// DXGI_MWA_VALID are refused, GetWindowAssociation always hands back NULL, and a posted
+// WM_SYSKEYDOWN(VK_RETURN, Alt) for the swap chain's window toggles its full screen state unless
+// the swap chain's own factory associated that window with NO_WINDOW_CHANGES or NO_ALT_ENTER.
+void TestWindowAssociation() {
+    struct { int MakeWindowAssociation = 8, GetWindowAssociation = 9; } const mwa;   // IDXGIFactory slots
+    constexpr uint32_t NO_WINDOW_CHANGES = 1, NO_ALT_ENTER = 2, NO_PRINT_SCREEN = 4, VALID = 7;
+    constexpr uint32_t WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, VK_RETURN = 0x0D;
+    Guest g;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory), out}) == S_OK);
+    const uint64_t factory2 = g.R64(out);
+    assert(factory2 && factory2 != factory);
+
+    // Two top-level windows whose procedure is DefWindowProcW itself.
+    std::vector<uint8_t> wc(80, 0);
+    const uint32_t cb = 80;
+    std::memcpy(wc.data(), &cb, 4);
+    const uint64_t def = g.ex.AddImportTrampoline("user32.dll", "DefWindowProcW");
+    std::memcpy(wc.data() + 8, &def, 8);
+    const char16_t cls[] = u"MwaTest";
+    const uint64_t cls_va = g.Put(cls, sizeof(cls));
+    std::memcpy(wc.data() + 64, &cls_va, 8);
+    assert(g.Export("user32.dll", "RegisterClassExW", {g.Put(wc.data(), wc.size())}) != 0);
+    auto create = [&]() {
+        return g.Export("user32.dll", "CreateWindowExW", {0, cls_va, 0, 0x00CF0000u, 0, 0, 400, 200, 0, 0, 0, 0});
+    };
+    const uint64_t hwnd = create(), hwnd2 = create();
+    assert(hwnd && hwnd2 && hwnd != hwnd2);
+    const uint64_t got = g.Alloc(8);
+
+    assert(g.Hr(factory, mwa.GetWindowAssociation, {0}) == DXGI_ERROR_INVALID_CALL);
+    for (uint32_t i = 0; i <= VALID; ++i) {
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {0, i}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, i}) == S_OK);
+        g.ex.WriteU64(got, 0xdeadbeef);
+        assert(g.Hr(factory, mwa.GetWindowAssociation, {got}) == S_OK && g.R64(got) == 0);
+    }
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, VALID + 1}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, 0x80000000u}) == DXGI_ERROR_INVALID_CALL);
+
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: Alt+Enter tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    const uint32_t dhr = static_cast<uint32_t>(g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}));
+    if (dhr == DXGI_ERROR_UNSUPPORTED) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: Alt+Enter tests skipped" << std::endl;
+        return;
+    }
+    assert(dhr == S_OK);
+    const uint64_t dev = g.R64(out);
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+
+    // The host window: every transition reaches HostWindowHooks::set_fullscreen with the top-level window.
+    std::vector<std::pair<uint64_t, bool>> host_calls;
+    macky::win32wnd::HostWindowHooks hooks;
+    hooks.set_fullscreen = [&host_calls](uint64_t h, bool on) { host_calls.emplace_back(h, on); };
+    macky::X64WindowingOf(g.ex)->SetHost(hooks);
+
+    const uint32_t sc_desc[12] = {64, 64, 87, 0, 1, 0, 0x20, 2, 0, 4, 0, 0};
+    assert(g.Hr(factory, slot::CreateSwapChainForHwnd, {queue, hwnd, g.Put(sc_desc, 48), 0, 0, out}) == S_OK);
+    const uint64_t sc = g.R64(out);
+    const uint64_t fs = g.Alloc(4), msg = g.Alloc(48);
+    auto fullscreen = [&]() {
+        assert(g.Hr(sc, slot2::GetFullscreenState, {fs, out}) == S_OK);
+        const bool on = g.R32(fs) != 0;
+        assert(on == (g.R64(out) != 0));   // the output only while full screen
+        if (g.R64(out)) assert(g.Release(g.R64(out)) == 0);
+        return on;
+    };
+    // Posts the key to the window and pumps the queue (PeekMessageW PM_REMOVE until it is empty).
+    const uint64_t alt_enter_lp = (0x1Cull << 16) | 0x20000001u;
+    auto post_and_pump = [&](uint32_t message, uint64_t lp) {
+        assert(g.Export("user32.dll", "PostMessageW", {hwnd, message, VK_RETURN, lp}) == 1);
+        int n = 0;
+        while (g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 1}) != 0) {
+            if (g.R32(msg + 8) == message) ++n;   // the game still gets the key
+        }
+        assert(n == 1);
+    };
+
+    assert(g.Hr(sc, slot2::SetFullscreenState, {1, 0}) == S_OK && fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    assert(host_calls.size() == 2 && host_calls[0] == std::make_pair(hwnd, true) && host_calls[1] == std::make_pair(hwnd, false));
+
+    struct Case { uint32_t flag; bool expect_fullscreen; };
+    const Case cases[] = {{0, true}, {0, false}, {NO_WINDOW_CHANGES, false}, {NO_WINDOW_CHANGES, false},
+                          {NO_ALT_ENTER, false}, {NO_ALT_ENTER, false}, {NO_PRINT_SCREEN, true}, {NO_PRINT_SCREEN, false},
+                          {0, true}, {0, false}};
+    for (const Case& t : cases) {
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd2, ~t.flag & VALID}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {t.flag ? hwnd : 0, t.flag}) == S_OK);
+        assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd2, ~t.flag & VALID}) == S_OK);   // does not override
+        assert(g.Hr(factory2, mwa.MakeWindowAssociation, {hwnd, ~t.flag & VALID}) == S_OK);   // other factory: no effect
+        post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+        assert(fullscreen() == t.expect_fullscreen);
+    }
+    assert(!fullscreen());
+    // Not Alt+Enter: Enter without the Alt context bit, or as a WM_KEYDOWN.
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp & ~0x20000000ull);
+    post_and_pump(WM_KEYDOWN, alt_enter_lp);
+    assert(!fullscreen());
+    // PeekMessage(PM_NOREMOVE) does not report it; taking it off the queue toggles once.
+    assert(g.Export("user32.dll", "PostMessageW", {hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter_lp}) == 1);
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 0}) == 1 && !fullscreen());
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 0}) == 1 && !fullscreen());
+    assert(g.Export("user32.dll", "PeekMessageW", {msg, 0, 0, 0, 1}) == 1 && fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    // A NULL window drops this factory's associations: Alt+Enter toggles again.
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {hwnd, NO_ALT_ENTER}) == S_OK);
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+    assert(!fullscreen());
+    assert(g.Hr(factory, mwa.MakeWindowAssociation, {0, 0}) == S_OK);
+    post_and_pump(WM_SYSKEYDOWN, alt_enter_lp);
+    assert(fullscreen());
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK && !fullscreen());
+    for (const auto& c : host_calls) assert(c.first == hwnd);
+
+    assert(g.Release(sc) == 0);
+    assert(g.Release(queue) == 0);
+    assert(g.Release(dev) == 0);
+    assert(g.Release(adapter) == 0);
+    assert(g.Release(factory) == 0);
+    assert(g.Release(factory2) == 0);
+    assert(g.bridge->LiveObjects() == 0);
+    std::cout << "[x64_d3d12_bridge] window association + Alt+Enter OK (" << host_calls.size() << " host transitions)"
+              << std::endl;
+}
+
 // AoM's driver check: LoadLibrary("gdi32.dll") (an import of the exe, so the module is loaded),
 // GetProcAddress of D3DKMTEnumAdapters3 / 2 and D3DKMTQueryAdapterInfo, EnumAdapters3 first;
 // LoadLibrary("Setupapi.dll") must fail so the game takes its other path.
@@ -1678,6 +1814,263 @@ void TestResourcesBridge() {
     std::cout << "[x64_d3d12_bridge] batch 3: heaps, placed aliases, footprints and texture copies OK" << std::endl;
 }
 
+// ID3D12Device6..10 and the debug-layer IIDs AoM asks for (wine/include/d3d12.idl,
+// d3d12sdklayers.idl; ID3D12DebugCommandList from microsoft/DirectX-Headers). The device answers
+// through Device10 with one vtable; the debug-layer interfaces are E_NOINTERFACE without a pending
+// line because Windows answers the same when d3d12SDKLayers.dll is not loaded.
+const Iid IID_ID3D12Device6 = MakeIid(0xc70b221b, 0x40e4, 0x4a17, {0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc});
+const Iid IID_ID3D12Device7 = MakeIid(0x5c014b53, 0x68a1, 0x4b9b, {0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b});
+const Iid IID_ID3D12Device8 = MakeIid(0x9218e6bb, 0xf944, 0x4f7e, {0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3});
+const Iid IID_ID3D12Device9 = MakeIid(0x4c80e962, 0xf032, 0x4f60, {0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c});
+const Iid IID_ID3D12Device10 = MakeIid(0x517f8718, 0xaa66, 0x49f9, {0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31});
+const Iid IID_ID3D12InfoQueue = MakeIid(0x0742a90b, 0xc387, 0x483f, {0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58});
+const Iid IID_ID3D12DebugCommandList = MakeIid(0x09e0bf36, 0x54ac, 0x484f, {0x88, 0x47, 0x4b, 0xae, 0xea, 0xb6, 0x05, 0x3f});
+const Iid IID_ID3D12GraphicsCommandList4 = MakeIid(0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74});
+const Iid IID_ID3D12GraphicsCommandList5 = MakeIid(0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea});
+
+void TestDeviceInterfaces() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: Device6..10 tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: Device6..10 tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t dev = g.R64(out);
+    // Device slots past Device5 (d3d12.idl order: Device5 ends at 64).
+    constexpr int SetBackgroundProcessingMode = 65, GetResourceAllocationInfo1 = 56, GetResourceAllocationInfo2 = 68,
+                  CreateCommittedResource2 = 69, CreatePlacedResource1 = 70, GetCopyableFootprints = 38,
+                  GetCopyableFootprints1 = 72, ShaderCacheControl = 74, CreateCommandQueue1 = 75,
+                  CreateCommittedResource3 = 76;
+
+    // QueryInterface: the same pointer for Device6..10, one reference each, balanced by Release.
+    assert(br.RefCount(dev) == 1);
+    for (const Iid* iid : {&IID_ID3D12Device6, &IID_ID3D12Device7, &IID_ID3D12Device8, &IID_ID3D12Device9,
+                           &IID_ID3D12Device10}) {
+        g.ex.WriteU64(out, 0);
+        assert(g.Hr(dev, slot::QI, {g.Put(*iid), out}) == S_OK && g.R64(out) == dev);
+        assert(br.RefCount(dev) == 2 && g.Release(dev) == 1);
+    }
+    // Debug-layer interfaces: E_NOINTERFACE, *ppv = NULL, no reference, no pending line.
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, slot::QI, {g.Put(IID_ID3D12InfoQueue), out}) == E_NOINTERFACE && g.R64(out) == 0);
+    assert(br.RefCount(dev) == 1);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12GraphicsCommandList4), out}) == S_OK && g.R64(out) == list);
+    assert(g.Release(list) == 1);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12DebugCommandList), out}) == E_NOINTERFACE && g.R64(out) == 0);
+    assert(br.RefCount(list) == 1);
+    for (const auto& kv : br.PendingCalls())
+        assert(kv.first.find("{0742a90b") == std::string::npos && kv.first.find("{09e0bf36") == std::string::npos);
+    // An interface the bridge does not have yet is still a pending line (CommandList5 here).
+    assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12GraphicsCommandList5), out}) == E_NOINTERFACE);
+    assert(br.PendingCalls().count("ID3D12GraphicsCommandList4::QueryInterface {55050859-4024-474c-87f5-6472eaee44ea}") == 1);
+    assert(g.Hr(list, slot::Close) == S_OK);
+
+    // D3D12_RESOURCE_DESC1 (64 bytes): DESC's fields + SamplerFeedbackMipRegion at +52.
+    auto desc1 = [&](uint32_t dim, uint64_t w, uint32_t h, uint16_t mips, uint32_t fmt, uint32_t mip_region = 0) {
+        uint8_t b[64] = {};
+        const uint32_t one = 1, row_major = dim == 1 ? 1u : 0u;
+        const uint16_t one16 = 1;
+        std::memcpy(b, &dim, 4);
+        std::memcpy(b + 16, &w, 8);
+        std::memcpy(b + 24, &h, 4);
+        std::memcpy(b + 28, &one16, 2);
+        std::memcpy(b + 30, &mips, 2);
+        std::memcpy(b + 32, &fmt, 4);
+        std::memcpy(b + 36, &one, 4);
+        std::memcpy(b + 44, &row_major, 4);
+        std::memcpy(b + 52, &mip_region, 4);
+        return g.Put(b, 64);
+    };
+    // GetResourceAllocationInfo2 walks DESC1 (stride 64) and agrees with GetResourceAllocationInfo1 (stride 56).
+    const uint64_t tex1 = desc1(3, 16, 16, 0, 28), buf1 = desc1(1, 1000, 1, 1, 0);
+    uint8_t two1[128], two[112];
+    g.ex.ReadMem(tex1, two1, 64);
+    g.ex.ReadMem(buf1, two1 + 64, 64);
+    std::memcpy(two, two1, 56);
+    std::memcpy(two + 56, two1 + 64, 56);
+    std::memset(two + 52, 0, 4);
+    std::memset(two + 108, 0, 4);
+    const uint64_t ai = g.Alloc(16), ai1 = g.Alloc(48), bi = g.Alloc(16), bi1 = g.Alloc(48);
+    assert(g.Com(dev, GetResourceAllocationInfo1, {ai, 0, 2, g.Put(two, 112), ai1}) == ai);
+    assert(g.Com(dev, GetResourceAllocationInfo2, {bi, 0, 2, g.Put(two1, 128), bi1}) == bi);
+    uint8_t a[64], b[64];
+    g.ex.ReadMem(ai, a, 16);
+    g.ex.ReadMem(bi, b, 16);
+    assert(std::memcmp(a, b, 16) == 0 && g.R64(bi) != ~0ull);
+    g.ex.ReadMem(ai1, a, 48);
+    g.ex.ReadMem(bi1, b, 48);
+    assert(std::memcmp(a, b, 48) == 0 && g.R64(bi1 + 24) == 65536);   // the buffer at offset 64 KiB
+
+    // GetCopyableFootprints1 reads DESC1 as GetCopyableFootprints reads DESC.
+    const uint64_t t0 = g.Alloc(8), t1 = g.Alloc(8);
+    g.Com(dev, GetCopyableFootprints, {g.Put(two, 56), 0, 5, 0, 0, 0, 0, t0});
+    g.Com(dev, GetCopyableFootprints1, {tex1, 0, 5, 0, 0, 0, 0, t1});
+    assert(g.R64(t0) == 7684 && g.R64(t1) == 7684);
+
+    // CreateCommittedResource2: a DESC1 buffer; a mip region (no sampler feedback) or a protected
+    // session is E_INVALIDARG with *ppv = NULL.
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1};
+    const uint64_t hp = g.Put(default_heap, 20);
+    const uint64_t buffer = g.Create(dev, CreateCommittedResource2, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0},
+                                     IID_ID3D12Resource);
+    const uint64_t rd = g.Alloc(56);
+    assert(g.Com(buffer, slot::ResourceGetDesc, {rd}) == rd && g.R64(rd + 16) == 4096);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreateCommittedResource2, {hp, 0, desc1(3, 16, 16, 1, 28, 4), 0, 0, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreateCommittedResource2, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0x1234, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+
+    // CreatePlacedResource1 in a buffer heap keeps a reference on the heap.
+    uint8_t hdesc[48] = {};
+    const uint64_t hsize = 1 << 20;
+    const uint32_t upload = 2, one = 1, buffers_only = 0xC0;
+    std::memcpy(hdesc, &hsize, 8);
+    std::memcpy(hdesc + 8, &upload, 4);
+    std::memcpy(hdesc + 20, &one, 4);
+    std::memcpy(hdesc + 24, &one, 4);
+    std::memcpy(hdesc + 40, &buffers_only, 4);
+    const uint64_t heap = g.Create(dev, slot::CreateHeap, {g.Put(hdesc, 48)}, IID_ID3D12Heap);
+    const uint64_t placed = g.Create(dev, CreatePlacedResource1, {heap, 0, desc1(1, 8192, 1, 1, 0), 0xAC3, 0},
+                                     IID_ID3D12Resource);
+    assert(br.RefCount(heap) == 2);
+    assert(g.Hr(placed, slot::Map, {0, 0, out}) == S_OK && g.R64(out) != 0);
+    g.ex.WriteU64(out, 0xdead);
+    assert(g.Hr(dev, CreatePlacedResource1, {heap, 0, desc1(1, 8192, 1, 1, 0, 2), 0xAC3, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG && g.R64(out) == 0);
+
+    // CreateCommandQueue1: the creator ID is accepted; the queue reports its description.
+    const uint32_t qdesc[4] = {2, 0, 0, 0};   // COMPUTE
+    const uint64_t queue = g.Create(dev, CreateCommandQueue1, {g.Put(qdesc, 16), g.Put(IID_ID3D12Device10)},
+                                    IID_ID3D12CommandQueue);
+    const uint64_t qd = g.Alloc(16);
+    assert(g.Com(queue, slot::QueueGetDesc, {qd}) == qd && g.R32(qd) == 2);
+
+    // Methods with no Metal mapping are pending slots with E_NOTIMPL.
+    assert(g.Hr(dev, SetBackgroundProcessingMode, {0, 0, 0, 0}) == E_NOTIMPL);
+    assert(g.Hr(dev, ShaderCacheControl, {1, 1}) == E_NOTIMPL);
+    assert(g.Hr(dev, CreateCommittedResource3, {hp, 0, desc1(1, 4096, 1, 1, 0), 0, 0, 0, 0, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_NOTIMPL);
+    assert(br.PendingCalls().count("ID3D12Device10::SetBackgroundProcessingMode") == 1);
+    assert(br.PendingCalls().count("ID3D12Device10::GetResourceAllocationInfo2") == 0);
+    assert(br.PendingCalls().count("ID3D12Device10::CreateCommandQueue1") == 0);
+
+    for (uint64_t o : {queue, placed, buffer, list, alloc}) g.Release(o);
+    assert(g.Release(heap) == 0);
+    assert(g.Release(dev) == 0);
+    assert(g.Release(adapter) == 0);
+    assert(g.Release(factory) == 0);
+    assert(br.LiveObjects() == 0);
+    std::cout << "[x64_d3d12_bridge] Device6..10 QueryInterface and Device8/9 methods OK" << std::endl;
+}
+
+// ClearUnorderedAccessViewUint / Float through the guest vtable (AoM Retold calls the Float one
+// 48 times; both were E_NOTIMPL): a raw buffer view cleared whole and through a rect, in order
+// with the copies around it, and a float clear of it skipped (no format: invalid).
+void TestUavClearBridge() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: UAV clear tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: UAV clear tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t dev = g.R64(out);
+    constexpr int CreateUnorderedAccessView = 19, ClearUnorderedAccessViewUint = 49, ClearUnorderedAccessViewFloat = 50;
+    constexpr uint32_t kWords = 64;
+    auto buf_desc = [&](uint32_t flags) {
+        uint8_t b[56] = {};
+        const uint32_t dim = 1, one = 1, row_major = 1;
+        const uint64_t w = kWords * 4;
+        const uint16_t one16 = 1;
+        std::memcpy(b, &dim, 4);
+        std::memcpy(b + 16, &w, 8);
+        std::memcpy(b + 24, &one, 4);
+        std::memcpy(b + 28, &one16, 2);
+        std::memcpy(b + 30, &one16, 2);
+        std::memcpy(b + 36, &one, 4);   // SampleDesc.Count
+        std::memcpy(b + 44, &row_major, 4);
+        std::memcpy(b + 48, &flags, 4);
+        return g.Put(b, 56);
+    };
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1}, upload_heap[5] = {2, 0, 0, 1, 1}, readback_heap[5] = {3, 0, 0, 1, 1};
+    const uint64_t buf = g.Create(dev, slot::CreateCommittedResource, {g.Put(default_heap, 20), 0, buf_desc(0x4), 0x400, 0},
+                                  IID_ID3D12Resource);
+    const uint64_t up = g.Create(dev, slot::CreateCommittedResource, {g.Put(upload_heap, 20), 0, buf_desc(0), 0xAC3, 0},
+                                 IID_ID3D12Resource);
+    const uint64_t rb = g.Create(dev, slot::CreateCommittedResource, {g.Put(readback_heap, 20), 0, buf_desc(0), 0x400, 0},
+                                 IID_ID3D12Resource);
+    assert(g.Hr(up, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint32_t> pattern(kWords);
+    for (uint32_t i = 0; i < kWords; ++i) pattern[i] = 0x01010101u * (i % 7 + 1);
+    g.ex.WriteMem(g.R64(out), pattern.data(), kWords * 4);
+
+    // CPU-only CBV_SRV_UAV heap; a raw view (R32_TYPELESS, RAW) of words [16, 48).
+    const uint32_t heap_desc[4] = {0, 4, 0, 0};
+    const uint64_t heap = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(heap_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t h_ret = g.Alloc(8);
+    assert(g.Com(heap, slot::GetCPUDescriptorHandleForHeapStart, {h_ret}) == h_ret);
+    const uint64_t cpu = g.R64(h_ret);
+    uint8_t ud[40] = {};
+    const uint32_t r32_typeless = 39, dim_buffer = 1, num = 32, raw_flag = 1;
+    const uint64_t first = 16;
+    std::memcpy(ud, &r32_typeless, 4);
+    std::memcpy(ud + 4, &dim_buffer, 4);
+    std::memcpy(ud + 8, &first, 8);
+    std::memcpy(ud + 16, &num, 4);
+    std::memcpy(ud + 32, &raw_flag, 4);
+    g.Com(dev, CreateUnorderedAccessView, {buf, 0, g.Put(ud, 40), cpu});
+
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    const uint64_t fence = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+    const uint32_t values[4] = {0xCAFEF00Du, 1, 2, 3}, ones[4] = {0x55555555u, 0, 0, 0};
+    const float fvalues[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const int32_t rect[4] = {4, 0, 8, 1};   // view elements [4, 8) = words [20, 24)
+    g.Com(list, slot::CopyBufferRegion, {buf, 0, up, 0, kWords * 4});
+    g.Com(list, ClearUnorderedAccessViewUint, {0, cpu, buf, g.Put(values, 16), 0, 0});
+    g.Com(list, ClearUnorderedAccessViewUint, {0, cpu, buf, g.Put(ones, 16), 1, g.Put(rect, 16)});
+    g.Com(list, ClearUnorderedAccessViewFloat, {0, cpu, buf, g.Put(fvalues, 16), 0, 0});
+    g.Com(list, slot::CopyBufferRegion, {rb, 0, buf, 0, kWords * 4});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 1}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {1, 0}) == S_OK);
+    assert(g.Hr(rb, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint32_t> got(kWords);
+    g.ex.ReadMem(g.R64(out), got.data(), kWords * 4);
+    for (uint32_t i = 0; i < kWords; ++i) {
+        uint32_t want = pattern[i];
+        if (i >= 16 && i < 48) want = 0xCAFEF00Du;
+        if (i >= 20 && i < 24) want = 0x55555555u;
+        assert(got[i] == want);
+    }
+    for (const auto& kv : br.PendingCalls()) assert(kv.first.find("ClearUnorderedAccessView") == std::string::npos);
+    for (uint64_t o : {fence, list, alloc, queue, heap, rb, up, buf}) g.Release(o);
+    std::cout << "[x64_d3d12_bridge] ClearUnorderedAccessViewUint / Float on a raw buffer view OK" << std::endl;
+}
+
 // The identity every adapter query answers with (Esteban's rule, Lote 74): the real Apple GPU,
 // never another brand and never zeros -- VendorId 0x106B and a DeviceId != 0, the same in GetDesc,
 // GetDesc1, GetDesc2 and GetDesc3 and the same on a second enumeration, with the real VRAM. AoM
@@ -1748,9 +2141,12 @@ int main() {
     TestRootBindingBridge();
     TestAomCreateDevice();
     TestDxgiSurface();
+    TestWindowAssociation();
     TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();
+    TestDeviceInterfaces();
+    TestUavClearBridge();
     {
         std::string first;
         const size_t n = CountRts0(rts0_dir, &first);

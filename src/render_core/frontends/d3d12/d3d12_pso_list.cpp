@@ -93,6 +93,18 @@ std::string HexName(uint64_t h, const char* ext) {
 
 } // namespace
 
+DxilEmulation PsoEmulation(const D3D12PsoState& state) {
+    DxilEmulation e;
+    // IRInputTopology: 1 point, 2 line, 3 triangle, 4 patch (D3D12_PRIMITIVE_TOPOLOGY_TYPE 1..4).
+    e.input_topology = state.topology_type <= 4 ? state.topology_type : 0u;
+    for (uint32_t i = 0; i < state.num_elements && i < kPsoMaxInputElements; ++i) {
+        const D3D12PsoElement& x = state.elements[i];
+        e.input_layout.push_back({x.semantic_hash, x.semantic_index, x.format, x.slot, x.offset, x.per_instance,
+                                  x.step_rate});
+    }
+    return e;
+}
+
 uint32_t SemanticHash(std::string_view name) {
     uint32_t h = 2166136261u;
     for (unsigned char c : name) {
@@ -371,6 +383,8 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
             static const ShaderStage kGraphics[5] = {ShaderStage::Vertex, ShaderStage::Pixel, ShaderStage::Domain,
                                                      ShaderStage::Hull, ShaderStage::Geometry};
             DxilTranslation t[5];
+            const bool emulate = !k.state.compute && (k.shaders[2] || k.shaders[3] || k.shaders[4]);
+            const DxilEmulation emu = emulate ? PsoEmulation(k.state) : DxilEmulation{};
             bool ok = true, miss = false;
             for (int s = 0; s < 5 && ok; ++s) {
                 if (!k.shaders[s]) continue;
@@ -381,7 +395,8 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
                     break;
                 }
                 const ShaderStage stage = k.state.compute ? ShaderStage::Compute : kGraphics[s];
-                t[s] = translator.Translate(dxil.data(), dxil.size(), stage, have_rs ? &rs : nullptr);
+                t[s] = emulate ? translator.TranslateEmulated(dxil.data(), dxil.size(), stage, have_rs ? &rs : nullptr, emu)
+                               : translator.Translate(dxil.data(), dxil.size(), stage, have_rs ? &rs : nullptr);
                 ok = t[s].ok;
                 if (!ok && is_remembered(t[s].error)) ++remembered;
             }
@@ -415,8 +430,23 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
             D3D12MetallibPipelineDesc d;
             d.vs = &t[0];
             d.ps = k.shaders[1] ? &t[1] : nullptr;
-            d.other_stages = k.shaders[2] || k.shaders[3] || k.shaders[4];
+            d.other_stages = emulate;
+            d.ds = k.shaders[2] ? &t[2] : nullptr;
+            d.hs = k.shaders[3] ? &t[3] : nullptr;
+            d.gs = k.shaders[4] ? &t[4] : nullptr;
             d.state = k.state;
+            if (emulate) {
+                // Same build as CreatePipelineStateFromMetallib's emulation branch.
+                gpu::GpuEmulationPipelineDesc ed;
+                std::string why, build_why;
+                if (!device.BuildEmulationPipelineDesc(d, &ed, &why)) {
+                    ++not_buildable;
+                    continue;
+                }
+                if (compiler.GetEmulationPipeline(ed, &build_why)) ++built;
+                else if (is_remembered(build_why)) ++remembered;
+                continue;
+            }
             gpu::GpuPipelineDesc pd;
             std::string why;
             if (!device.BuildMetallibPipelineDesc(d, &pd, &why)) {
