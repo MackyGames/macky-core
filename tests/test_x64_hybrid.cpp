@@ -5062,6 +5062,7 @@ void TestAomRetoldPrologue() {
             if (parsed > 0) spu = parsed;
         }
         ex.SetStepsPerMicrosecond(spu);
+        if (!std::getenv("MACKY_X64_IMPORT_LOG")) ex.SetImportLogging(false);
         d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
     } else {
         // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
@@ -5095,7 +5096,7 @@ void TestAomRetoldPrologue() {
                 static_cast<unsigned long long>(stats.initterm_e_done), static_cast<unsigned long long>(stats.initterm_e_total),
                 static_cast<unsigned long long>(stats.initterm_done), static_cast<unsigned long long>(stats.initterm_total),
                 static_cast<unsigned long long>(stats.current_initializer),
-                static_cast<unsigned long long>(ex.HeapLiveBlocks()), ex.ImportLog().size());
+                static_cast<unsigned long long>(ex.HeapLiveBlocks()), static_cast<size_t>(ex.ImportsDispatched()));
     for (const macky::X64Thread* t : ex.Threads()) {
         static const char* kStates[] = {"created", "runnable", "blocked", "finished", "halted"};
         std::printf("[x64_hybrid]   thread 0x%x: start 0x%llx param 0x%llx, %s, %llu steps, rip 0x%llx%s%s\n", t->id,

@@ -368,6 +368,11 @@ public:
     X64CpuState& Cpu();
     const X64CpuState& Cpu() const;
     const std::vector<X64ImportCall>& ImportLog() const { return import_log_; }
+    // Recording every import/syscall call allocates two strings per dispatch (tens of millions of entries
+    // on long game runs). Enabled by default for unit tests; disable for real game execution.
+    void SetImportLogging(bool enabled) { import_logging_ = enabled; }
+    bool ImportLogging() const { return import_logging_; }
+    uint64_t ImportsDispatched() const { return imports_dispatched_; }
     // Steps of every guest thread together (instructions plus imports). Safe to read from any host thread (a
     // relaxed atomic, e.g. the dev console's probe); only the thread holding the token writes it.
     uint64_t StepsExecuted() const { return steps_.load(std::memory_order_relaxed); }
@@ -754,6 +759,8 @@ private:
     bool imports_reported_ = false;
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;
+    bool import_logging_ = true;
+    uint64_t imports_dispatched_ = 0;
     std::atomic<uint64_t> steps_{0}; // every thread's (written only by the token holder: plain load + store)
     bool exit_requested_ = false;
     uint64_t exit_code_ = 0;

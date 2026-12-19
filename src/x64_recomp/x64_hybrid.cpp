@@ -2656,6 +2656,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     guest_dlls_.clear();
     next_guest_dll_base_ = 0x180000000ull;
     import_log_.clear();
+    imports_dispatched_ = 0;
     image_base_ = entry_point_ = 0;
     steps_.store(0, std::memory_order_relaxed);
     exit_requested_ = false;
@@ -3292,9 +3293,12 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
     T().cpu.gpr[R::RCX] = next_rip;
     T().cpu.gpr[R::R11] = T().cpu.rflags;
     if (n >= quiet_syscalls_.size() || !quiet_syscalls_[n]) {
-        uint64_t ret = 0;
-        ReadU64(T().cpu.gpr[R::RSP], ret);
-        import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, StepsExecuted(), last_tid_cache_});
+        ++imports_dispatched_;
+        if (import_logging_) {
+            uint64_t ret = 0;
+            ReadU64(T().cpu.gpr[R::RSP], ret);
+            import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, StepsExecuted(), last_tid_cache_});
+        }
     }
     T().syscall_stop.clear();
     const uint32_t status = it->second(*this);
@@ -3393,7 +3397,10 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         const uint64_t export_va = ResolveGuestDllExport(t.dll, t.function);
         if (export_va != 0) {
             T().cpu = saved_regs;
-            if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+            if (!t.quiet) {
+                ++imports_dispatched_;
+                if (import_logging_) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+            }
             T().cpu.rip = export_va;
             return true;
         }
@@ -3418,7 +3425,10 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.error = "unsupported import " + t.dll + "!" + t.function;
         return false;
     }
-    if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+    if (!t.quiet) {
+        ++imports_dispatched_;
+        if (import_logging_) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+    }
     const bool ok = (*h)(T().cpu, *this);
     if (T().guest_call_failed) {
         // A guest function the shim called (CallGuest) stopped: report that stop, not the shim.
