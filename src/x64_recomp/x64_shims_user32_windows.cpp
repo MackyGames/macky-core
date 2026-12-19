@@ -1755,7 +1755,10 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     reg("MessageBoxW", [A](Ctx& c) {
         const std::string text = Utf16ToUtf8(ReadW(c.e, A(c, 1))), cap = Utf16ToUtf8(ReadW(c.e, A(c, 2)));
         const auto type = static_cast<uint32_t>(A(c, 3));
-        std::fprintf(stderr, "[x64 MessageBoxW] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        uint64_t ret = 0;   // the caller, for tracing who raised the dialog
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret);
+        std::fprintf(stderr, "[x64 MessageBoxW] %s: %s (uType 0x%x, returns to 0x%llx)\n", cap.c_str(), text.c_str(), type,
+                     static_cast<unsigned long long>(ret));
         Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
         return true;
     });
@@ -1763,7 +1766,10 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         const std::string text = AnsiToUtf8(A(c, 1) ? c.e.ReadCString(A(c, 1), 65536) : "");
         const std::string cap = AnsiToUtf8(A(c, 2) ? c.e.ReadCString(A(c, 2), 4096) : "");
         const auto type = static_cast<uint32_t>(A(c, 3));
-        std::fprintf(stderr, "[x64 MessageBoxA] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        uint64_t ret = 0;   // the caller, for tracing who raised the dialog
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret);
+        std::fprintf(stderr, "[x64 MessageBoxA] %s: %s (uType 0x%x, returns to 0x%llx)\n", cap.c_str(), text.c_str(), type,
+                     static_cast<unsigned long long>(ret));
         Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
         return true;
     });
