@@ -30,6 +30,42 @@ struct X64HybridExecutor::NativeModule {
     uint64_t base = 0, size = 0;
     std::vector<std::vector<uint32_t>> page_fns; // image page -> functions with bytes in it
     std::vector<uint8_t> page_writable;
+    // Writable image pages take no cached window (every access comes back to NativeTranslate); chunk_nocache
+    // counts them per kWindow-sized chunk of the image, so the common case (no such page in the chunk) is
+    // answered without a page scan.
+    std::vector<uint8_t> page_nocache;
+    std::vector<uint16_t> chunk_nocache;
+    void SetPageWritable(size_t p, bool w) {
+        page_writable[p] = w ? 1 : 0;
+        const uint8_t nc = w ? 1 : 0;
+        if (nc == page_nocache[p]) return;
+        page_nocache[p] = nc;
+        uint16_t& c = chunk_nocache[p * 4096 / kChunk];
+        c = nc ? c + 1 : c - 1;
+    }
+    bool NoCache(uint64_t page_va) const {
+        if (page_va < base || page_va >= base + size) return false;
+        return page_nocache[static_cast<size_t>((page_va - base) / 4096)] != 0;
+    }
+    // Any no-cache page in [first, last), both page aligned.
+    bool AnyNoCache(uint64_t first, uint64_t last) const {
+        if (last <= base || first >= base + size) return false;
+        first = std::max(first, base);
+        last = std::min(last, base + size + 4095 & ~4095ull);
+        for (uint64_t p = first; p < last;) {
+            const uint64_t off = p - base;
+            const uint64_t chunk_end = std::min(last, base + (off / kChunk + 1) * kChunk);
+            if (off % kChunk == 0 && chunk_end - p == kChunk) { // a whole chunk: its count
+                if (chunk_nocache[static_cast<size_t>(off / kChunk)]) return true;
+            } else {
+                for (uint64_t q = p; q < chunk_end; q += 4096)
+                    if (page_nocache[static_cast<size_t>((q - base) / 4096)]) return true;
+            }
+            p = chunk_end;
+        }
+        return false;
+    }
+    static constexpr uint64_t kChunk = 1ull << 20; // the size of a cached window (kWindow)
     std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
     std::vector<uint32_t> running_fns;                  // ... and their indices (hash re-checked after every hook)
     // Bumped when a verified function (one translated code may be running through a direct call) loses its
@@ -167,6 +203,8 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
     const size_t pages = static_cast<size_t>((m->size + kPageSize - 1) / kPageSize);
     m->page_fns.assign(pages, {});
     m->page_writable.assign(pages, 0);
+    m->page_nocache.assign(pages, 0);
+    m->chunk_nocache.assign(static_cast<size_t>((m->size + NativeModule::kChunk - 1) / NativeModule::kChunk), 0);
     for (size_t i = 0; i < m->nfns; ++i) {
         const auto& f = m->fns[i];
         if (f.end <= f.begin || f.begin < m->base) continue;
@@ -452,25 +490,45 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
             if (guard_pages_.count(p)) return nullptr; // the interpreter raises STATUS_GUARD_PAGE_VIOLATION
         }
     }
-    const uint64_t wb = std::max(sb, va & ~(kWindow - 1));
-    const uint64_t we = std::min(sb + ssz, (va & ~(kWindow - 1)) + kWindow);
+    uint64_t wb = std::max(sb, va & ~(kWindow - 1));
+    uint64_t we = std::min(sb + ssz, (va & ~(kWindow - 1)) + kWindow);
     bool cache = true;
     if (has_write_watch_) {
         // Native stores through a cached window would skip the dirty-page record: no window over a watched
         // region, and every write that reaches here is recorded.
         if (write) MarkWriteWatch(va, static_cast<size_t>(size));
-        for (const auto& [b, r] : vregions_) {
-            if (r.write_watch && b < we && wb < b + r.size) { cache = false; break; }
+        // Regions do not overlap and are keyed by base: only the one starting at or before wb and those
+        // starting inside [wb, we) can meet the window.
+        auto it = vregions_.upper_bound(wb);
+        if (it != vregions_.begin()) --it;
+        for (; it != vregions_.end() && it->first < we; ++it) {
+            if (it->second.write_watch && wb < it->first + it->second.size) { cache = false; break; }
         }
     }
     if (!guard_pages_.empty()) {
         auto it = guard_pages_.lower_bound(wb & ~(kPageSize - 1));
         cache = cache && (it == guard_pages_.end() || *it >= we);
     }
-    // Writable image pages: no cached window (every access comes back here), and no native write into the
-    // bytes of a function that is running natively.
+    // Writable image pages: no cached window over them (every access comes back here), and no native write
+    // into the bytes of a function that is running natively. When the 1 MiB window holds a writable page, the
+    // window shrinks to the run of non-writable pages around va (before, it was dropped, and every access to
+    // the read-only pages next to .data came back here); the page of va itself, if writable, takes none.
     NativeModule& m = *native_;
-    if (cache && m.AnyWritable(wb, we)) cache = false;
+    if (cache && m.AnyNoCache(wb & ~(kPageSize - 1), (we + kPageSize - 1) & ~(kPageSize - 1))) {
+        const uint64_t page = va & ~(kPageSize - 1);
+        const uint64_t last_page = (va + size - 1) & ~(kPageSize - 1);
+        bool own = false;
+        for (uint64_t p = page; p <= last_page; p += kPageSize) own = own || m.NoCache(p);
+        if (own) {
+            cache = false;
+        } else {
+            uint64_t lo = page, hi = last_page + kPageSize;
+            while (lo > wb && lo - kPageSize >= wb && !m.NoCache(lo - kPageSize)) lo -= kPageSize;
+            while (hi < we && !m.NoCache(hi)) hi += kPageSize;
+            wb = std::max(wb, lo);
+            we = std::min(we, hi);
+        }
+    }
     if (write && !m.running.empty() && m.AnyWritable(va, va + size)) {
         for (const auto& [b, e] : m.running) {
             if (va < e && va + size > b) {
@@ -490,7 +548,7 @@ void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint
     for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
                                                                      p < m.page_writable.size();
          ++p) {
-        m.page_writable[static_cast<size_t>(p)] = w ? 1 : 0;
+        m.SetPageWritable(static_cast<size_t>(p), w);
         if (!w) continue;
         for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
             // Check its bytes again before the next native entry: a verified function may be rewritten, and a
