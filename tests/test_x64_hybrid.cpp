@@ -22,6 +22,7 @@
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
+#include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5207,6 +5208,9 @@ void TestAomRetoldPrologue() {
     if (sdl_host.active) {
         std::atomic<bool> guest_done{false};
         std::thread guest_thread([&]() {
+            // The guest's main thread runs here while the process main thread serves SDL: give it the main
+            // thread's QoS, so a busy Mac does not push it to the efficiency cores (headless runs it on main).
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             r = ex.RunFromEntry(step_budget);
             guest_done.store(true, std::memory_order_release);
             sdl_host.cv.notify_one();
@@ -5217,7 +5221,11 @@ void TestAomRetoldPrologue() {
             while (SDL_PollEvent(&ev)) {
                 if (ev.type == SDL_QUIT) ex.RequestStop();
             }
-            SDL_Delay(8);
+            // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
+            // done) is served at once instead of after the rest of the sleep.
+            std::unique_lock<std::mutex> lk(sdl_host.mu);
+            sdl_host.cv.wait_for(lk, std::chrono::milliseconds(8),
+                                 [&]() { return !sdl_host.queue.empty() || guest_done.load(std::memory_order_acquire); });
         }
         sdl_host.Drain();
         guest_thread.join();
