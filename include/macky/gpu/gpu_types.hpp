@@ -48,6 +48,7 @@ enum class GpuFormat : uint16_t {
     R32Uint,
     RG32Float,
     RGBA16Unorm,
+    RG16Unorm,      // DXGI_FORMAT_R16G16_UNORM (views of R16G16_TYPELESS)
 };
 
 // Block-compressed (4x4 blocks): BC1..BC7.
@@ -213,6 +214,27 @@ struct GpuTextureDesc {
     // GpuTexture::srgb_resource_id (D3DSAMP_SRGBTEXTURE toggles per draw on the same texture).
     // Formats without an sRGB variant fail CreateTexture; *_sRGB formats reuse resource_id.
     bool srgb_view = false;
+    // Allow views in another format of the same size class (D3D12 TYPELESS resources):
+    // MTLTextureUsagePixelFormatView. Costs lossless compression, so only when views may differ.
+    bool format_views = false;
+};
+
+// A view of part of a texture (GpuDevice::GetTextureView): another format of the same size class
+// (needs GpuTextureDesc::format_views unless it only toggles sRGB), another type (2D <-> 2D array
+// <-> cube) and a range of mip levels and array slices. Zero counts mean "the rest".
+struct GpuTextureViewDesc {
+    GpuFormat format = GpuFormat::Invalid;   // Invalid: the texture's format
+    GpuTextureType type = GpuTextureType::Tex2D;
+    uint8_t pad = 0;
+    uint32_t base_level = 0;
+    uint32_t level_count = 0;
+    uint32_t base_slice = 0;
+    uint32_t slice_count = 0;
+
+    bool operator==(const GpuTextureViewDesc& o) const {
+        return format == o.format && type == o.type && base_level == o.base_level && level_count == o.level_count &&
+               base_slice == o.base_slice && slice_count == o.slice_count;
+    }
 };
 
 struct GpuSamplerDesc {

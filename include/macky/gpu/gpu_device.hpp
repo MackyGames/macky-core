@@ -385,6 +385,20 @@ public:
     GpuHeap* CreateHeapNoCopy(void* host, size_t bytes);
     GpuBuffer* CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes);
     GpuTexture* CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& desc);
+    // View of `tex` (newTextureViewWithPixelFormat:textureType:levels:slices:), cached on it: the
+    // same desc returns the same view, and the views go with the texture (Destroy). The view's desc
+    // is the view's (format, type, base level size, level count, slice count in depth); it can be
+    // bound, rendered to and written like any texture, but not destroyed on its own. A desc that
+    // covers the whole texture as it is returns `tex`. nullptr if Metal refuses (format of another
+    // size class, or a reinterpretation without GpuTextureDesc::format_views) or the range is out.
+    GpuTexture* GetTextureView(GpuTexture* tex, const GpuTextureViewDesc& desc);
+    // Typed buffer view (HLSL Buffer<T> / RWBuffer<T>): a texture buffer of `format` over `elements`
+    // elements of `buffer` from byte `offset`, as Metal Shader Converter reads it
+    // (IRDescriptorTableSetBufferView). Metal wants the texture at a 16-byte aligned offset, so the
+    // texture starts below `offset` and `*first_element` says how many elements to skip (the
+    // metadata's texture view offset). Cached on the buffer; 0 if Metal refuses.
+    uint64_t GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, GpuFormat format, uint32_t elements,
+                                  uint32_t* first_element);
     // Size and alignment a texture needs inside a Textures heap ({0, 0} if Metal cannot create it).
     GpuSizeAndAlign TextureSizeAndAlign(const GpuTextureDesc& desc) const;
     bool SupportsSampleCount(uint32_t count) const;

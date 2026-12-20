@@ -67,15 +67,27 @@ namespace macky::gpu {
 
 namespace {
 
+// Texture buffer over a buffer (GpuDevice::GetTextureBufferView), cached per range and format.
+struct TextureBufferView {
+    uint64_t offset = 0;     // aligned byte offset in the MTLBuffer
+    uint32_t width = 0;      // elements
+    GpuFormat format = GpuFormat::Invalid;
+    id<MTLTexture> tex;
+};
+
 struct BufferImpl : GpuBuffer {
     id<MTLBuffer> buf;
     bool placed = false;   // a range of a heap's MTLBuffer: no residency or address range of its own
+    std::vector<TextureBufferView> tb_views;
 };
 
 struct TextureImpl : GpuTexture {
     id<MTLTexture> tex;
     id<MTLTexture> srgb;   // view of `tex` (desc.srgb_view); shares its allocation
     bool placed = false;   // lives in a placement MTLHeap, which is the resident allocation
+    bool is_view = false;  // a GetTextureView view: owned by its parent's `views`
+    // GetTextureView views (they share the allocation, so they need no residency of their own).
+    std::vector<std::pair<GpuTextureViewDesc, std::unique_ptr<TextureImpl>>> views;
 };
 
 struct HeapImpl : GpuHeap {
@@ -178,6 +190,7 @@ MTLPixelFormat ToMtlFormat(GpuFormat f) {
         case GpuFormat::R32Uint: return MTLPixelFormatR32Uint;
         case GpuFormat::RG32Float: return MTLPixelFormatRG32Float;
         case GpuFormat::RGBA16Unorm: return MTLPixelFormatRGBA16Unorm;
+        case GpuFormat::RG16Unorm: return MTLPixelFormatRG16Unorm;
         case GpuFormat::Invalid: break;
     }
     return MTLPixelFormatInvalid;
@@ -199,6 +212,7 @@ uint32_t BytesPerPixel(GpuFormat f) {
         case GpuFormat::RGBA8:
         case GpuFormat::RGBA8_sRGB:
         case GpuFormat::RG16Float:
+        case GpuFormat::RG16Unorm:
         case GpuFormat::R32Float:
         case GpuFormat::BGR10A2Unorm:
         case GpuFormat::RGB10A2Unorm: return 4;
@@ -2744,6 +2758,7 @@ MTLTextureDescriptor* MakeTextureDescriptor(const GpuTextureDesc& d, MTLPixelFor
         }
         if (*srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
     }
+    if (d.format_views) td.usage |= MTLTextureUsagePixelFormatView;
     return td;
 }
 
@@ -2864,6 +2879,134 @@ GpuTexture* GpuDevice::CreatePlacedTexture(GpuHeap* heap, size_t offset, const G
         t->placed = true;
         I.textures.push_back(std::move(t));
         return I.textures.back().get();
+    }
+}
+
+namespace {
+
+MTLTextureType ToMtlTextureType(GpuTextureType t, uint8_t samples) {
+    switch (t) {
+        case GpuTextureType::Tex2D: return samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+        case GpuTextureType::Tex2DArray: return MTLTextureType2DArray;
+        case GpuTextureType::Cube: return MTLTextureTypeCube;
+        case GpuTextureType::Tex3D: return MTLTextureType3D;
+    }
+    return MTLTextureType2D;
+}
+
+uint32_t SliceCount(const GpuTextureDesc& d) {
+    switch (d.type) {
+        case GpuTextureType::Tex2DArray: return std::max(1u, d.depth);
+        case GpuTextureType::Cube: return 6;
+        default: return 1;
+    }
+}
+
+} // namespace
+
+GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewDesc& in) {
+    auto* t = static_cast<TextureImpl*>(texture);
+    if (!t) return nullptr;
+    if (t->is_view) {
+        std::fprintf(stderr, "[gpu] GetTextureView: a view of a view is not supported\n");
+        return nullptr;
+    }
+    const GpuTextureDesc& td = t->desc;
+    GpuTextureViewDesc v = in;
+    if (v.format == GpuFormat::Invalid) v.format = td.format;
+    const uint32_t mips = std::max(1u, td.mip_levels), slices = SliceCount(td);
+    if (v.base_level >= mips || v.base_slice >= slices) return nullptr;
+    if (!v.level_count || v.level_count > mips - v.base_level) v.level_count = mips - v.base_level;
+    if (!v.slice_count || v.slice_count > slices - v.base_slice) v.slice_count = slices - v.base_slice;
+    if (v.format == td.format && v.type == td.type && v.base_level == 0 && v.level_count == mips &&
+        v.base_slice == 0 && v.slice_count == slices)
+        return t;
+    if (v.format != td.format) {
+        // Same size class only (Metal's rule for MTLTextureUsagePixelFormatView); an sRGB toggle
+        // needs no flag. Depth formats are never reinterpreted.
+        const MTLPixelFormat a = ToMtlFormat(td.format), b = ToMtlFormat(v.format);
+        const bool srgb_pair = SrgbVariant(td.format) == b || SrgbVariant(v.format) == a;
+        const bool depth = td.format == GpuFormat::D32Float || td.format == GpuFormat::D32Float_S8 ||
+                           v.format == GpuFormat::D32Float || v.format == GpuFormat::D32Float_S8;
+        const bool same_class =
+            (BytesPerPixel(td.format) && BytesPerPixel(td.format) == BytesPerPixel(v.format)) ||
+            (BlockBytes(td.format) && BlockBytes(td.format) == BlockBytes(v.format));
+        if (depth || !(srgb_pair || (td.format_views && same_class))) {
+            std::fprintf(stderr, "[gpu] GetTextureView: format %u cannot be viewed as %u%s\n", unsigned(td.format),
+                         unsigned(v.format), td.format_views ? "" : " (texture without format_views)");
+            return nullptr;
+        }
+    }
+    for (auto& e : t->views)
+        if (e.first == v) return e.second.get();
+    @autoreleasepool {
+        const MTLPixelFormat pf = ToMtlFormat(v.format);
+        if (pf == MTLPixelFormatInvalid) return nullptr;
+        const bool whole = v.type == td.type && v.base_level == 0 && v.level_count == mips && v.base_slice == 0 &&
+                           v.slice_count == slices;
+        id<MTLTexture> view = whole && t->srgb && t->srgb.pixelFormat == pf
+                                  ? t->srgb   // the sRGB view made at creation (srgb_resource_id)
+                                  : [t->tex newTextureViewWithPixelFormat:pf
+                                                        textureType:ToMtlTextureType(v.type, td.sample_count)
+                                                             levels:NSMakeRange(v.base_level, v.level_count)
+                                                             slices:NSMakeRange(v.base_slice, v.slice_count)];
+        if (!view) {
+            std::fprintf(stderr, "[gpu] GetTextureView: Metal refused a view (format %u -> %u, type %u -> %u)\n",
+                         unsigned(td.format), unsigned(v.format), unsigned(td.type), unsigned(v.type));
+            return nullptr;
+        }
+        auto vi = std::make_unique<TextureImpl>();
+        vi->tex = view;
+        vi->is_view = true;
+        vi->placed = true;   // never resident on its own
+        vi->resource_id = view.gpuResourceID._impl;
+        vi->srgb_resource_id = 0;
+        vi->desc = td;
+        vi->desc.format = v.format;
+        vi->desc.type = v.type;
+        vi->desc.width = std::max(1u, td.width >> v.base_level);
+        vi->desc.height = std::max(1u, td.height >> v.base_level);
+        vi->desc.depth = v.type == GpuTextureType::Tex3D ? std::max(1u, td.depth >> v.base_level)
+                         : v.type == GpuTextureType::Tex2DArray ? v.slice_count
+                                                                 : 1u;
+        vi->desc.mip_levels = v.level_count;
+        vi->desc.srgb_view = false;
+        t->views.emplace_back(v, std::move(vi));
+        return t->views.back().second.get();
+    }
+}
+
+uint64_t GpuDevice::GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, GpuFormat format, uint32_t elements,
+                                         uint32_t* first_element) {
+    auto* b = static_cast<BufferImpl*>(buffer);
+    if (first_element) *first_element = 0;
+    const uint32_t bpe = BytesPerPixel(format);
+    if (!b || !b->buf || !bpe || !elements || offset > b->size || uint64_t(elements) * bpe > b->size - offset) return 0;
+    Impl& I = *impl_;
+    const MTLPixelFormat pf = ToMtlFormat(format);
+    if (pf == MTLPixelFormatInvalid) return 0;
+    // Byte offset inside the MTLBuffer (placed buffers are ranges of their heap's buffer).
+    const uint64_t abs = (b->gpu_address - b->buf.gpuAddress) + offset;
+    const uint64_t align = std::max<uint64_t>(16, [I.device minimumTextureBufferAlignmentForPixelFormat:pf]);
+    const uint64_t aligned = abs / align * align;
+    const uint64_t pad_bytes = abs - aligned;
+    if (pad_bytes % bpe || pad_bytes / bpe > 0xFF) return 0;   // the metadata keeps 8 bits of element offset
+    const uint32_t pad = static_cast<uint32_t>(pad_bytes / bpe);
+    const uint32_t width = elements + pad;
+    if (aligned + uint64_t(width) * bpe > b->buf.length) return 0;
+    if (first_element) *first_element = pad;
+    for (const auto& v : b->tb_views)
+        if (v.offset == aligned && v.width == width && v.format == format) return v.tex.gpuResourceID._impl;
+    @autoreleasepool {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            textureBufferDescriptorWithPixelFormat:pf
+                                             width:width
+                                   resourceOptions:b->buf.resourceOptions
+                                             usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+        id<MTLTexture> tex = [b->buf newTextureWithDescriptor:td offset:aligned bytesPerRow:AlignUp(uint64_t(width) * bpe, align)];
+        if (!tex) return 0;
+        b->tb_views.push_back({aligned, width, format, tex});
+        return tex.gpuResourceID._impl;
     }
 }
 
