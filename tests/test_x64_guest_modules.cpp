@@ -168,6 +168,52 @@ int main() {
     // Repeated call through the same trampoline forwards cleanly without patching the main image's IAT.
     assert(ex.CallGuest(tramp2, {9}) == 259 && !ex.GuestCallFailed());
 
+    // 3) kernel32 LoadLibrary / GetProcAddress / GetModuleFileName on a game DLL of the application
+    //    directory (the MSVC delay-load helper path: LoadLibraryExA(name, NULL, 0) + GetProcAddress).
+    {
+        const fs::path p3 = dir / "GammaMod.dll";
+        const auto d3 = BuildSyntheticDll("GammaMod.dll", 40);
+        std::ofstream f3(p3, std::ios::binary);
+        f3.write(reinterpret_cast<const char*>(d3.data()), static_cast<std::streamsize>(d3.size()));
+    }
+    {
+        X64HybridExecutor gx;
+        assert(gx.Reset());
+        constexpr uint64_t kCode = 0x10000000ull, kData = 0x10010000ull;
+        assert(gx.MapRegion(kCode, 0x1000, "code"));
+        assert(gx.MapRegion(kData, 0x1000, "data"));
+        macky::RegisterX64CrtAndKernelBaseShims(gx);
+        gx.SetGuestDllDirectory(dir.string());
+        const uint8_t ret = 0xC3;
+        assert(gx.WriteMem(kCode, &ret, 1));
+        assert(gx.Run(kCode, 0).reason == X64StopReason::Returned);
+        auto put = [&gx](uint64_t va, const char* s) { gx.WriteMem(va, s, std::strlen(s) + 1); return va; };
+        auto call = [&gx](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+            const uint64_t r = gx.CallGuest(gx.AddImportTrampoline(dll, fn), args);
+            assert(!gx.GuestCallFailed());
+            return r;
+        };
+        auto last_error = [&]() { return static_cast<uint32_t>(call("kernel32.dll", "GetLastError", {})); };
+        const uint64_t name = put(kData, "GAMMAMOD.DLL");
+        // LOAD_LIBRARY_AS_DATAFILE never maps code: a module that is not loaded is not found.
+        assert(call("kernel32.dll", "LoadLibraryExA", {name, 0, 2}) == 0 && last_error() == 126);
+        assert(gx.FindGuestDllBase("gammamod.dll") == 0);
+        const uint64_t h = call("kernel32.dll", "LoadLibraryExA", {name, 0, 0});
+        assert(h != 0 && h == gx.FindGuestDllBase("gammamod.dll"));
+        assert(call("kernel32.dll", "LoadLibraryA", {name}) == h);            // second load: same module
+        assert(call("kernel32.dll", "GetModuleHandleA", {name}) == h);
+        const uint64_t fn = call("kernel32.dll", "GetProcAddress", {h, put(kData + 0x40, "AddBonus")});
+        assert(fn == h + 0x1040);
+        assert(gx.CallGuest(fn, {2}) == 42 && !gx.GuestCallFailed());        // DllMain ran (wrote 40)
+        assert(call("kernel32.dll", "GetProcAddress", {h, 1}) == fn);           // by ordinal
+        assert(call("kernel32.dll", "GetProcAddress", {h, put(kData + 0x60, "Nope")}) == 0 && last_error() == 127);
+        const uint64_t buf = kData + 0x100;
+        const uint64_t n = call("kernel32.dll", "GetModuleFileNameA", {h, buf, 260});
+        assert(gx.ReadCString(buf) == "C:\\Game\\GammaMod.dll" && n == std::strlen("C:\\Game\\GammaMod.dll"));
+        // A DLL that is not in the application directory: NULL + ERROR_MOD_NOT_FOUND (what the delay-load helper raises on).
+        assert(call("kernel32.dll", "LoadLibraryA", {put(kData + 0x80, "Absent.dll")}) == 0 && last_error() == 126);
+    }
+
     fs::remove_all(dir);
     std::puts("[test_x64_guest_modules] PE32+ LoadGuestDll, DIR64 relocation, DllMain, and lazy DispatchImport OK");
     return 0;

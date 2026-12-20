@@ -284,6 +284,12 @@ public:
     uint64_t LoadGuestDll(const std::string& host_path, std::string* error = nullptr, bool run_init = true);
     uint64_t FindGuestDllBase(const std::string& dll) const;
     uint64_t FindGuestDllExport(const std::string& dll, const std::string& function) const;
+    // LoadLibrary search for a game DLL: an already loaded guest DLL, else the file of that name in the
+    // guest DLL directory (the application directory, first in Windows' search order), loaded and
+    // initialized. Returns 0 for system / host-shimmed DLLs and when the file is not there.
+    uint64_t LoadGuestDllFromDirectory(const std::string& dll, std::string* error = nullptr);
+    // Original file name (as on disk) of a loaded guest DLL by base, empty if `base` is not one.
+    std::string GuestDllFileName(uint64_t base) const;
 
     // ---- Direct NT system calls ----
     // Guest code may skip ntdll and issue SYSCALL itself (anti-tamper stubs, SysWhispers-style

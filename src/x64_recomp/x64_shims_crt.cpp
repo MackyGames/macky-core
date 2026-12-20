@@ -5836,7 +5836,13 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         } else {
             const std::string dll = e.LoaderModuleName(h);
             if (dll.empty()) { SetLastError(e, kErrorModNotFound); Ret(cpu, 0); return true; }
-            name = "C:\\Windows\\System32\\" + dll;
+            // A game DLL lives next to the exe (application directory); system DLLs in System32.
+            const std::string guest_file = e.GuestDllFileName(h);
+            const size_t exe_slash = st->cfg.module_path.find_last_of('\\');
+            if (!guest_file.empty() && exe_slash != std::string::npos)
+                name = st->cfg.module_path.substr(0, exe_slash + 1) + guest_file;
+            else
+                name = "C:\\Windows\\System32\\" + dll;
         }
         // Truncates to size - 1 characters plus NUL and reports ERROR_INSUFFICIENT_BUFFER.
         const uint64_t n = std::min<uint64_t>(name.size(), size ? size - 1 : 0);
@@ -5862,19 +5868,32 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const std::string dll = e.LoaderModuleName(h);
         if (dll.empty() || h == e.ImageBase()) { SetLastError(e, h == e.ImageBase() ? kErrorProcNotFound : kErrorModNotFound); Ret(cpu, 0); return true; }
         const std::string fn = name_va < 0x10000 ? "#" + std::to_string(name_va) : e.ReadCString(name_va);
+        // A real guest DLL answers from its own export table: the export's VA, or NULL with
+        // ERROR_PROC_NOT_FOUND when it does not export that name (no trampoline that would stop later).
+        if (e.FindGuestDllBase(dll) == h) {
+            const uint64_t va = e.FindGuestDllExport(dll, fn);
+            if (!va) SetLastError(e, kErrorProcNotFound);
+            Ret(cpu, va);
+            return true;
+        }
         Ret(cpu, e.AddImportTrampoline(dll, fn));
         return true;
     });
-    auto load_library = [get_module](X64CpuState& cpu, X64HybridExecutor& e, const std::string& name) {
-        const uint64_t h = get_module(e, name);
+    // LoadLibrary: modules already in the loader, then the game's own PE32+ DLLs from the application
+    // directory (first in the Windows search order), mapped and initialized as on Windows (DllMain).
+    // LOAD_LIBRARY_AS_DATAFILE / _EXCLUSIVE / AS_IMAGE_RESOURCE never run code: they only see loaded modules.
+    auto load_library = [get_module](X64CpuState& cpu, X64HybridExecutor& e, const std::string& name, uint64_t flags) {
+        uint64_t h = get_module(e, name);
+        if (!h && (flags & 0x62) == 0) h = e.LoadGuestDllFromDirectory(name);
+        if (e.GuestCallFailed()) return true;
         if (!h) SetLastError(e, kErrorModNotFound);
         Ret(cpu, h);
         return true;
     };
-    reg("LoadLibraryA", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, e.ReadCString(e.Arg(0))); });
-    reg("LoadLibraryW", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });
-    reg("LoadLibraryExA", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, e.ReadCString(e.Arg(0))); });
-    reg("LoadLibraryExW", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });
+    reg("LoadLibraryA", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, e.ReadCString(e.Arg(0)), 0); });
+    reg("LoadLibraryW", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, Narrow(ReadW(e, e.Arg(0))), 0); });
+    reg("LoadLibraryExA", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, e.ReadCString(e.Arg(0)), e.Arg(2)); });
+    reg("LoadLibraryExW", [load_library](X64CpuState& cpu, X64HybridExecutor& e) { return load_library(cpu, e, Narrow(ReadW(e, e.Arg(0))), e.Arg(2)); });
     reg("FreeLibrary", [](X64CpuState& cpu, X64HybridExecutor&) {
         Ret(cpu, 1);
         return true;

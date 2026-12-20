@@ -57,13 +57,15 @@ bool IsHostShimmedDll(const std::string& lower_dll) {
 // Case-insensitive lookup for `lower_filename` inside `dir`.
 std::string FindFileInDirCaseInsensitive(const std::string& dir, const std::string& lower_filename) {
     if (dir.empty()) return {};
+    // The directory entry is preferred over `dir/lower_filename`: on a case-insensitive volume the latter
+    // also exists but carries the wrong case into the module's file name (Ldr, GetModuleFileName).
     std::error_code ec;
-    const std::filesystem::path direct = std::filesystem::path(dir) / lower_filename;
-    if (std::filesystem::is_regular_file(direct, ec)) return direct.string();
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         if (LowerStr(entry.path().filename().string()) == lower_filename) return entry.path().string();
     }
+    const std::filesystem::path direct = std::filesystem::path(dir) / lower_filename;
+    if (std::filesystem::is_regular_file(direct, ec)) return direct.string();
     return {};
 }
 
@@ -272,6 +274,26 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
         }
     }
     return base;
+}
+
+uint64_t X64HybridExecutor::LoadGuestDllFromDirectory(const std::string& dll, std::string* error) {
+    const std::string norm = NormalizeDllName(dll);
+    if (const uint64_t base = FindGuestDllBase(norm)) return base;
+    if (guest_dll_dir_.empty() || IsHostShimmedDll(norm)) return 0;
+    const std::string path = FindFileInDirCaseInsensitive(guest_dll_dir_, norm);
+    if (path.empty()) return 0;
+    std::string err;
+    const uint64_t base = LoadGuestDll(path, &err, true);
+    if (base == 0 && !GuestCallFailed())
+        std::fprintf(stderr, "[x64 guest_dll] LoadLibrary %s failed: %s\n", norm.c_str(), err.c_str());
+    if (error) *error = err;
+    return base;
+}
+
+std::string X64HybridExecutor::GuestDllFileName(uint64_t base) const {
+    for (const GuestDll& g : guest_dlls_)
+        if (g.base == base) return std::filesystem::path(g.host_path).filename().string();
+    return {};
 }
 
 uint64_t X64HybridExecutor::ResolveGuestDllExport(const std::string& dll, const std::string& function) {
