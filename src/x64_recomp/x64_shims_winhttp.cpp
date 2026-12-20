@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
@@ -198,24 +199,42 @@ uint32_t AddHeaderLines(std::vector<Header>& hs, const std::u16string& text, uin
 // Connection: a BSD socket, optionally wrapped in SecureTransport
 // ------------------------------------------------------------------------------------------------------------------
 
+// Secure Transport I/O callbacks. They must move the whole length asked for: a short read returned
+// as noErr makes SSLHandshake fail with -50 (paramErr) as soon as a TLS record arrives in more than
+// one TCP segment, which is every real server certificate chain. A timeout (EAGAIN on the blocking
+// socket with SO_RCVTIMEO/SO_SNDTIMEO) is reported as errSSLWouldBlock with the partial count, as the
+// API expects, and becomes ERROR_WINHTTP_TIMEOUT.
 OSStatus TlsRead(SSLConnectionRef conn, void* data, size_t* len) {
     const int fd = static_cast<int>(reinterpret_cast<intptr_t>(conn));
-    const ssize_t n = ::recv(fd, data, *len, 0);
-    if (n > 0) { *len = static_cast<size_t>(n); return noErr; }
-    if (n == 0) { *len = 0; return errSSLClosedGraceful; }
-    *len = 0;
-    if (errno == EINTR) return errSSLWouldBlock;
-    return errSSLClosedAbort; // a blocking socket only hits EAGAIN on a timeout: abort the handshake
+    const size_t want = *len;
+    size_t got = 0;
+    while (got < want) {
+        const ssize_t n = ::recv(fd, static_cast<char*>(data) + got, want - got, 0);
+        if (n > 0) { got += static_cast<size_t>(n); continue; }
+        *len = got;
+        if (n == 0) return errSSLClosedGraceful;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return errSSLWouldBlock;
+        return errSSLClosedAbort;
+    }
+    *len = got;
+    return noErr;
 }
 
 OSStatus TlsWrite(SSLConnectionRef conn, const void* data, size_t* len) {
     const int fd = static_cast<int>(reinterpret_cast<intptr_t>(conn));
-    const ssize_t n = ::send(fd, data, *len, 0);
-    if (n > 0) { *len = static_cast<size_t>(n); return noErr; }
-    if (n == 0) { *len = 0; return errSSLClosedAbort; }
-    *len = 0;
-    if (errno == EINTR) return errSSLWouldBlock;
-    return errSSLClosedAbort;
+    const size_t want = *len;
+    size_t sent = 0;
+    while (sent < want) {
+        const ssize_t n = ::send(fd, static_cast<const char*>(data) + sent, want - sent, 0);
+        if (n > 0) { sent += static_cast<size_t>(n); continue; }
+        *len = sent;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return errSSLWouldBlock;
+        return errSSLClosedAbort;
+    }
+    *len = sent;
+    return noErr;
 }
 
 struct Conn {
@@ -575,6 +594,8 @@ uint32_t OpenConnection(Request& rq, Session& ses, Connect& cn, E& e) {
                 continue;
             }
             if (st == errSSLWouldBlock) { SSLClose(ssl); CFRelease(ssl); rq.conn.Close(); return kErrTimeout; }
+            std::fprintf(stderr, "[x64 winhttp] TLS handshake with %s failed: OSStatus %d -> ERROR_WINHTTP_SECURE_CHANNEL_ERROR\n",
+                         cn.server.c_str(), static_cast<int>(st));
             SSLClose(ssl); CFRelease(ssl); rq.conn.Close();
             return kErrSecureChannelError;
         }
