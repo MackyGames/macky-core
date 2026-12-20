@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -325,7 +326,10 @@ bool TrustOk(SSLContextRef ssl, uint32_t security_flags) {
 // Objects and state
 // ------------------------------------------------------------------------------------------------------------------
 
+struct State;
+
 struct Obj {
+    State* owner = nullptr; // for completions delivered after the call that queued them
     uint64_t handle = 0, parent = 0;
     uint32_t type = 0;
     uint64_t context = 0, callback = 0;
@@ -394,17 +398,71 @@ struct State {
 // Status callbacks (info lives in a temporary guest block; the call runs on the guest thread)
 // ------------------------------------------------------------------------------------------------------------------
 
-bool Notify(E& e, Obj& o, uint32_t status, const void* info, uint32_t len) {
-    if (!o.callback || !(o.notify_mask & status)) return true;
-    uint64_t buf = 0;
-    if (info && len) {
-        buf = e.HeapAlloc(len, true);
+// Async completions (SENDREQUEST_COMPLETE, HEADERS_AVAILABLE, DATA_AVAILABLE, READ_COMPLETE,
+// WRITE_COMPLETE, REQUEST_ERROR) for a call made from inside a status callback are queued and delivered
+// once that callback has returned, as WinHTTP does from its worker thread: a client that issues the next
+// WinHttpReadData from its READ_COMPLETE handler (PlayFab Party does) otherwise nests one guest call per
+// read until CallGuest runs out of depth. Progress notifications stay inline.
+struct PendingCompletion {
+    State* st = nullptr;
+    uint64_t handle = 0;
+    uint32_t status = 0, len = 0;
+    std::vector<uint8_t> info; // copied into a temporary guest block at delivery
+    uint64_t guest_info = 0;   // or a guest pointer passed as is (READ_COMPLETE: the caller's buffer)
+};
+thread_local int tl_callback_depth = 0;
+thread_local bool tl_draining = false;
+thread_local std::deque<PendingCompletion> tl_pending;
+
+bool DrainCompletions(E& e);
+
+bool Deliver(E& e, Obj& o, uint32_t status, const void* info, uint32_t len, uint64_t guest_info) {
+    uint64_t buf = guest_info, tmp = 0;
+    if (!buf && info && len) {
+        tmp = buf = e.HeapAlloc(len, true);
         if (buf) e.WriteMem(buf, info, len);
     }
+    ++tl_callback_depth;
     e.CallGuest(o.callback, {o.handle, o.context, status, buf, len});
-    if (buf) e.HeapFree(buf);
-    return !e.GuestCallFailed();
+    --tl_callback_depth;
+    if (tmp) e.HeapFree(tmp);
+    if (e.GuestCallFailed()) return false;
+    return tl_callback_depth == 0 && !tl_draining ? DrainCompletions(e) : true;
 }
+
+bool DrainCompletions(E& e) {
+    tl_draining = true;
+    bool ok = true;
+    while (ok && !tl_pending.empty()) {
+        PendingCompletion p = std::move(tl_pending.front());
+        tl_pending.pop_front();
+        Obj* o = p.st ? p.st->Find(p.handle) : nullptr; // a handle closed meanwhile drops its completion
+        if (!o || !o->callback || !(o->notify_mask & p.status)) continue;
+        ok = Deliver(e, *o, p.status, p.info.data(), p.len, p.guest_info);
+    }
+    tl_draining = false;
+    if (!ok) tl_pending.clear();
+    return ok;
+}
+
+bool Notify(E& e, Obj& o, uint32_t status, const void* info, uint32_t len) {
+    if (!o.callback || !(o.notify_mask & status)) return true;
+    return Deliver(e, o, status, info, len, 0);
+}
+
+bool Complete(E& e, Obj& o, uint32_t status, const void* info, uint32_t len, uint64_t guest_info = 0) {
+    if (!o.callback || !(o.notify_mask & status)) return true;
+    if (tl_callback_depth > 0) {
+        PendingCompletion p;
+        p.st = o.owner; p.handle = o.handle; p.status = status; p.len = len; p.guest_info = guest_info;
+        if (!guest_info && info && len) p.info.assign(static_cast<const uint8_t*>(info), static_cast<const uint8_t*>(info) + len);
+        tl_pending.push_back(std::move(p));
+        return true;
+    }
+    return Deliver(e, o, status, info, len, guest_info);
+}
+
+bool CompleteU32(E& e, Obj& o, uint32_t status, uint32_t v) { return Complete(e, o, status, &v, 4); }
 
 bool NotifyWide(E& e, Obj& o, uint32_t status, const std::string& utf8) {
     std::u16string w = Utf8ToWide(utf8);
@@ -419,7 +477,7 @@ bool NotifyRequestError(E& e, Obj& o, uint32_t api, uint32_t err) {
     uint8_t buf[kAsyncResultSize] = {};
     std::memcpy(buf, &api, 8); // dwResult is a DWORD_PTR
     std::memcpy(buf + 8, &err, 4);
-    return Notify(e, o, kCallbackRequestError, buf, sizeof(buf));
+    return Complete(e, o, kCallbackRequestError, buf, sizeof(buf));
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -891,6 +949,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         if (access == kAccessTypeNamedProxy) { ses->proxy = proxy; ses->bypass = bypass; }
         const uint64_t h = st->NewHandle();
         ses->handle = h;
+        ses->owner = st.get();
         st->objs[h] = std::move(ses);
         return RetHandle(cpu, e, h);
     });
@@ -914,6 +973,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         cn->server = server; cn->port = port;
         const uint64_t h = st->NewHandle();
         cn->handle = h;
+        cn->owner = st.get();
         st->objs[h] = std::move(cn);
         NotifyU64(e, ses, kCallbackHandleCreated, h);
         return RetHandle(cpu, e, h);
@@ -960,6 +1020,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         }
         const uint64_t h = st->NewHandle();
         rq->handle = h;
+        rq->owner = st.get();
         st->objs[h] = std::move(rq);
         NotifyU64(e, cn, kCallbackHandleCreated, h);
         return RetHandle(cpu, e, h);
@@ -1031,7 +1092,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             }
         }
         if (async) {
-            if (!err) { if (!Notify(e, *rq, kCallbackSendrequestComplete, nullptr, 0)) return false; }
+            if (!err) { if (!Complete(e, *rq, kCallbackSendrequestComplete, nullptr, 0)) return false; }
             else if (!NotifyRequestError(e, *rq, kApiSendRequest, err)) return false;
         }
         if (err) return Fail(cpu, e, err);
@@ -1058,7 +1119,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         }
         rq->written += static_cast<uint32_t>(n);
         if (written_va) e.WriteU32(written_va, static_cast<uint32_t>(n));
-        if (async) { if (!NotifyU32(e, *rq, kCallbackWriteComplete, static_cast<uint32_t>(n))) return false; }
+        if (async) { if (!CompleteU32(e, *rq, kCallbackWriteComplete, static_cast<uint32_t>(n))) return false; }
         return Ok(cpu, e);
     });
 
@@ -1139,7 +1200,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             rq->state = 1;
         }
         if (async) {
-            if (!err) { if (!Notify(e, *rq, kCallbackHeadersAvailable, nullptr, 0)) return false; }
+            if (!err) { if (!Complete(e, *rq, kCallbackHeadersAvailable, nullptr, 0)) return false; }
             else if (!NotifyRequestError(e, *rq, kApiReceiveResponse, err)) return false;
         }
         if (err) return Fail(cpu, e, err);
@@ -1249,7 +1310,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             count = static_cast<uint32_t>(rq->body.size() - rq->body_pos);
         }
         if (avail_va) e.WriteU32(avail_va, count);
-        if (async) { if (!NotifyU32(e, *rq, kCallbackDataAvailable, count)) return false; }
+        if (async) { if (!CompleteU32(e, *rq, kCallbackDataAvailable, count)) return false; }
         return Ok(cpu, e);
     });
 
@@ -1280,7 +1341,8 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         }
         if (read_va) e.WriteU32(read_va, total);
         if (rq->body_eof && rq->body_pos >= rq->body.size()) rq->conn.Close(); // no pooling: release at end of body
-        if (async) { if (!NotifyU32(e, *rq, kCallbackReadComplete, total)) return false; }
+        // READ_COMPLETE: lpvStatusInformation is the caller's buffer, dwStatusInformationLength the bytes read.
+        if (async) { if (!Complete(e, *rq, kCallbackReadComplete, nullptr, total, buf_va)) return false; }
         return Ok(cpu, e);
     });
 

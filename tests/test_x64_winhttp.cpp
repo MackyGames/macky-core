@@ -717,6 +717,49 @@ void TestStatusCallback(Guest& g, uint16_t port) {
         assert(Contains(seen, wh::kCallbackReadComplete));
         assert(Contains(seen, wh::kCallbackCloseComplete));
     }
+
+    // ---- async, callback-driven (PlayFab Party's pattern): each completion handler issues the next call ----------
+    // READ_COMPLETE carries the caller's buffer and the bytes read; completions requested from inside a callback
+    // arrive after it returns, so the chain never nests guest calls.
+    {
+        constexpr uint64_t kRead = kData + 0x18000;
+        std::vector<uint32_t> lens;
+        std::vector<uint64_t> ptrs;
+        std::string body;
+        int max_depth = 0, base_depth = -1;
+        uint64_t rq = 0;
+        const uint64_t chain = g.Fn("ChainCallback", [&](E& e) {
+            const int depth = e.GuestCallDepth();
+            if (base_depth < 0) base_depth = depth;
+            max_depth = std::max(max_depth, depth - base_depth);
+            const uint32_t status = static_cast<uint32_t>(e.Arg(2));
+            if (status == wh::kCallbackSendrequestComplete) {
+                assert(g.C("WinHttpReceiveResponse", {rq, 0}) == 1);
+            } else if (status == wh::kCallbackHeadersAvailable) {
+                assert(g.C("WinHttpReadData", {rq, kRead, 4, 0}) == 1);
+            } else if (status == wh::kCallbackReadComplete) {
+                const uint32_t n = static_cast<uint32_t>(e.Arg(4));
+                lens.push_back(n);
+                ptrs.push_back(e.Arg(3));
+                body += g.S8(kRead, n);
+                if (n) assert(g.C("WinHttpReadData", {rq, kRead, 4, 0}) == 1);
+            }
+        });
+        const uint64_t ses = OpenSession(g, wh::kFlagAsync);
+        const uint64_t cn = OpenConnect(g, ses, port);
+        rq = OpenRequest(g, cn, u"GET", u"/hello");
+        assert(g.C("WinHttpSetStatusCallback", {rq, chain, wh::kCallbackAllNotifications}) == 0);
+        assert(g.C("WinHttpSendRequest", {rq, 0, 0, 0, 0, 0, 0}) == 1);
+        assert(body == "hello world");
+        assert((lens == std::vector<uint32_t>{4, 4, 3, 0}));
+        for (uint64_t p : ptrs) assert(p == kRead);
+        // A call made inside a callback nests only its own progress notifications (the test calls it through
+        // CallGuest too, hence 2); without the queue each READ_COMPLETE would add 2 more.
+        assert(max_depth <= 2);
+        assert(g.C("WinHttpCloseHandle", {rq}) == 1);
+        assert(g.C("WinHttpCloseHandle", {cn}) == 1);
+        assert(g.C("WinHttpCloseHandle", {ses}) == 1);
+    }
 }
 
 void TestProxy(Guest& g, uint16_t port) {
