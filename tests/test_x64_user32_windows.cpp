@@ -323,6 +323,22 @@ void TestInput() {
     assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_MOUSEMOVE && g.I32(msg + 36) == 210 && g.I32(msg + 40) == 120);
     assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_LBUTTONDOWN);
     assert((g.U("GetKeyState", {VK_LBUTTON}) & 0x8000) != 0);
+    // Each mouse message taken off the queue was hit-tested and let the window pick its cursor first (the class
+    // cursor through DefWindowProc, HTCLIENT).
+    assert(g.Count(w32::WM_NCHITTEST) == 2 && g.Count(w32::WM_SETCURSOR) == 2);
+    assert(g.win->cursor.Current() == g.U("LoadCursorW", {0, 0x7F00}));
+    // A wheel message does not; nor does any mouse message while a window has the capture.
+    g.win->input.Post(w32::WM_MOUSEWHEEL, 120u << 16, w32::WindowManager::SizeLParam(10, 20));
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_MOUSEWHEEL && g.Count(w32::WM_SETCURSOR) == 2);
+    g.U("SetCapture", {hwnd});
+    g.win->input.Post(w32::WM_MOUSEMOVE, 0, w32::WindowManager::SizeLParam(11, 20));
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_MOUSEMOVE && g.Count(w32::WM_SETCURSOR) == 2);
+    g.U("ReleaseCapture", {});
+    g.U("SetCursor", {0});
+    // PM_NOREMOVE leaves it for later: the cursor messages go with the removal, once.
+    g.win->input.Post(w32::WM_LBUTTONUP, 0, w32::WindowManager::SizeLParam(10, 20));
+    assert(g.Peek(msg, 0, 0) && g.Count(w32::WM_SETCURSOR) == 2);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_LBUTTONUP && g.Count(w32::WM_SETCURSOR) == 3);
     const uint64_t pt = g.Alloc(8);
     assert(g.U("GetCursorPos", {pt}) == 1 && g.I32(pt) == 210 && g.I32(pt + 4) == 120);
     // SetCursorPos / ClipCursor go to the host; the clip rectangle bounds the position.
@@ -342,7 +358,7 @@ void TestInput() {
 
     // Capture: mouse input goes to the capture window.
     assert(g.U("SetCapture", {hwnd}) == 0 && g.U("GetCapture", {}) == hwnd);
-    assert(g.U("ReleaseCapture", {}) == 1 && g.U("GetCapture", {}) == 0 && g.Count(w32::WM_CAPTURECHANGED) == 1);
+    assert(g.U("ReleaseCapture", {}) == 1 && g.U("GetCapture", {}) == 0 && g.Count(w32::WM_CAPTURECHANGED) == 2);
 
     // WM_MOUSELEAVE only while TrackMouseEvent(TME_LEAVE) asked for it, once.
     g.win->input.Post(w32::WM_MOUSELEAVE, 0, 0);

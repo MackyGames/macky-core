@@ -451,6 +451,19 @@ bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Messag
     return c.wm().NextMessage(c.tid, filter, lo, hi, remove, c.e.VirtualMicros(), &c.s.w->input, m);
 }
 
+// A hardware mouse message leaving the queue (PeekMessage PM_REMOVE / GetMessage): as on Windows, the window
+// under the pointer is hit-tested and picks the cursor first, WM_NCHITTEST (screen point) and then WM_SETCURSOR
+// (wParam = that window, LOWORD(lParam) = the hit code, HIWORD(lParam) = the mouse message), unless a window
+// captured the mouse (Microsoft Learn, WM_SETCURSOR and WM_NCHITTEST). Wheel messages do not move the pointer.
+void SendCursorMessages(Ctx& c, const Message& m) {
+    if (!m.hw || m.message < WM_MOUSEMOVE || m.message > 0x020D || m.message == WM_MOUSEWHEEL) return;
+    if (c.wm().Capture()) return;
+    const uint64_t pt = (static_cast<uint64_t>(static_cast<uint16_t>(m.pt_y)) << 16) | static_cast<uint16_t>(m.pt_x);
+    const uint64_t ht = Send(c, m.hwnd, WM_NCHITTEST, 0, pt);
+    if (c.failed) return;
+    Send(c, m.hwnd, WM_SETCURSOR, m.hwnd, (static_cast<uint64_t>(m.message) << 16) | (ht & 0xFFFF));
+}
+
 uint64_t FilterArg(uint64_t h) { return (h == ~0ull || h == 0xFFFFFFFFull) ? ~0ull : h; }
 
 // GWL indices as the LONG / LONG_PTR the guest passes.
@@ -1432,7 +1445,11 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             Ret(c.cpu, 0);
             return true;
         }
-        if (remove) c.s.w->RunGetMessageHooks(c.e, c.tid, m);
+        if (remove) {
+            SendCursorMessages(c, m);
+            if (c.failed) return false;
+            c.s.w->RunGetMessageHooks(c.e, c.tid, m);
+        }
         WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
         Ret(c.cpu, 1);
         return true;
@@ -1453,6 +1470,8 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             if (c.failed) return false;
             Message m;
             if (Next(c, filter, static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), true, m)) {
+                SendCursorMessages(c, m);
+                if (c.failed) return false;
                 c.s.w->RunGetMessageHooks(c.e, c.tid, m);
                 WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
                 Ret(c.cpu, m.message == WM_QUIT ? 0 : 1);
