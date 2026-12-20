@@ -48,8 +48,9 @@
 //
 // Left out on purpose: page protections other than PAGE_GUARD are not enforced (an access violation is
 // raised for unmapped memory only); nested exceptions inside handlers and collided unwinds are treated as
-// "continue search"; no CONTEXT_XSTATE; the C++ EH personality (__CxxFrameHandler3/4) is not implemented
-// (it is vcruntime code: an import without a shim stops the run with its name if a game reaches it).
+// "continue search"; no CONTEXT_XSTATE. C++ EH: _CxxThrowException and the __CxxFrameHandler3 personality
+// (FH4 of vcruntime140_1 is not implemented: an import without a shim stops the run with its name). A catch
+// block left by a new exception (not `throw;`) does not destroy the object it was handling (leaks it).
 
 #include "macky/x64_recomp/x64_exceptions.hpp"
 
@@ -169,10 +170,16 @@ struct X64ExceptionState {
     uint32_t pdata_count = 0;
     // Deliveries in progress belong to the thread that faulted (two guest threads may each be inside a handler):
     // keyed by guest thread id, read through Local().
+    struct CxxCatch {           // C++ catch block running (vcruntime's current exception)
+        uint64_t rec_va = 0, ctx_va = 0, object = 0;
+    };
     struct PerThread {
         std::vector<Dispatch> dispatches;
         std::vector<Active> active;
+        std::vector<CxxCatch> catches;
+        uint64_t current_cell = 0;  // {EXCEPTION_RECORD*, CONTEXT*} for __current_exception(_context)
     };
+    uint64_t cxx_catch_block = 0;   // trampoline of the consolidation callback (vcruntime!__CxxCallCatchBlock)
     std::unordered_map<uint32_t, PerThread> per_thread;
     const X64HybridExecutor* owner = nullptr;
     PerThread& Local() { return per_thread[owner ? owner->CurrentThreadId() : 0]; }
@@ -962,6 +969,157 @@ bool RaiseFromShim(X64HybridExecutor& ex, X64ExceptionState& st, Record rec, uin
     return true;
 }
 
+
+// ---- C++ exceptions (vcruntime140 __CxxFrameHandler3 / _CxxThrowException) ----
+// Model: the x64 MSVC EH tables (FuncInfo magic 0x19930520..22, RVAs from the image base) as Wine's msvcrt
+// cxx_frame_handler reads them (dlls/msvcrt/except.c, cppexcept.h): the try level comes from the IP-to-state map
+// unless the frame's UnwindHelp slot says otherwise (int[0] state, -2 = "use the IP"; int[1] highest level
+// searched); a ControlPc inside a catch funclet works on the parent frame (*(frame + catchblock.frame)); a catch
+// is entered by RtlUnwindEx(frame, ControlPc) with a STATUS_UNWIND_CONSOLIDATE record whose callback runs the
+// funclet and returns the continuation address. Funclets get (RCX = funclet, RDX = establisher frame).
+
+constexpr uint32_t kCxxException = 0xE06D7363, kCxxMagic6 = 0x19930520, kCxxMagic8 = 0x19930522;
+constexpr uint32_t kStatusLongjump = 0x80000026;
+
+struct CxxFunc {
+    uint64_t va = 0;
+    uint32_t magic = 0, unwind_count = 0, unwind_table = 0, try_count = 0, try_table = 0, ip_count = 0, ip_map = 0;
+    int32_t unwind_help = 0;
+    uint32_t flags = 0;
+};
+struct CxxTry {
+    int32_t start = 0, end = 0, catch_level = 0;
+    uint32_t count = 0, blocks = 0;
+};
+struct CxxCatchBlock {
+    uint32_t flags = 0, type = 0;
+    int32_t offset = 0;
+    uint32_t handler = 0, frame = 0;
+};
+
+uint32_t U32(const X64HybridExecutor& ex, uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; }
+int32_t I32(const X64HybridExecutor& ex, uint64_t va) { return static_cast<int32_t>(U32(ex, va)); }
+
+bool ReadCxxFunc(const X64HybridExecutor& ex, uint64_t va, CxxFunc& f) {
+    uint32_t w[10]{}; // FuncInfo: magic|bbt, maxState, pUnwindMap, nTryBlocks, pTryBlockMap, nIPMapEntries, pIPtoStateMap,
+                      // dispUnwindHelp, pESTypeList (>= 0x19930521), EHFlags (>= 0x19930522)
+    if (!ex.ReadMem(va, w, sizeof(w))) return false;
+    f.va = va;
+    f.magic = w[0] & 0x1FFFFFFFu;
+    f.unwind_count = w[1]; f.unwind_table = w[2]; f.try_count = w[3]; f.try_table = w[4];
+    f.ip_count = w[5]; f.ip_map = w[6]; f.unwind_help = static_cast<int32_t>(w[7]);
+    f.flags = f.magic >= kCxxMagic8 ? w[9] : 0;
+    return f.magic >= kCxxMagic6 && f.magic <= kCxxMagic8;
+}
+CxxTry ReadTry(const X64HybridExecutor& ex, uint64_t image, const CxxFunc& f, uint32_t i) {
+    const uint64_t p = image + f.try_table + 20ull * i;
+    return {I32(ex, p), I32(ex, p + 4), I32(ex, p + 8), U32(ex, p + 12), U32(ex, p + 16)};
+}
+CxxCatchBlock ReadCatch(const X64HybridExecutor& ex, uint64_t image, const CxxTry& t, uint32_t i) {
+    const uint64_t p = image + t.blocks + 20ull * i;
+    return {U32(ex, p), U32(ex, p + 4), I32(ex, p + 8), U32(ex, p + 12), U32(ex, p + 16)};
+}
+int CxxIpToState(const X64HybridExecutor& ex, uint64_t image, const CxxFunc& f, uint64_t pc) {
+    uint32_t i = 0;
+    for (; i < f.ip_count; ++i) if (image + U32(ex, image + f.ip_map + 8ull * i) > pc) break;
+    return i ? I32(ex, image + f.ip_map + 8ull * (i - 1) + 4) : -1;
+}
+
+// Runs the unwind funclets from the frame's current level down to last_level (exclusive); stores the result in UnwindHelp.
+bool CxxLocalUnwind(X64HybridExecutor& ex, uint64_t frame, uint64_t image, uint64_t pc, const CxxFunc& f, int last_level) {
+    const uint64_t help = frame + static_cast<int64_t>(f.unwind_help);
+    int level = I32(ex, help);
+    if (level == -2) level = CxxIpToState(ex, image, f, pc);
+    while (level > last_level) {
+        if (level < 0 || static_cast<uint32_t>(level) >= f.unwind_count) {
+            ex.StopRun(X64StopReason::UnhandledException, "C++ EH: invalid unwind level " + std::to_string(level) + " (std::terminate)", kCxxException, pc);
+            return false;
+        }
+        const uint64_t entry = image + f.unwind_table + 8ull * static_cast<uint32_t>(level);
+        if (const uint32_t h = U32(ex, entry + 4)) {
+            ex.CallGuest(image + h, {image + h, frame});
+            if (ex.GuestCallFailed()) return false;
+        }
+        level = I32(ex, entry);
+    }
+    ex.WriteU32(help, static_cast<uint32_t>(level));
+    return true;
+}
+
+// this-pointer of a base class (PMD {mdisp, pdisp, vdisp}).
+uint64_t CxxThisPointer(const X64HybridExecutor& ex, uint64_t type, uint64_t object) {
+    if (!object) return 0;
+    const int32_t mdisp = I32(ex, type + 8), pdisp = I32(ex, type + 12), vdisp = I32(ex, type + 16);
+    if (pdisp >= 0) {
+        object += static_cast<int64_t>(pdisp);
+        uint64_t vbtable = 0;
+        ex.ReadU64(object, vbtable);
+        object += static_cast<int64_t>(I32(ex, vbtable + static_cast<int64_t>(vdisp)));
+    }
+    return object + static_cast<int64_t>(mdisp);
+}
+
+// CatchableType matching the catch block's type (ThrowInfo {attributes, pmfnUnwind, pForwardCompat,
+// pCatchableTypeArray}; CatchableType {properties, pType, PMD, size, copyFunction}); 0 if none.
+uint64_t CxxCaughtType(const X64HybridExecutor& ex, uint64_t throw_info, uint64_t exc_base, uint64_t catch_ti, uint32_t catch_flags) {
+    const uint64_t table = exc_base + U32(ex, throw_info + 12);
+    const uint32_t count = U32(ex, table);
+    const uint32_t attributes = U32(ex, throw_info);
+    const std::string want = catch_ti ? ex.ReadCString(catch_ti + 16, 1024) : std::string();
+    for (uint32_t i = 0; i < count && i < 256; ++i) {
+        const uint64_t type = exc_base + U32(ex, table + 4 + 4ull * i);
+        if (!catch_ti) return type; // catch(...)
+        const uint64_t ti = exc_base + U32(ex, type + 4);
+        if (ti != catch_ti && ex.ReadCString(ti + 16, 1024) != want) continue;
+        if ((attributes & 1) && !(catch_flags & 1)) continue; // const
+        if ((attributes & 2) && !(catch_flags & 2)) continue; // volatile
+        return type;
+    }
+    return 0;
+}
+
+// Copies the thrown object into the catch variable (reference, simple type or copy constructor).
+bool CxxCopyException(X64HybridExecutor& ex, uint64_t object, uint64_t dest, uint32_t catch_flags, uint64_t type, uint64_t exc_base) {
+    const uint32_t props = U32(ex, type), size = U32(ex, type + 20), copy = U32(ex, type + 24);
+    if (catch_flags & 8) return ex.WriteU64(dest, CxxThisPointer(ex, type, object)); // by reference
+    std::vector<uint8_t> buf(size);
+    if (props & 1) { // simple type: a bit copy; a pointer is adjusted to the base
+        if (!ex.ReadMem(object, buf.data(), size) || !ex.WriteMem(dest, buf.data(), size)) return false;
+        if (size == 8) {
+            uint64_t p = 0;
+            ex.ReadU64(dest, p);
+            ex.WriteU64(dest, CxxThisPointer(ex, type, p));
+        }
+        return true;
+    }
+    const uint64_t src = CxxThisPointer(ex, type, object);
+    if (copy) {
+        if (props & 4) ex.CallGuest(exc_base + copy, {dest, src, 1});
+        else ex.CallGuest(exc_base + copy, {dest, src});
+        return !ex.GuestCallFailed();
+    }
+    return ex.ReadMem(src, buf.data(), size) && ex.WriteMem(dest, buf.data(), size);
+}
+
+uint64_t ImageContaining(const X64HybridExecutor& ex, uint64_t va) {
+    std::vector<uint64_t> bases = ex.LoaderModuleBases();
+    bases.insert(bases.begin(), ex.ImageBase());
+    for (uint64_t b : bases) {
+        uint32_t lfanew = 0, size = 0;
+        if (!b || va < b || !ex.ReadU32(b + 0x3C, lfanew) || !ex.ReadU32(b + lfanew + 0x18 + 56, size)) continue;
+        if (va - b < size) return b;
+    }
+    return 0;
+}
+
+void CxxSetCurrent(X64HybridExecutor& ex, X64ExceptionState& st) {
+    auto& t = st.Local();
+    if (!t.current_cell) t.current_cell = ex.HeapAlloc(16, true);
+    if (!t.current_cell) return;
+    ex.WriteU64(t.current_cell, t.catches.empty() ? 0 : t.catches.back().rec_va);
+    ex.WriteU64(t.current_cell + 8, t.catches.empty() ? 0 : t.catches.back().ctx_va);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -1150,7 +1308,8 @@ const char* const* X64ExceptionExports(const char* module) {
                                           "RemoveVectoredContinueHandler", "RaiseException", "SetUnhandledExceptionFilter",
                                           "UnhandledExceptionFilter", "RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind",
                                           "RtlUnwindEx", nullptr};
-    static const char* const kVcruntime[] = {"__C_specific_handler", nullptr};
+    static const char* const kVcruntime[] = {"__C_specific_handler", "__CxxFrameHandler3", "_CxxThrowException",
+                                             "__current_exception", "__current_exception_context", nullptr};
     const std::string m = module;
     if (m == "ntdll.dll") return kNtdll;
     if (m == "kernel32.dll" || m == "kernelbase.dll") return kKernel;
@@ -1451,6 +1610,194 @@ void RegisterX64ExceptionShims(X64HybridExecutor& ex) {
         }
         ret(cpu, 1);
         return true;
+    });
+
+
+    // ---- C++ exceptions (vcruntime140) ----
+    // _CxxThrowException(object, ThrowInfo): RaiseException(0xE06D7363, EXCEPTION_NONCONTINUABLE, 4,
+    // {0x19930520, object, ThrowInfo, image base of the ThrowInfo}); (NULL, NULL) is `throw;`.
+    ex.RegisterImport("_CxxThrowException", [st](X64CpuState& cpu, E& e) {
+        Record rec;
+        rec.code = kCxxException;
+        rec.flags = kNoncontinuable;
+        rec.nparams = 4;
+        const uint64_t object = e.Arg(0), info = e.Arg(1);
+        rec.info[0] = (info && (U32(e, info) & 8)) ? 0x01994000u : kCxxMagic6; // TI_IsPure: the pure-MSIL magic
+        rec.info[1] = object;
+        rec.info[2] = info;
+        rec.info[3] = info ? ImageContaining(e, info) : 0;
+        e.ReadU64(cpu.gpr[R::RSP], rec.address);
+        return RaiseFromShim(e, *st, rec, 0);
+    });
+    // __current_exception / __current_exception_context: the per-thread cells the catch block being run fills
+    // (they supersede the plain cells of x64_shims_vcruntime_rtti.cpp, registered earlier).
+    ex.RegisterImport("__current_exception", [st, ret](X64CpuState& cpu, E& e) {
+        if (!st->Local().current_cell) CxxSetCurrent(e, *st);
+        ret(cpu, st->Local().current_cell);
+        return true;
+    });
+    ex.RegisterImport("__current_exception_context", [st, ret](X64CpuState& cpu, E& e) {
+        if (!st->Local().current_cell) CxxSetCurrent(e, *st);
+        ret(cpu, st->Local().current_cell ? st->Local().current_cell + 8 : 0);
+        return true;
+    });
+
+    // Consolidation callback (RtlRestoreContext, after the unwind to the catching frame): runs the catch funclet
+    // and returns where execution continues. Record: [1] frame, [2] FuncInfo, [3] try start level, [5] funclet,
+    // [6] exception record, [7] its context, [9] the unwound CONTEXT of the catching frame.
+    st->cxx_catch_block = ex.AddImportTrampoline("vcruntime140.dll", "__CxxCallCatchBlock");
+    ex.RegisterImport("__CxxCallCatchBlock", [st, ret](X64CpuState& cpu, E& e) {
+        Record rec;
+        if (!ReadRecord(e, e.Arg(0), rec) || rec.nparams < 11) return false;
+        const uint64_t frame = rec.info[1], handler = rec.info[5], exc_rec = rec.info[6];
+        CxxFunc f;
+        if (!ReadCxxFunc(e, rec.info[2], f)) return false;
+        Record thrown;
+        ReadRecord(e, exc_rec, thrown);
+        auto& t = st->Local();
+        t.catches.push_back({exc_rec, rec.info[7], thrown.info[1]});
+        CxxSetCurrent(e, *st);
+        struct Pop { // also when an unwind (GuestResume) leaves the catch block through this frame
+            X64ExceptionState& st; X64HybridExecutor& e; size_t depth;
+            ~Pop() { auto& c = st.Local().catches; if (c.size() >= depth) c.resize(depth - 1); CxxSetCurrent(e, st); }
+        } pop{*st, e, t.catches.size()};
+        uint64_t target = 0;
+        {
+            // The funclet's caller, for a stack walk from inside it, is the catching frame (as RcConsolidateFrames).
+            DispatchScope scope(*st, e.GuestCallDepth(), rec.info[9], e.Arg(0));
+            target = e.CallGuest(handler, {handler, frame, 0x100});
+        }
+        if (e.GuestCallFailed()) return false;
+        // The catch block ended normally: destroy the object unless an enclosing catch still owns it (`throw;`
+        // caught again inside this catch block).
+        bool owned = false;
+        for (size_t k = 0; k + 1 < st->Local().catches.size(); ++k) owned |= st->Local().catches[k].object == thrown.info[1];
+        if (!owned && thrown.code == kCxxException && thrown.info[2] && thrown.info[1]) {
+            if (const uint32_t dtor = U32(e, thrown.info[2] + 4)) {
+                e.CallGuest(thrown.info[3] + dtor, {thrown.info[1]});
+                if (e.GuestCallFailed()) return false;
+            }
+        }
+        e.WriteU32(frame + static_cast<int64_t>(f.unwind_help), static_cast<uint32_t>(-2));
+        e.WriteU32(frame + static_cast<int64_t>(f.unwind_help) + 4, static_cast<uint32_t>(-1));
+        ret(cpu, target);
+        return true;
+    });
+
+    // __CxxFrameHandler3(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext); HandlerData = RVA of FuncInfo.
+    ex.RegisterImport("__CxxFrameHandler3", [st, ret](X64CpuState& cpu, E& e) {
+        const uint64_t rec_va = e.Arg(0), frame = e.Arg(1), ctx_va = e.Arg(2), dc = e.Arg(3);
+        uint64_t pc = 0, image = 0, fn_entry = 0, handler_data = 0;
+        e.ReadU64(dc + 0x00, pc);
+        e.ReadU64(dc + 0x08, image);
+        e.ReadU64(dc + 0x10, fn_entry);
+        e.ReadU64(dc + 0x38, handler_data);
+        ret(cpu, 1); // ExceptionContinueSearch unless a catch is entered (which never returns here)
+        CxxFunc f;
+        if (!ReadCxxFunc(e, image + U32(e, handler_data), f)) return true;
+        Record rec;
+        if (!ReadRecord(e, rec_va, rec)) return true;
+        const bool consolidate = rec.code == kX64StatusUnwindConsolidate && rec.nparams >= 11 && rec.info[0] == st->cxx_catch_block;
+        if (f.magic >= kCxxMagic8 && (f.flags & 1) && rec.code != kCxxException && !consolidate && rec.code != kStatusLongjump)
+            return true; // /EHs: only C++ exceptions
+        int level = CxxIpToState(e, image, f, pc);
+        // Inside a catch funclet: work on the parent frame.
+        uint64_t orig_frame = frame;
+        int unwind_level = -1;
+        const uint64_t throw_func = fn_entry ? image + U32(e, fn_entry) : 0;
+        for (uint32_t i = f.try_count; i > 0; --i) {
+            const CxxTry tb = ReadTry(e, image, f, i - 1);
+            if (!(level > tb.end && level <= tb.catch_level)) continue;
+            for (uint32_t j = 0; j < tb.count; ++j) {
+                const CxxCatchBlock cb = ReadCatch(e, image, tb, j);
+                if (image + cb.handler != throw_func) continue;
+                unwind_level = tb.end;
+                e.ReadU64(frame + cb.frame, orig_frame);
+            }
+        }
+        if (rec.flags & (kUnwinding | kExitUnwind)) {
+            const int last = (rec.flags & kTargetUnwind) ? (consolidate ? static_cast<int>(static_cast<int64_t>(rec.info[3])) : level) : unwind_level;
+            CxxLocalUnwind(e, orig_frame, image, pc, f, last);
+            return !e.GuestCallFailed();
+        }
+        auto check_noexcept = [&]() {
+            if (orig_frame == frame && rec.code == kCxxException && f.magic >= kCxxMagic8 && (f.flags & 4))
+                e.StopRun(X64StopReason::UnhandledException, "C++ exception leaving a noexcept function (std::terminate)", rec.code, rec.address);
+            return true;
+        };
+        if (f.try_count == 0) return check_noexcept();
+        if (rec.code == kCxxException && !rec.info[1] && !rec.info[2]) { // `throw;`: the exception of the running catch block
+            const auto& c = st->Local().catches;
+            if (c.empty()) {
+                e.StopRun(X64StopReason::UnhandledException, "C++ `throw;` with no exception being handled (std::terminate)", rec.code, rec.address);
+                return true;
+            }
+            uint8_t b[kRecordSize];
+            e.ReadMem(c.back().rec_va, b, sizeof(b));
+            e.WriteMem(rec_va, b, sizeof(b));
+            ReadRecord(e, rec_va, rec);
+        }
+        const uint64_t throw_info = rec.code == kCxxException ? rec.info[2] : 0;
+        const uint64_t object = rec.info[1], exc_base = rec.nparams == 4 ? rec.info[3] : 0;
+        // find_catch_block
+        int in_catch = -1;
+        for (uint32_t i = f.try_count; i > 0; --i) {
+            const CxxTry tb = ReadTry(e, image, f, i - 1);
+            if (level > tb.end && level <= tb.catch_level) { in_catch = static_cast<int>(i - 1); break; }
+        }
+        const uint64_t help = orig_frame + static_cast<int64_t>(f.unwind_help);
+        if (level > I32(e, help + 4)) {
+            e.WriteU32(help, static_cast<uint32_t>(level));
+            e.WriteU32(help + 4, static_cast<uint32_t>(level));
+        } else {
+            level = I32(e, help + 4);
+        }
+        const CxxTry outer = in_catch >= 0 ? ReadTry(e, image, f, static_cast<uint32_t>(in_catch)) : CxxTry{};
+        for (uint32_t i = 0; i < f.try_count; ++i) {
+            const CxxTry tb = ReadTry(e, image, f, i);
+            if (level < tb.start || level > tb.end) continue;
+            if (in_catch >= 0 && (tb.start <= outer.end || tb.end > outer.catch_level)) continue;
+            uint64_t funclet = 0;
+            for (uint32_t j = 0; j < tb.count && !funclet; ++j) {
+                const CxxCatchBlock cb = ReadCatch(e, image, tb, j);
+                const uint64_t catch_ti = cb.type ? image + cb.type : 0;
+                if (throw_info) {
+                    const uint64_t type = CxxCaughtType(e, throw_info, exc_base, catch_ti, cb.flags);
+                    if (!type) continue;
+                    if (catch_ti && U32(e, catch_ti + 16) != 0 && cb.offset &&
+                        !CxxCopyException(e, object, orig_frame + static_cast<int64_t>(cb.offset), cb.flags, type, exc_base))
+                        return !e.GuestCallFailed();
+                } else if (cb.type) {
+                    continue; // a non-C++ exception only enters catch(...)
+                }
+                funclet = image + cb.handler;
+            }
+            if (!funclet) continue;
+            // Unwind to the catching frame and enter the funclet there (never returns).
+            const X64CpuState start = CallerContext(e); // before Reserve moves RSP off the return address
+            uint64_t area = 0;
+            Reserve(e, kRecordSize + kContextSize + 0x20, area);
+            const uint64_t catch_rec = area, unwound_ctx = (area + kRecordSize + 0xF) & ~0xFull;
+            Record cr;
+            cr.code = kX64StatusUnwindConsolidate;
+            cr.flags = kNoncontinuable;
+            cr.nparams = 11;
+            cr.info[0] = st->cxx_catch_block;
+            cr.info[1] = orig_frame;
+            cr.info[2] = f.va;
+            cr.info[3] = static_cast<uint64_t>(static_cast<int64_t>(tb.start));
+            cr.info[5] = funclet;
+            cr.info[6] = rec_va;
+            cr.info[7] = ctx_va;
+            cr.info[9] = unwound_ctx;
+            cr.info[10] = ~0ull;
+            uint8_t b[kRecordSize];
+            BuildRecord(cr, b);
+            e.WriteMem(catch_rec, b, sizeof(b));
+            UnwindTo(e, *st, frame, pc, catch_rec, 0, start, unwound_ctx);
+            return true;
+        }
+        return check_noexcept();
     });
 
     // ---- top-level filter ----

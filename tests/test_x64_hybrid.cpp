@@ -4856,6 +4856,160 @@ void TestCSpecificHandler() {
     std::cout << "[x64_hybrid] exceptions: __try/__except (__C_specific_handler, RtlUnwindEx) on divide by zero OK" << std::endl;
 }
 
+
+// C++ EH (vcruntime140 __CxxFrameHandler3): g() { Obj o; /* state 0, dtor funclet counts at kCounter */
+// try { thrower(); /* state 1 */ } catch (T v) { /* funclet, state 2 */ } } with the MSVC x64 tables (FuncInfo
+// 0x19930522, unwind map, try map, IP-to-state map, UnwindHelp at frame + 0x40). thrower raises 0xE06D7363 {magic,
+// &int 0x55, ThrowInfo(int), image}. mode 0: catch (int) -> the funclet returns the continuation, which reads the
+// copied catch variable (0x155) and the object before the try is not destroyed; mode 1: catch (double) does not match
+// -> main's __except (0xE) after g is unwound (the destructor runs once); mode 2: catch (int) does `throw;` -> main's
+// __except, destructor once; mode 3: catch (int) does `throw;` inside its own try/catch(...) (nested in the funclet):
+// the inner catch ends, the outer returns normally (0x155).
+void TestCxxFrameHandler3(int mode) {
+    Env e;
+    constexpr uint64_t kEh = 0x11C00, kObj = 0x11BF0;
+    const uint64_t slot_csh = kSlot, slot_fh3 = kSlot + 8, slot_throw = kSlot + 0x10, slot_raise = kSlot + 0x18;
+    auto rva = [](uint64_t va) { return static_cast<uint32_t>(va - kCode); };
+    auto call_rel = [&](uint64_t target) { e.c.Emit({0xE8}); e.c.Imm32(static_cast<uint32_t>(target - (e.c.Here() + 4))); };
+    // main: __try { g(); } __except (1) { return 0xE; }
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    const uint64_t main_try = e.c.Here();
+    const size_t call_g_at = e.c.b.size();
+    e.c.Emit({0xE8}); e.c.Imm32(0);
+    e.c.Emit({0x90});
+    const uint64_t main_try_end = e.c.Here();
+    e.c.Emit({0xEB, 0x05});
+    const uint64_t main_except = e.c.Here();
+    e.c.Emit({0xB8, 0x0E, 0, 0, 0});
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t main_end = e.c.Here();
+    const uint64_t csh = e.c.Here();
+    e.c.Emit({0xFF, 0x25}); e.c.RipDisp(slot_csh);
+    const uint64_t fh3 = e.c.Here();
+    e.c.Emit({0xFF, 0x25}); e.c.RipDisp(slot_fh3);
+    // g
+    const uint64_t g = e.c.Here();
+    const int32_t rel_g = static_cast<int32_t>(g - (kCode + call_g_at + 5));
+    std::memcpy(&e.c.b[call_g_at + 1], &rel_g, 4);
+    e.c.Emit({0x48, 0x83, 0xEC, 0x48});
+    e.c.Emit({0x48, 0xC7, 0x44, 0x24, 0x40, 0xFE, 0xFF, 0xFF, 0xFF}); // UnwindHelp = -2
+    const uint64_t s0 = e.c.Here();
+    e.c.Emit({0x90});
+    const uint64_t try_begin = e.c.Here();
+    const size_t call_thrower_at = e.c.b.size();
+    e.c.Emit({0xE8}); e.c.Imm32(0);
+    e.c.Emit({0x90});
+    const uint64_t try_end = e.c.Here();
+    e.c.Emit({0xB8, 1, 0, 0, 0, 0xEB, 0x09});
+    const uint64_t cont = e.c.Here();
+    e.c.Emit({0x8B, 0x44, 0x24, 0x30, 0x05, 0x00, 0x01, 0x00, 0x00}); // eax = catch var + 0x100
+    e.c.Emit({0x48, 0x83, 0xC4, 0x48, 0xC3});
+    const uint64_t g_end = e.c.Here();
+    // catch funclet (rdx = g's frame)
+    const uint64_t funclet = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    uint64_t inner_try = 0, inner_try_end = 0;
+    if (mode >= 2) {
+        e.c.Emit({0x48, 0x89, 0x54, 0x24, 0x20});        // keep rdx
+        inner_try = e.c.Here();
+        e.c.Emit({0x31, 0xC9, 0x31, 0xD2, 0xFF, 0x15}); e.c.RipDisp(slot_throw); // throw;
+        e.c.Emit({0x90});
+        inner_try_end = e.c.Here();
+    }
+    const uint64_t inner_cont = e.c.Here();
+    e.c.Emit({0x48, 0x8D, 0x05}); e.c.RipDisp(cont);     // lea rax, [cont]
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t funclet_end = e.c.Here();
+    // inner catch(...) funclet of mode 3 (rdx = g's frame): continues at inner_cont
+    const uint64_t inner_funclet = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    e.c.Emit({0x48, 0x8D, 0x05}); e.c.RipDisp(inner_cont);
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t inner_funclet_end = e.c.Here();
+    // destructor funclet of state 0
+    const uint64_t dtor = e.c.Here();
+    e.c.Emit({0x49, 0xBB}); e.c.Imm64(kCounter);
+    e.c.Emit({0x49, 0xFF, 0x03, 0xC3});
+    // thrower: RaiseException(0xE06D7363, EXCEPTION_NONCONTINUABLE, 4, kArgs)
+    const uint64_t thrower = e.c.Here();
+    const int32_t rel_t = static_cast<int32_t>(thrower - (kCode + call_thrower_at + 5));
+    std::memcpy(&e.c.b[call_thrower_at + 1], &rel_t, 4);
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    e.c.Emit({0xB9}); e.c.Imm32(0xE06D7363);
+    e.c.Emit({0xBA, 1, 0, 0, 0, 0x41, 0xB8, 4, 0, 0, 0});
+    e.c.Emit({0x49, 0xB9}); e.c.Imm64(kArgs);
+    e.c.Emit({0xFF, 0x15}); e.c.RipDisp(slot_raise);
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t thrower_end = e.c.Here();
+    (void)call_rel;
+    e.Load();
+    e.Put(slot_csh, e.Nt("__C_specific_handler"));
+    e.Put(slot_fh3, e.ex.AddImportTrampoline("vcruntime140.dll", "__CxxFrameHandler3"));
+    e.Put(slot_throw, e.ex.AddImportTrampoline("vcruntime140.dll", "_CxxThrowException"));
+    e.Put(slot_raise, e.K32("RaiseException"));
+    // EH data (RVAs from kCode)
+    const uint64_t td_int = kEh, td_dbl = kEh + 0x20, ct = kEh + 0x40, cta = kEh + 0x60, ti = kEh + 0x70, unwind_map = kEh + 0x80,
+                   try_map = kEh + 0xA0, handlers = kEh + 0xE0, ipmap = kEh + 0x100, funcinfo = kEh + 0x180,
+                   inner_handlers = kEh + 0x1C0;
+    assert(e.ex.WriteMem(td_int + 16, ".H", 3) && e.ex.WriteMem(td_dbl + 16, ".N", 3));
+    const uint32_t ct_w[7] = {1, rva(td_int), 0, 0xFFFFFFFFu, 0, 4, 0};   // simple type, PMD {0,-1,0}, size 4
+    assert(e.ex.WriteMem(ct, ct_w, sizeof(ct_w)));
+    const uint32_t cta_w[2] = {1, rva(ct)};
+    assert(e.ex.WriteMem(cta, cta_w, sizeof(cta_w)));
+    const uint32_t ti_w[4] = {0, 0, 0, rva(cta)};
+    assert(e.ex.WriteMem(ti, ti_w, sizeof(ti_w)));
+    // states: 0 object, 1 try, 2 catch funclet, 3 inner try (mode 3), 4 inner catch(...)
+    const int32_t um[10] = {-1, static_cast<int32_t>(rva(dtor)), 0, 0, 0, 0, 2, 0, 2, 0};
+    assert(e.ex.WriteMem(unwind_map, um, sizeof(um)));
+    const uint32_t tries[10] = {3, 3, 4, 1, rva(inner_handlers), 1, 1, 4, 1, rva(handlers)}; // inner try first (MSVC order)
+    const bool nested = mode == 3;
+    assert(e.ex.WriteMem(try_map, tries + (nested ? 0 : 5), nested ? 40 : 20));
+    const uint32_t h_w[5] = {0, rva(mode == 1 ? td_dbl : td_int), 0x30, rva(funclet), 0x20};
+    assert(e.ex.WriteMem(handlers, h_w, sizeof(h_w)));
+    const uint32_t ih_w[5] = {0x40, 0, 0, rva(inner_funclet), 0x20};                          // catch (...)
+    assert(e.ex.WriteMem(inner_handlers, ih_w, sizeof(ih_w)));
+    std::vector<int32_t> ips = {static_cast<int32_t>(rva(g)), -1, static_cast<int32_t>(rva(s0)), 0,
+                                static_cast<int32_t>(rva(try_begin)), 1, static_cast<int32_t>(rva(try_end)), 0,
+                                static_cast<int32_t>(rva(funclet)), 2};
+    if (nested) {
+        ips.insert(ips.end(), {static_cast<int32_t>(rva(inner_try)), 3, static_cast<int32_t>(rva(inner_try_end)), 2,
+                               static_cast<int32_t>(rva(inner_funclet)), 4});
+    }
+    ips.insert(ips.end(), {static_cast<int32_t>(rva(nested ? inner_funclet_end : funclet_end)), -1});
+    assert(e.ex.WriteMem(ipmap, ips.data(), ips.size() * 4));
+    const uint32_t fi[10] = {0x19930522, nested ? 5u : 3u, rva(unwind_map), nested ? 2u : 1u, rva(try_map),
+                             static_cast<uint32_t>(ips.size() / 2), rva(ipmap), 0x40, 0, 1};
+    assert(e.ex.WriteMem(funcinfo, fi, sizeof(fi)));
+    const uint64_t args[4] = {0x19930520, kObj, ti, kCode};
+    assert(e.ex.WriteMem(kArgs, args, sizeof(args)) && e.ex.WriteU32(kObj, 0x55));
+    // .pdata: main (CSH), g / funclets (FH3), thrower (plain)
+    auto ui = [&](uint64_t at, uint8_t flags, uint8_t alloc, std::vector<uint32_t> tail) {
+        std::vector<uint8_t> u = {static_cast<uint8_t>(1 | (flags << 3)), 0x04, 0x01, 0x00, 0x04, static_cast<uint8_t>(0x02 | (((alloc - 8) / 8) << 4)), 0, 0};
+        for (uint32_t d : tail) u.insert(u.end(), reinterpret_cast<const uint8_t*>(&d), reinterpret_cast<const uint8_t*>(&d) + 4);
+        assert(e.ex.WriteMem(at, u.data(), u.size()));
+        return rva(at);
+    };
+    const uint32_t ui_main = ui(kUnwind, 1, 0x28, {rva(csh), 1, rva(main_try), rva(main_try_end), 1, rva(main_except)});
+    const uint32_t ui_g = ui(kUnwind + 0x40, 3, 0x48, {rva(fh3), rva(funcinfo)});
+    const uint32_t ui_f = ui(kUnwind + 0x60, 3, 0x28, {rva(fh3), rva(funcinfo)});
+    const uint32_t ui_t = ui(kUnwind + 0x80, 0, 0x28, {});
+    const uint32_t rt[18] = {rva(main), rva(main_end), ui_main, rva(g), rva(g_end), ui_g, rva(funclet), rva(funclet_end), ui_f,
+                             rva(inner_funclet), rva(inner_funclet_end), ui_f, rva(thrower), rva(thrower_end), ui_t, 0, 0, 0};
+    assert(e.ex.WriteMem(kTable, rt, sizeof(rt)));
+    assert(e.ex.CallGuest(e.Nt("RtlAddFunctionTable"), {kTable, 5, kCode}) == 1);
+    X64RunResult r = e.ex.Run(main, 100000);
+    if (r.reason != X64StopReason::Returned) std::cout << "  stop: " << r.error << " rip=" << std::hex << r.final_cpu.rip << " rsp=" << r.final_cpu.gpr[X64CpuState::RSP] << std::dec << std::endl;
+    assert(r.reason == X64StopReason::Returned);
+    const uint64_t want = (mode == 0 || mode == 3) ? 0x155 : 0xE;
+    if (r.final_cpu.gpr[X64CpuState::RAX] != want) std::cout << "  rax=" << std::hex << r.final_cpu.gpr[X64CpuState::RAX] << " counter=" << e.U64(kCounter) << std::dec << std::endl;
+    assert(r.final_cpu.gpr[X64CpuState::RAX] == want);
+    assert(e.U64(kCounter) == ((mode == 0 || mode == 3) ? 0u : 1u)); // the object before the try: destroyed only when g is left
+    const char* what[] = {"catch (int) and continuation", "no matching catch: destructors on the way out",
+                          "`throw;` from the catch block", "`throw;` caught inside the catch block"};
+    std::cout << "[x64_hybrid] exceptions: C++ __CxxFrameHandler3, " << what[mode] << " OK" << std::endl;
+}
+
 // RaiseException(code, flags, n, args): record with parameters, ExceptionAddress = return address,
 // EXCEPTION_CONTINUE_EXECUTION returns from RaiseException.
 void TestRaiseException() {
@@ -4987,6 +5141,7 @@ void TestExceptions() {
     TestVehThenSeh(false);
     TestVehThenSeh(true);
     TestCSpecificHandler();
+    for (int mode = 0; mode < 4; ++mode) TestCxxFrameHandler3(mode);
     TestRaiseException();
     TestNtContinue();
     TestUnhandledAndTopFilter();
