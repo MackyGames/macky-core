@@ -21,10 +21,17 @@
 //    trust verdict (signatures, validity, anchors) comes from Security.framework with the ROOT store as the only anchors.
 //    CertVerifyCertificateChainPolicy supports BASE (1), SSL (4, server name against SAN / CN) and BASIC_CONSTRAINTS (5);
 //    revocation is never checked (no network): a request for it yields CERT_TRUST_REVOCATION_STATUS_UNKNOWN.
-//  - Not implemented (AoMRT_s.exe does not import them): CryptStringToBinary / CryptBinaryToString, CryptProtectData,
-//    CryptDecodeObjectEx, PFXImportCertStore.
+//  - PartyWin.dll (PlayFab Party) imports: CryptEncodeObjectEx (X509_NAME / X509_UNICODE_NAME, every CERT_RDN_* string type,
+//    SET OF sorted as DER requires, CRYPT_ENCODE_ALLOC_FLAG with LocalAlloc), CertCreateSelfSignCertificate (only the "new key"
+//    form PartyWin uses: no provider / key handle, no CRYPT_KEY_PROV_INFO; RSA-2048 key from Security.framework, never stored in
+//    a keychain and kept with the context for Schannel; X.509 v3, 16-byte random serial, sha1RSA by default as documented,
+//    optional extensions), CertVerifyTimeValidity, CryptHashCertificate2 (SHA1/256/384/512, MD5) and CertAddStoreToCollection
+//    (a collection enumerates and finds over its siblings, which it keeps alive after their handles close).
+//  - Not implemented: CryptStringToBinary / CryptBinaryToString, CryptProtectData, CryptDecodeObjectEx, PFXImportCertStore,
+//    other CryptEncodeObjectEx struct types (logged, ERROR_FILE_NOT_FOUND).
 
 #include <cstdint>
+#include <vector>
 
 namespace macky {
 
@@ -60,6 +67,13 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex);
 
 // Exports of the synthetic crypt32.dll for x64_hybrid.cpp (guests that resolve by name hash). Null for other modules.
 const char* const* X64Crypt32Exports(const char* module);
+
+// For the SSPI / Schannel shims (x64_shims_sspi.cpp): the DER of a CERT_CONTEXT this module handed out and, when the module
+// generated its key (CertCreateSelfSignCertificate), the PKCS#1 RSAPrivateKey. False for an unknown context.
+bool X64Crypt32ContextCert(const X64HybridExecutor& ex, uint64_t ctx, std::vector<uint8_t>& der, std::vector<uint8_t>* private_key);
+
+// A standalone CERT_CONTEXT (reference count 1, CertFreeCertificateContext releases it) for `der`; 0 when it does not parse.
+uint64_t X64Crypt32CreateContext(X64HybridExecutor& ex, const uint8_t* der, size_t size);
 
 // Number of root certificates decoded from the macOS PEM bundle (0 when the bundle is missing). Diagnostics / tests.
 unsigned X64Crypt32RootCount();

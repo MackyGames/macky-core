@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_shims_crypt32.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <Security/Security.h>
 
 #include <cassert>
 #include <cstdint>
@@ -365,6 +366,159 @@ void TestChains() {
     assert(g.C("CertFreeCertificateContext", {root}) == 1);
 }
 
+// Writes CERT_NAME_INFO { 1 RDN { 1 ATTR { oid, type, value } } } at `at` (oid string and value follow it) and returns its VA.
+uint64_t NameInfo(Guest& g, uint64_t at, const char* oid, uint32_t type, const std::vector<uint8_t>& value) {
+    const uint64_t info = at, rdn = at + 0x10, attr = at + 0x20, oidva = at + 0x40, val = at + 0x80;
+    g.Ascii(oidva, oid);
+    if (!value.empty()) assert(g.ex->WriteMem(val, value.data(), value.size()));
+    assert(g.ex->WriteU32(info, 1) && g.ex->WriteU64(info + 8, rdn));
+    assert(g.ex->WriteU32(rdn, 1) && g.ex->WriteU64(rdn + 8, attr));
+    assert(g.ex->WriteU64(attr, oidva) && g.ex->WriteU32(attr + 8, type) && g.ex->WriteU32(attr + 16, static_cast<uint32_t>(value.size())) &&
+           g.ex->WriteU64(attr + 24, val));
+    return info;
+}
+
+std::vector<uint8_t> Wide(const char16_t* s) {
+    std::vector<uint8_t> v;
+    for (; *s; ++s) { v.push_back(static_cast<uint8_t>(*s & 0xFF)); v.push_back(static_cast<uint8_t>(*s >> 8)); }
+    return v;
+}
+
+// CryptEncodeObjectEx(X509_NAME) exactly as PartyWin.dll calls it (rva 0x2d5d39): CN as CERT_RDN_UTF8_STRING from a wide string.
+std::vector<uint8_t> EncodeCn(Guest& g, const char16_t* cn) {
+    const uint64_t info = NameInfo(g, kPara, "2.5.4.3", 13, Wide(cn));
+    assert(g.ex->WriteU32(kCb, 0));
+    assert(g.C("CryptEncodeObjectEx", {0x10001, 7, info, 0, 0, 0, kCb}) == 1); // size query
+    const uint32_t need = g.U32(kCb);
+    assert(g.ex->WriteU32(kCb, need - 1));
+    assert(g.C("CryptEncodeObjectEx", {0x10001, 7, info, 0, 0, kBuf, kCb}) == 0 && g.LastError() == kErrorMoreData && g.U32(kCb) == need);
+    assert(g.ex->WriteU32(kCb, 0x1000));
+    assert(g.C("CryptEncodeObjectEx", {0x10001, 7, info, 0, 0, kBuf, kCb}) == 1 && g.U32(kCb) == need);
+    return g.R(kBuf, need);
+}
+
+void TestEncodeName() {
+    Guest g;
+    // "Pä" -> UTF-8 50 C3 A4
+    const std::vector<uint8_t> der = EncodeCn(g, u"P\u00e4");
+    const std::vector<uint8_t> want = {0x30, 0x0E, 0x31, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x03, 0x50, 0xC3, 0xA4};
+    assert(der == want);
+    // X509_UNICODE_NAME with a printable string, NUL-terminated (cbData 0), and the ALLOC flag.
+    const std::vector<uint8_t> w = Wide(u"AB");
+    std::vector<uint8_t> wz = w; wz.push_back(0); wz.push_back(0);
+    const uint64_t info = NameInfo(g, kPara, "2.5.4.6", 4, wz);
+    assert(g.ex->WriteU32(kPara + 0x30, 0)); // cbData = 0
+    assert(g.C("CryptEncodeObjectEx", {1, 20, info, 0x8000, 0, kPtr, kCb}) == 1);
+    const std::vector<uint8_t> want2 = {0x30, 0x0D, 0x31, 0x0B, 0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x06, 0x13, 0x02, 'A', 'B'};
+    assert(g.U32(kCb) == want2.size() && g.R(g.U64(kPtr), want2.size()) == want2);
+    // Unsupported struct type: ERROR_FILE_NOT_FOUND.
+    assert(g.C("CryptEncodeObjectEx", {1, 9999, info, 0, 0, kBuf, kCb}) == 0 && g.LastError() == kErrorFileNotFound);
+}
+
+void SystemTime(Guest& g, uint64_t va, uint16_t y, uint16_t mo, uint16_t d) {
+    const uint16_t st[8] = {y, mo, 0, d, 12, 30, 15, 0};
+    assert(g.ex->WriteMem(va, st, sizeof st));
+}
+
+void TestSelfSigned() {
+    Guest g;
+    const std::vector<uint8_t> name = EncodeCn(g, u"Microsoft Unified Security Test");
+    assert(g.ex->WriteMem(kDer, name.data(), name.size()));
+    assert(g.ex->WriteU32(kPtr, static_cast<uint32_t>(name.size())) && g.ex->WriteU64(kPtr + 8, kDer));
+    SystemTime(g, kTime, 2026, 12, 20);
+    SystemTime(g, kTime + 0x20, 2027, 6, 18);
+    // As PartyWin.dll (rva 0x2d5a10): no key, flags 0, no prov info, default algorithm, start / end, no extensions.
+    const uint64_t ctx = g.C("CertCreateSelfSignCertificate", {0, kPtr, 0, 0, 0, kTime, kTime + 0x20, 0});
+    assert(ctx != 0);
+    const std::vector<uint8_t> der = g.Der(ctx);
+    assert(g.Name(ctx, 4) == u"Microsoft Unified Security Test");          // subject
+    assert(g.Name(ctx, 4, 1) == u"Microsoft Unified Security Test");       // issuer
+    const uint64_t info = g.U64(ctx + 24);
+    assert(g.U32(info) == 2);                                              // CERT_V3
+    assert(g.ex->ReadCString(g.U64(info + 24)) == "1.2.840.113549.1.1.5"); // sha1RSA
+    assert(g.ex->ReadCString(g.U64(info + 96)) == "1.2.840.113549.1.1.1"); // rsaEncryption
+    assert(g.U32(info + 8) == 16);                                         // 16-byte serial
+    // Validity: 2026-12-20 12:30:15Z .. 2027-06-18 12:30:15Z (FILETIME).
+    const uint64_t nb = g.U64(info + 64), na = g.U64(info + 72);
+    assert(nb == (1797769815ull + 11644473600ull) * 10000000ull);
+    assert(na == (1813321815ull + 11644473600ull) * 10000000ull);
+    uint64_t t = nb - 1;
+    assert(g.ex->WriteU64(kExtra, t));
+    assert(static_cast<int32_t>(g.C("CertVerifyTimeValidity", {kExtra, info})) == -1);
+    assert(g.ex->WriteU64(kExtra, nb + 1));
+    assert(static_cast<int32_t>(g.C("CertVerifyTimeValidity", {kExtra, info})) == 0);
+    assert(g.ex->WriteU64(kExtra, na + 1));
+    assert(static_cast<int32_t>(g.C("CertVerifyTimeValidity", {kExtra, info})) == 1);
+    // The signature verifies with the certificate's own public key.
+    CFDataRef d = CFDataCreate(nullptr, der.data(), static_cast<CFIndex>(der.size()));
+    SecCertificateRef sc = SecCertificateCreateWithData(nullptr, d);
+    assert(sc);
+    SecPolicyRef pol = SecPolicyCreateBasicX509();
+    SecTrustRef trust = nullptr;
+    assert(SecTrustCreateWithCertificates(sc, pol, &trust) == errSecSuccess);
+    const void* anchor_v[1] = {sc};
+    CFArrayRef anchors = CFArrayCreate(nullptr, anchor_v, 1, &kCFTypeArrayCallBacks);
+    SecTrustSetAnchorCertificates(trust, anchors);
+    CFDateRef when = CFDateCreate(nullptr, 1798000000.0 - kCFAbsoluteTimeIntervalSince1970);
+    SecTrustSetVerifyDate(trust, when);
+    assert(SecTrustEvaluateWithError(trust, nullptr)); // self-signed anchor: the signature must be valid
+    CFRelease(when); CFRelease(anchors); CFRelease(trust); CFRelease(pol); CFRelease(sc); CFRelease(d);
+    // The key stays with the context (Schannel needs it).
+    std::vector<uint8_t> der2, priv;
+    assert(macky::X64Crypt32ContextCert(*g.ex, ctx, der2, &priv) && der2 == der && priv.size() > 1000);
+    // CryptHashCertificate2 "SHA256" over the DER (PartyWin's thumbprint, rva 0x2d55ad).
+    g.Str(kName, u"SHA256");
+    assert(g.ex->WriteU32(kCb, 32));
+    assert(g.C("CryptHashCertificate2", {kName, 0, 0, g.U64(ctx + 8), g.U32(ctx + 16), kBuf, kCb}) == 1 && g.U32(kCb) == 32);
+    std::vector<uint8_t> h(32);
+    CC_SHA256(der.data(), static_cast<CC_LONG>(der.size()), h.data());
+    assert(g.R(kBuf, 32) == h);
+    assert(g.ex->WriteU32(kCb, 16));
+    assert(g.C("CryptHashCertificate2", {kName, 0, 0, g.U64(ctx + 8), g.U32(ctx + 16), kBuf, kCb}) == 0 && g.LastError() == kErrorMoreData);
+    g.Str(kName, u"FOO");
+    assert(g.C("CryptHashCertificate2", {kName, 0, 0, g.U64(ctx + 8), g.U32(ctx + 16), kBuf, kCb}) == 0 && g.LastError() == 0x80090008u);
+    // Defaults: start now, end one year later.
+    const uint64_t ctx2 = g.C("CertCreateSelfSignCertificate", {0, kPtr, 0, 0, 0, 0, 0, 0});
+    assert(ctx2 && ctx2 != ctx);
+    const uint64_t info2 = g.U64(ctx2 + 24);
+    const uint64_t span = g.U64(info2 + 72) - g.U64(info2 + 64);
+    assert(span >= 365ull * 86400 * 10000000ull && span <= 366ull * 86400 * 10000000ull);
+    assert(g.Der(ctx2) != der); // fresh key and serial
+    // Existing key containers are not supported (logged).
+    assert(g.C("CertCreateSelfSignCertificate", {0x1234, kPtr, 0, 0, 0, 0, 0, 0}) == 0 && g.LastError() == kErrorNotSupported);
+    assert(g.C("CertFreeCertificateContext", {ctx}) == 1 && g.C("CertFreeCertificateContext", {ctx2}) == 1);
+}
+
+void TestCollection() {
+    Guest g;
+    // As PartyWin.dll (rva 0x2d6804 / 0x2d68ae / 0x2d68cc): a collection over "My" and "Root".
+    const uint64_t coll = g.C("CertOpenStore", {kCertStoreProvCollection, 0, 0, 4, 0});
+    assert(coll);
+    const uint64_t root = g.OpenSystem(u"Root", kSystemStoreCurrentUser | 0xC004);
+    const uint64_t my = g.OpenSystem(u"My", kSystemStoreCurrentUser | 0xC004);
+    assert(root && my);
+    assert(g.C("CertAddStoreToCollection", {coll, my, 0, 0}) == 1);
+    assert(g.C("CertAddStoreToCollection", {coll, root, 0, 0}) == 1);
+    assert(g.C("CertAddStoreToCollection", {root, my, 0, 0}) == 0 && g.LastError() == kErrorInvalidHandle); // not a collection
+    assert(g.C("CertCloseStore", {root, 0}) == 1 && g.C("CertCloseStore", {my, 0}) == 1);
+    unsigned n = 0;
+    uint64_t c = 0, first = 0;
+    std::vector<uint8_t> first_der;
+    while ((c = g.C("CertEnumCertificatesInStore", {coll, c})) != 0) {
+        if (!first) { first = g.C("CertDuplicateCertificateContext", {c}); first_der = g.Der(c); }
+        ++n;
+    }
+    assert(n == macky::X64Crypt32RootCount());
+    // Find by SHA-1 (CERT_FIND_SHA1_HASH, as PartyWin rva 0x2d64d6) over the siblings.
+    const std::vector<uint8_t> h = Sha1(first_der);
+    assert(g.ex->WriteMem(kExtra, h.data(), h.size()));
+    assert(g.ex->WriteU32(kPara, 20) && g.ex->WriteU64(kPara + 8, kExtra));
+    const uint64_t f = g.C("CertFindCertificateInStore", {coll, 0x10001, 0, 0x10000, kPara, 0});
+    assert(f && g.Der(f) == first_der);
+    assert(g.C("CertFreeCertificateContext", {f}) == 1 && g.C("CertFreeCertificateContext", {first}) == 1);
+    assert(g.C("CertCloseStore", {coll, 0}) == 1);
+}
+
 void TestExports() {
     Guest g;
     assert(g.ex->AddLoaderModule("crypt32.dll"));
@@ -383,7 +537,10 @@ int main() {
     TestOtherStores();
     TestContextApis();
     TestChains();
+    TestEncodeName();
+    TestSelfSigned();
+    TestCollection();
     TestExports();
-    std::puts("[x64_crypt32] ROOT/CA/MY/memory stores, contexts, names, properties, find, chains, chain policy OK");
+    std::puts("[x64_crypt32] ROOT/CA/MY/memory stores, contexts, names, properties, find, chains, chain policy, X509_NAME, self-signed, collections OK");
     return 0;
 }

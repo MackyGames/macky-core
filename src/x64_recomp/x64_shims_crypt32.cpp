@@ -164,6 +164,7 @@ struct Cert {
     std::vector<Rdn> issuer, subject;
     std::vector<Ext> exts;
     std::vector<std::string> san_dns, san_email, san_uri, san_upn;
+    Bytes private_key; // PKCS#1 RSAPrivateKey when this module generated the key (CertCreateSelfSignCertificate)
 
     Bytes Slice(size_t off, size_t len) const { return Bytes(der.begin() + off, der.begin() + off + len); }
     Bytes IssuerDer() const { return Slice(issuer_off, issuer_len); }
@@ -366,6 +367,8 @@ Bytes Digest(int alg, const uint8_t* p, size_t n) {
     Bytes out;
     if (alg == 1) { out.resize(CC_SHA1_DIGEST_LENGTH); CC_SHA1(p, static_cast<CC_LONG>(n), out.data()); }
     else if (alg == 5) { out.resize(CC_MD5_DIGEST_LENGTH); CC_MD5(p, static_cast<CC_LONG>(n), out.data()); }
+    else if (alg == 3) { out.resize(CC_SHA384_DIGEST_LENGTH); CC_SHA384(p, static_cast<CC_LONG>(n), out.data()); }
+    else if (alg == 4) { out.resize(CC_SHA512_DIGEST_LENGTH); CC_SHA512(p, static_cast<CC_LONG>(n), out.data()); }
     else { out.resize(CC_SHA256_DIGEST_LENGTH); CC_SHA256(p, static_cast<CC_LONG>(n), out.data()); }
     return out;
 }
@@ -431,6 +434,7 @@ struct StoreData {
 };
 struct Store {
     std::shared_ptr<StoreData> data;
+    std::vector<std::shared_ptr<StoreData>> siblings; // CERT_STORE_PROV_COLLECTION: CertAddStoreToCollection
     std::string name;
     uint32_t flags = 0;
     bool closed = false;
@@ -619,6 +623,327 @@ bool TrustEvaluates(const std::vector<std::shared_ptr<Cert>>& chain, uint64_t no
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// DER writer, X509_NAME encoding and self-signed certificates (Security.framework keys)
+// ------------------------------------------------------------------------------------------------------------------
+
+Bytes DerTlv(uint8_t tag, const Bytes& content) {
+    Bytes out{tag};
+    const size_t n = content.size();
+    if (n < 0x80) out.push_back(static_cast<uint8_t>(n));
+    else {
+        Bytes len;
+        for (size_t v = n; v; v >>= 8) len.insert(len.begin(), static_cast<uint8_t>(v & 0xFF));
+        out.push_back(static_cast<uint8_t>(0x80 | len.size()));
+        out.insert(out.end(), len.begin(), len.end());
+    }
+    out.insert(out.end(), content.begin(), content.end());
+    return out;
+}
+
+Bytes Cat(std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& b : parts) out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+// Dotted OID -> DER OBJECT IDENTIFIER; empty when malformed.
+Bytes DerOid(const std::string& dotted) {
+    std::vector<uint64_t> arcs;
+    uint64_t v = 0;
+    bool digit = false;
+    for (char ch : dotted) {
+        if (ch == '.') { if (!digit) return {}; arcs.push_back(v); v = 0; digit = false; }
+        else if (ch >= '0' && ch <= '9') { v = v * 10 + static_cast<uint64_t>(ch - '0'); digit = true; }
+        else return {};
+    }
+    if (!digit) return {};
+    arcs.push_back(v);
+    if (arcs.size() < 2 || arcs[0] > 2) return {};
+    Bytes body;
+    auto base128 = [&](uint64_t x) {
+        Bytes t{static_cast<uint8_t>(x & 0x7F)};
+        for (x >>= 7; x; x >>= 7) t.insert(t.begin(), static_cast<uint8_t>(0x80 | (x & 0x7F)));
+        body.insert(body.end(), t.begin(), t.end());
+    };
+    base128(arcs[0] * 40 + arcs[1]);
+    for (size_t i = 2; i < arcs.size(); ++i) base128(arcs[i]);
+    return DerTlv(0x06, body);
+}
+
+// SET OF: DER sorts the encoded elements (X.690 11.6), as crypt32 does.
+Bytes DerSetOf(std::vector<Bytes> elems) {
+    std::sort(elems.begin(), elems.end());
+    Bytes body;
+    for (const Bytes& b : elems) body.insert(body.end(), b.begin(), b.end());
+    return DerTlv(0x31, body);
+}
+
+std::string Utf16ToUtf8(const std::u16string& w) {
+    std::string out;
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t cp = w[i];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < w.size()) cp = 0x10000 + ((cp - 0xD800) << 10) + (w[++i] - 0xDC00);
+        AppendUtf8(out, cp);
+    }
+    return out;
+}
+
+// CERT_RDN_* value types (wincrypt.h) and their universal tags.
+constexpr uint32_t kRdnAnyType = 0, kRdnEncodedBlob = 1, kRdnOctetString = 2, kRdnNumeric = 3, kRdnPrintable = 4, kRdnTeletex = 5,
+                   kRdnVideotex = 6, kRdnIa5 = 7, kRdnGraphic = 8, kRdnVisible = 9, kRdnGeneral = 10, kRdnUniversal = 11, kRdnBmp = 12,
+                   kRdnUtf8 = 13;
+
+// Encodes one CERT_RDN_VALUE_BLOB read from the guest. `unicode` = X509_UNICODE_NAME (every string type is an LPWSTR).
+// Returns false with `err` set when the type is not encodable.
+bool EncodeRdnValue(E& e, uint32_t type, uint32_t cb, uint64_t pb, bool unicode, Bytes& out, uint32_t& err) {
+    type &= 0xFF; // CERT_RDN_*_FLAG bits live above the type
+    auto read_bytes = [&](Bytes& b) {
+        b.assign(cb, 0);
+        return cb == 0 || (pb && e.ReadMem(pb, b.data(), cb));
+    };
+    auto read_wide = [&](std::u16string& w) { // cbData in bytes; 0 = NUL-terminated
+        w.clear();
+        if (!pb) return cb == 0;
+        if (cb) {
+            w.resize(cb / 2);
+            return w.empty() || e.ReadMem(pb, w.data(), w.size() * 2);
+        }
+        for (size_t i = 0; i < 0x10000; ++i) {
+            uint16_t c = 0;
+            if (!e.ReadMem(pb + 2 * i, &c, 2)) return false;
+            if (!c) return true;
+            w.push_back(static_cast<char16_t>(c));
+        }
+        return true;
+    };
+    uint8_t tag = 0;
+    switch (type) {
+        case kRdnNumeric: tag = 0x12; break;
+        case kRdnPrintable: tag = 0x13; break;
+        case kRdnTeletex: tag = 0x14; break;
+        case kRdnVideotex: tag = 0x15; break;
+        case kRdnIa5: tag = 0x16; break;
+        case kRdnGraphic: tag = 0x19; break;
+        case kRdnVisible: tag = 0x1A; break;
+        case kRdnGeneral: tag = 0x1B; break;
+        case kRdnUniversal: tag = 0x1C; break;
+        case kRdnBmp: tag = 0x1E; break;
+        case kRdnUtf8: tag = 0x0C; break;
+        case kRdnOctetString: tag = 0x04; break;
+        case kRdnAnyType: case kRdnEncodedBlob: {
+            Bytes raw;
+            if (!read_bytes(raw)) { err = kErrorInvalidParameter; return false; }
+            out = raw; // already encoded
+            return true;
+        }
+        default: err = kCryptEAsn1BadTag; return false;
+    }
+    Bytes body;
+    if (type == kRdnUtf8 || type == kRdnBmp || (unicode && type != kRdnUniversal && type != kRdnOctetString)) {
+        std::u16string w;
+        if (!read_wide(w)) { err = kErrorInvalidParameter; return false; }
+        if (type == kRdnUtf8) { const std::string u = Utf16ToUtf8(w); body.assign(u.begin(), u.end()); }
+        else if (type == kRdnBmp) for (char16_t c : w) { body.push_back(static_cast<uint8_t>(c >> 8)); body.push_back(static_cast<uint8_t>(c & 0xFF)); }
+        else for (char16_t c : w) body.push_back(static_cast<uint8_t>(c < 0x100 ? c : '?'));
+    } else if (type == kRdnUniversal) { // array of 32-bit code points (cbData in bytes)
+        Bytes raw;
+        if (!read_bytes(raw)) { err = kErrorInvalidParameter; return false; }
+        for (size_t i = 0; i + 3 < raw.size(); i += 4) for (int k = 3; k >= 0; --k) body.push_back(raw[i + static_cast<size_t>(k)]);
+    } else {
+        if (!read_bytes(body)) { err = kErrorInvalidParameter; return false; }
+        if (cb == 0 && pb) { // NUL-terminated 8-bit string
+            for (size_t i = 0; i < 0x10000; ++i) {
+                uint8_t c = 0;
+                if (!e.ReadMem(pb + i, &c, 1)) { err = kErrorInvalidParameter; return false; }
+                if (!c) break;
+                body.push_back(c);
+            }
+        }
+    }
+    out = DerTlv(tag, body);
+    return true;
+}
+
+// CERT_NAME_INFO (x64: {DWORD cRDN; CERT_RDN* rgRDN}) -> DER Name.
+bool EncodeName(E& e, uint64_t info, bool unicode, Bytes& out, uint32_t& err) {
+    uint32_t nrdn = 0;
+    uint64_t rgrdn = 0;
+    if (!info || !e.ReadU32(info, nrdn) || !e.ReadU64(info + 8, rgrdn) || nrdn > 4096) { err = kErrorInvalidParameter; return false; }
+    Bytes body;
+    for (uint32_t i = 0; i < nrdn; ++i) {
+        uint32_t nattr = 0;
+        uint64_t rgattr = 0;
+        if (!e.ReadU32(rgrdn + 16ull * i, nattr) || !e.ReadU64(rgrdn + 16ull * i + 8, rgattr) || nattr > 4096) { err = kErrorInvalidParameter; return false; }
+        std::vector<Bytes> atvs;
+        for (uint32_t k = 0; k < nattr; ++k) {
+            const uint64_t a = rgattr + 32ull * k;
+            uint64_t poid = 0, pb = 0;
+            uint32_t type = 0, cb = 0;
+            if (!e.ReadU64(a, poid) || !e.ReadU32(a + 8, type) || !e.ReadU32(a + 16, cb) || !e.ReadU64(a + 24, pb)) { err = kErrorInvalidParameter; return false; }
+            std::string oid;
+            if (!poid || !ReadAnsiZ(e, poid, oid)) { err = kErrorInvalidParameter; return false; }
+            const Bytes doid = DerOid(oid);
+            if (doid.empty()) { err = kCryptEAsn1BadTag; return false; }
+            Bytes val;
+            if (!EncodeRdnValue(e, type, cb, pb, unicode, val, err)) return false;
+            atvs.push_back(DerTlv(0x30, Cat({doid, val})));
+        }
+        const Bytes set = DerSetOf(std::move(atvs));
+        body.insert(body.end(), set.begin(), set.end());
+    }
+    out = DerTlv(0x30, body);
+    return true;
+}
+
+struct Civil {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+};
+
+Civil CivilFromFileTime(uint64_t ft) {
+    const int64_t secs = static_cast<int64_t>(ft / 10000000ull) - 11644473600ll;
+    int64_t days = secs >= 0 ? secs / 86400 : (secs - 86399) / 86400;
+    const int64_t rem = secs - days * 86400;
+    days += 719468; // civil from days (Howard Hinnant)
+    const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(days - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    Civil c;
+    c.day = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    c.month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
+    c.year = static_cast<int>(static_cast<int64_t>(yoe) + era * 400 + (c.month <= 2));
+    c.hour = static_cast<int>(rem / 3600);
+    c.minute = static_cast<int>(rem / 60 % 60);
+    c.second = static_cast<int>(rem % 60);
+    return c;
+}
+
+// UTCTime for 1950..2049, GeneralizedTime otherwise (RFC 5280 4.1.2.5), as crypt32 encodes X509_CHOICE_OF_TIME.
+Bytes DerTime(const Civil& c) {
+    char buf[32];
+    if (c.year >= 1950 && c.year < 2050) {
+        std::snprintf(buf, sizeof buf, "%02d%02d%02d%02d%02d%02dZ", c.year % 100, c.month, c.day, c.hour, c.minute, c.second);
+        return DerTlv(0x17, Bytes(buf, buf + std::strlen(buf)));
+    }
+    std::snprintf(buf, sizeof buf, "%04d%02d%02d%02d%02d%02dZ", c.year, c.month, c.day, c.hour, c.minute, c.second);
+    return DerTlv(0x18, Bytes(buf, buf + std::strlen(buf)));
+}
+
+CFDataRef CfData(const Bytes& b) { return CFDataCreate(nullptr, b.data(), static_cast<CFIndex>(b.size())); }
+
+Bytes FromCfData(CFDataRef d) {
+    if (!d) return {};
+    const uint8_t* p = CFDataGetBytePtr(d);
+    Bytes out(p, p + CFDataGetLength(d));
+    CFRelease(d);
+    return out;
+}
+
+// RSA signature algorithms CertCreateSelfSignCertificate accepts (default sha1RSA, as documented for a NULL algorithm).
+SecKeyAlgorithm RsaSigAlg(const std::string& oid) {
+    if (oid == "1.2.840.113549.1.1.5") return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1;
+    if (oid == "1.2.840.113549.1.1.11") return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256;
+    if (oid == "1.2.840.113549.1.1.12") return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384;
+    if (oid == "1.2.840.113549.1.1.13") return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512;
+    return nullptr;
+}
+
+// A fresh RSA key pair (not stored in any keychain): PKCS#1 RSAPrivateKey and RSAPublicKey DER.
+bool GenerateRsaKey(int bits, Bytes& priv, Bytes& pub, SecKeyRef* keep_private) {
+    int b = bits;
+    CFNumberRef size = CFNumberCreate(nullptr, kCFNumberIntType, &b);
+    const void* keys[2] = {kSecAttrKeyType, kSecAttrKeySizeInBits};
+    const void* vals[2] = {kSecAttrKeyTypeRSA, size};
+    CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFErrorRef err = nullptr;
+    SecKeyRef key = SecKeyCreateRandomKey(attrs, &err);
+    CFRelease(attrs);
+    CFRelease(size);
+    if (err) CFRelease(err);
+    if (!key) return false;
+    SecKeyRef pk = SecKeyCopyPublicKey(key);
+    priv = FromCfData(SecKeyCopyExternalRepresentation(key, nullptr));
+    pub = pk ? FromCfData(SecKeyCopyExternalRepresentation(pk, nullptr)) : Bytes();
+    if (pk) CFRelease(pk);
+    if (keep_private) *keep_private = key;
+    else CFRelease(key);
+    return !priv.empty() && !pub.empty();
+}
+
+// Builds and signs an X.509 v3 certificate whose issuer and subject are `name` (DER).
+bool BuildSelfSigned(const Bytes& name, const Civil& from, const Civil& to, const std::string& sig_oid, const Bytes& extensions_der,
+                     int key_bits, Bytes& cert_der, Bytes& private_key) {
+    const SecKeyAlgorithm alg = RsaSigAlg(sig_oid);
+    if (!alg) return false;
+    Bytes pub;
+    SecKeyRef key = nullptr;
+    if (!GenerateRsaKey(key_bits, private_key, pub, &key)) return false;
+    Bytes serial(16);
+    arc4random_buf(serial.data(), serial.size());
+    serial[0] &= 0x7F; // positive INTEGER
+    if (serial[0] == 0) serial[0] = 1;
+    const Bytes rsa_alg = DerTlv(0x30, Cat({DerOid("1.2.840.113549.1.1.1"), Bytes{0x05, 0x00}}));
+    Bytes bits{0x00};
+    bits.insert(bits.end(), pub.begin(), pub.end());
+    const Bytes spki = DerTlv(0x30, Cat({rsa_alg, DerTlv(0x03, bits)}));
+    const Bytes sig_alg = DerTlv(0x30, Cat({DerOid(sig_oid), Bytes{0x05, 0x00}}));
+    Bytes tbs_body = Cat({DerTlv(0xA0, DerTlv(0x02, Bytes{0x02})), DerTlv(0x02, serial), sig_alg, name,
+                          DerTlv(0x30, Cat({DerTime(from), DerTime(to)})), name, spki});
+    if (!extensions_der.empty()) tbs_body = Cat({tbs_body, DerTlv(0xA3, extensions_der)});
+    const Bytes tbs = DerTlv(0x30, tbs_body);
+    CFDataRef tbs_cf = CfData(tbs);
+    CFErrorRef err = nullptr;
+    const Bytes sig = FromCfData(SecKeyCreateSignature(key, alg, tbs_cf, &err));
+    CFRelease(tbs_cf);
+    CFRelease(key);
+    if (err) CFRelease(err);
+    if (sig.empty()) return false;
+    Bytes sigbits{0x00};
+    sigbits.insert(sigbits.end(), sig.begin(), sig.end());
+    cert_der = DerTlv(0x30, Cat({tbs, sig_alg, DerTlv(0x03, sigbits)}));
+    return true;
+}
+
+// Entries a store exposes: its own and, for a collection, those of its siblings (seq = sibling index << 40 | seq).
+std::vector<Entry> StoreEntries(const Store& s) {
+    std::vector<Entry> out = s.data->entries;
+    for (size_t i = 0; i < s.siblings.size(); ++i)
+        for (const Entry& en : s.siblings[i]->entries) out.push_back({(static_cast<uint64_t>(i + 1) << 40) | en.seq, en.der});
+    std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.seq < b.seq; });
+    return out;
+}
+
+// Allocates a CERT_CONTEXT block for `cert` in the guest heap (st.mu held by the caller).
+uint64_t MakeCtx(State& st, E& e, std::shared_ptr<Cert> cert, uint64_t store, uint64_t seq) {
+    const size_t size = BuildContext(*cert, 0, store).size();
+    const uint64_t va = e.HeapAlloc(size, true);
+    if (!va) return 0;
+    const Bytes blk = BuildContext(*cert, va, store);
+    if (!e.WriteMem(va, blk.data(), blk.size())) { e.HeapFree(va); return 0; }
+    Ctx c;
+    c.store = store; c.seq = seq; c.cert = std::move(cert);
+    st.ctxs[va] = std::move(c);
+    auto it = st.stores.find(store);
+    if (it != st.stores.end()) ++it->second.live_contexts;
+    return va;
+}
+
+
+// Crypt32 state per executor, for the SSPI / Schannel shims (x64_shims_sspi.cpp) that hand out and consume contexts.
+std::mutex g_registry_mu;
+std::map<const X64HybridExecutor*, std::weak_ptr<State>>& Registry() {
+    static std::map<const X64HybridExecutor*, std::weak_ptr<State>> r;
+    return r;
+}
+
+std::shared_ptr<State> StateOf(const X64HybridExecutor& ex) {
+    std::lock_guard<std::mutex> lk(g_registry_mu);
+    auto it = Registry().find(&ex);
+    return it == Registry().end() ? nullptr : it->second.lock();
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // Handlers
 // ------------------------------------------------------------------------------------------------------------------
 
@@ -628,7 +953,8 @@ const char* const* ExportList() {
         "CertFindCertificateInStore", "CertDuplicateCertificateContext", "CertFreeCertificateContext", "CertGetNameStringW",
         "CertGetNameStringA", "CertGetCertificateContextProperty", "CertAddEncodedCertificateToStore",
         "CertAddCertificateContextToStore", "CertCreateCertificateContext", "CertGetCertificateChain", "CertFindChainInStore",
-        "CertFreeCertificateChain", "CertDuplicateCertificateChain", "CertVerifyCertificateChainPolicy", nullptr};
+        "CertFreeCertificateChain", "CertDuplicateCertificateChain", "CertVerifyCertificateChainPolicy", "CryptEncodeObjectEx",
+        "CertCreateSelfSignCertificate", "CertVerifyTimeValidity", "CryptHashCertificate2", "CertAddStoreToCollection", nullptr};
     return kList;
 }
 
@@ -636,25 +962,39 @@ const char* const* ExportList() {
 
 const char* const* X64Crypt32Exports(const char* module) { return std::string(module) == "crypt32.dll" ? ExportList() : nullptr; }
 
+bool X64Crypt32ContextCert(const X64HybridExecutor& ex, uint64_t ctx, std::vector<uint8_t>& der, std::vector<uint8_t>* private_key) {
+    auto st = StateOf(ex);
+    if (!st) return false;
+    std::lock_guard<std::mutex> lk(st->mu);
+    auto it = st->ctxs.find(ctx);
+    if (it == st->ctxs.end()) return false;
+    der = it->second.cert->der;
+    if (private_key) *private_key = it->second.cert->private_key;
+    return true;
+}
+
+uint64_t X64Crypt32CreateContext(X64HybridExecutor& ex, const uint8_t* der, size_t size) {
+    auto st = StateOf(ex);
+    if (!st || !der || !size) return 0;
+    auto cert = std::make_shared<Cert>();
+    if (!ParseCert(Bytes(der, der + size), *cert)) return 0;
+    std::lock_guard<std::mutex> lk(st->mu);
+    return MakeCtx(*st, ex, std::move(cert), 0, 0);
+}
+
 unsigned X64Crypt32RootCount() { return static_cast<unsigned>(SystemRoots().size()); }
 
 void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
     auto st = std::make_shared<State>();
+    {
+        std::lock_guard<std::mutex> lk(g_registry_mu);
+        Registry()[&ex] = st;
+    }
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[X64CpuState::RAX] = v; };
 
     // --- context bookkeeping (st->mu held by callers) ---
     auto make_ctx = [st](E& e, std::shared_ptr<Cert> cert, uint64_t store, uint64_t seq) -> uint64_t {
-        const size_t size = BuildContext(*cert, 0, store).size();
-        const uint64_t va = e.HeapAlloc(size, true);
-        if (!va) return 0;
-        const Bytes blk = BuildContext(*cert, va, store);
-        if (!e.WriteMem(va, blk.data(), blk.size())) { e.HeapFree(va); return 0; }
-        Ctx c;
-        c.store = store; c.seq = seq; c.cert = std::move(cert);
-        st->ctxs[va] = std::move(c);
-        auto it = st->stores.find(store);
-        if (it != st->stores.end()) ++it->second.live_contexts;
-        return va;
+        return MakeCtx(*st, e, std::move(cert), store, seq);
     };
     auto maybe_destroy_store = [st](E& e, uint64_t h) {
         auto it = st->stores.find(h);
@@ -816,7 +1156,7 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
         }
         it = st->stores.find(h); // release_ctx may not erase it (it is not closed), but stay safe
         Store& s = it->second;
-        for (const Entry& en : s.data->entries) {
+        for (const Entry& en : StoreEntries(s)) {
             if (en.seq <= after) continue;
             auto cert = std::make_shared<Cert>();
             if (!ParseCert(en.der, *cert)) continue;
@@ -893,7 +1233,7 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
             release_ctx(e, prev);
         }
         it = st->stores.find(h);
-        for (const Entry& en : it->second.data->entries) {
+        for (const Entry& en : StoreEntries(it->second)) {
             if (en.seq <= after) continue;
             auto cert = std::make_shared<Cert>();
             if (!ParseCert(en.der, *cert)) continue;
@@ -1397,6 +1737,191 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
     // WINTRUST_DATA (x64): +0x00 cbStruct, +0x20 dwUnionChoice (1=WTD_CHOICE_FILE), +0x28 pFile,
     // +0x30 dwStateAction (0=IGNORE, 1=VERIFY, 2=CLOSE), +0x38 hWVTStateData.
     // WINTRUST_FILE_INFO (x64): +0x00 cbStruct, +0x08 pcwszFilePath, +0x10 hFile.
+    // ---------------------------------------------------------------- names, self-signed certificates (PartyWin.dll, PlayFab Party)
+    // BOOL CryptEncodeObjectEx(DWORD enc, LPCSTR structType, const void* info, DWORD flags, PCRYPT_ENCODE_PARA para, void* out, DWORD* pcb)
+    ex.RegisterImport("CryptEncodeObjectEx", [=](X64CpuState& cpu, E& e) {
+        const uint64_t type_arg = e.Arg(1), info = e.Arg(2), para = e.Arg(4), out = e.Arg(5), pcb = e.Arg(6);
+        const uint32_t enc = static_cast<uint32_t>(e.Arg(0)), flags = static_cast<uint32_t>(e.Arg(3));
+        uint32_t type = 0;
+        std::string type_name;
+        if (type_arg < 0x10000) type = static_cast<uint32_t>(type_arg);
+        else if (!ReadAnsiZ(e, type_arg, type_name)) return false;
+        if (pcb == 0) { SetErr(e, kErrorInvalidParameter); ret(cpu, 0); return true; }
+        Bytes der;
+        uint32_t err = 0;
+        if (!(enc & kX509AsnEncoding)) { SetErr(e, kErrorFileNotFound); ret(cpu, 0); return true; }
+        if (type == 7 || type == 20) { // X509_NAME, X509_UNICODE_NAME
+            if (!EncodeName(e, info, type == 20, der, err)) { SetErr(e, err); ret(cpu, 0); return true; }
+        } else {
+            std::fprintf(stderr, "[crypt32] CryptEncodeObjectEx struct type %s is not supported\n",
+                         type_name.empty() ? std::to_string(type).c_str() : type_name.c_str());
+            SetErr(e, kErrorFileNotFound); // no CRYPT_OID_ENCODE_OBJECT_EX_FUNC for it
+            ret(cpu, 0);
+            return true;
+        }
+        const uint32_t size = static_cast<uint32_t>(der.size());
+        if (flags & 0x8000) { // CRYPT_ENCODE_ALLOC_FLAG: LocalAlloc unless the para supplies pfnAlloc
+            uint64_t pfn = 0;
+            if (para && e.ReadU64(para + 8, pfn) && pfn) {
+                std::fprintf(stderr, "[crypt32] CryptEncodeObjectEx: CRYPT_ENCODE_PARA.pfnAlloc is not supported\n");
+                SetErr(e, kErrorNotSupported);
+                ret(cpu, 0);
+                return true;
+            }
+            const uint64_t va = e.HeapAlloc(size, false);
+            if (!va || !e.WriteMem(va, der.data(), size) || !out || !e.WriteU64(out, va)) { SetErr(e, 0x8007000Eu); ret(cpu, 0); return true; }
+            e.WriteU32(pcb, size);
+            SetErr(e, 0);
+            ret(cpu, 1);
+            return true;
+        }
+        uint32_t have = 0;
+        if (!e.ReadU32(pcb, have)) return false;
+        e.WriteU32(pcb, size);
+        if (out == 0) { SetErr(e, 0); ret(cpu, 1); return true; }
+        if (have < size) { SetErr(e, kErrorMoreData); ret(cpu, 0); return true; }
+        if (!e.WriteMem(out, der.data(), size)) return false;
+        SetErr(e, 0);
+        ret(cpu, 1);
+        return true;
+    });
+
+    // PCCERT_CONTEXT CertCreateSelfSignCertificate(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE, PCERT_NAME_BLOB subjectIssuer, DWORD flags,
+    //     PCRYPT_KEY_PROV_INFO, PCRYPT_ALGORITHM_IDENTIFIER sigAlg, PSYSTEMTIME start, PSYSTEMTIME end, PCERT_EXTENSIONS)
+    // Only the "new key" form: no provider / key handle and no CRYPT_KEY_PROV_INFO, so crypt32 generates the key pair itself.
+    // The key is RSA-2048 from Security.framework (kept in the context for Schannel, never in a keychain).
+    ex.RegisterImport("CertCreateSelfSignCertificate", [=](X64CpuState& cpu, E& e) {
+        const uint64_t hkey = e.Arg(0), pblob = e.Arg(1), pkpi = e.Arg(3), palg = e.Arg(4), pstart = e.Arg(5), pend = e.Arg(6), pext = e.Arg(7);
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(2));
+        if (hkey || pkpi || (flags & 1)) { // CERT_CREATE_SELFSIGN_NO_SIGN or an existing key container
+            std::fprintf(stderr, "[crypt32] CertCreateSelfSignCertificate(key=0x%llx, provInfo=0x%llx, flags=0x%x) is not supported\n",
+                         static_cast<unsigned long long>(hkey), static_cast<unsigned long long>(pkpi), flags);
+            SetErr(e, kErrorNotSupported);
+            ret(cpu, 0);
+            return true;
+        }
+        uint32_t cb = 0;
+        uint64_t pb = 0;
+        if (!pblob || !e.ReadU32(pblob, cb) || !e.ReadU64(pblob + 8, pb) || !cb || !pb) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; }
+        Bytes name(cb);
+        if (!e.ReadMem(pb, name.data(), cb)) return false;
+        Tlv t;
+        if (!ParseTlv(name, 0, name.size(), t) || t.tag != 0x30 || t.end() != name.size()) { SetErr(e, kCryptEAsn1BadTag); ret(cpu, 0); return true; }
+        std::string sig_oid = "1.2.840.113549.1.1.5"; // szOID_RSA_SHA1RSA: the documented default
+        if (palg) {
+            uint64_t poid = 0;
+            if (!e.ReadU64(palg, poid)) return false;
+            if (poid && !ReadAnsiZ(e, poid, sig_oid)) return false;
+        }
+        if (!RsaSigAlg(sig_oid)) {
+            std::fprintf(stderr, "[crypt32] CertCreateSelfSignCertificate: signature algorithm %s is not supported\n", sig_oid.c_str());
+            SetErr(e, 0x80090008u); // NTE_BAD_ALGID
+            ret(cpu, 0);
+            return true;
+        }
+        auto read_time = [&](uint64_t va, Civil& c) {
+            uint16_t st16[8] = {};
+            if (!e.ReadMem(va, st16, sizeof st16)) return false;
+            c.year = st16[0]; c.month = st16[1]; c.day = st16[3]; c.hour = st16[4]; c.minute = st16[5]; c.second = st16[6];
+            return c.month >= 1 && c.month <= 12 && c.day >= 1 && c.day <= 31;
+        };
+        Civil from = CivilFromFileTime(e.SystemFileTime()), to;
+        if (pstart && !read_time(pstart, from)) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; }
+        if (pend) { if (!read_time(pend, to)) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; } }
+        else { to = from; ++to.year; } // documented default: start + one year
+        Bytes exts;
+        if (pext) { // CERT_EXTENSIONS {DWORD n; CERT_EXTENSION* rg}; CERT_EXTENSION {LPSTR oid; BOOL critical; CRYPT_OBJID_BLOB value}
+            uint32_t n = 0;
+            uint64_t rg = 0;
+            if (!e.ReadU32(pext, n) || !e.ReadU64(pext + 8, rg) || n > 256) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; }
+            Bytes body;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint64_t poid = 0, vpb = 0;
+                uint32_t crit = 0, vcb = 0;
+                std::string oid;
+                if (!e.ReadU64(rg + 32ull * i, poid) || !e.ReadU32(rg + 32ull * i + 8, crit) || !e.ReadU32(rg + 32ull * i + 16, vcb) ||
+                    !e.ReadU64(rg + 32ull * i + 24, vpb) || !poid || !ReadAnsiZ(e, poid, oid)) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; }
+                Bytes v(vcb);
+                if (vcb && !e.ReadMem(vpb, v.data(), vcb)) return false;
+                const Bytes doid = DerOid(oid);
+                if (doid.empty()) { SetErr(e, kCryptEAsn1BadTag); ret(cpu, 0); return true; }
+                const Bytes ext = DerTlv(0x30, Cat({doid, crit ? Bytes{0x01, 0x01, 0xFF} : Bytes(), DerTlv(0x04, v)}));
+                body.insert(body.end(), ext.begin(), ext.end());
+            }
+            if (n) exts = DerTlv(0x30, body);
+        }
+        Bytes der, priv;
+        if (!BuildSelfSigned(name, from, to, sig_oid, exts, 2048, der, priv)) {
+            std::fprintf(stderr, "[crypt32] CertCreateSelfSignCertificate: key generation or signing failed\n");
+            SetErr(e, 0x80090020u); // NTE_FAIL
+            ret(cpu, 0);
+            return true;
+        }
+        auto cert = std::make_shared<Cert>();
+        if (!ParseCert(der, *cert)) { SetErr(e, 0x80090020u); ret(cpu, 0); return true; }
+        cert->private_key = std::move(priv);
+        std::lock_guard<std::mutex> lk(st->mu);
+        const uint64_t va = make_ctx(e, cert, 0, 0);
+        std::fprintf(stderr, "[crypt32] CertCreateSelfSignCertificate -> %zu-byte RSA-2048 certificate (%s), %04d-%02d-%02d..%04d-%02d-%02d\n",
+                     der.size(), sig_oid.c_str(), from.year, from.month, from.day, to.year, to.month, to.day);
+        SetErr(e, va ? 0 : 0x8007000Eu);
+        ret(cpu, va);
+        return true;
+    });
+
+    // LONG CertVerifyTimeValidity(LPFILETIME pTimeToVerify (NULL = now), PCERT_INFO): -1 before NotBefore, 1 after NotAfter, else 0.
+    ex.RegisterImport("CertVerifyTimeValidity", [=](X64CpuState& cpu, E& e) {
+        const uint64_t ptime = e.Arg(0), info = e.Arg(1);
+        uint64_t now = 0, nb = 0, na = 0;
+        if (ptime) { if (!e.ReadU64(ptime, now)) return false; }
+        else now = e.SystemFileTime();
+        if (!e.ReadU64(info + 64, nb) || !e.ReadU64(info + 72, na)) return false;
+        ret(cpu, now < nb ? 0xFFFFFFFFull : now > na ? 1 : 0);
+        return true;
+    });
+
+    // BOOL CryptHashCertificate2(LPCWSTR cngHashAlgid, DWORD flags, void* reserved, const BYTE* pb, DWORD cb, BYTE* out, DWORD* pcbOut)
+    ex.RegisterImport("CryptHashCertificate2", [=](X64CpuState& cpu, E& e) {
+        const uint64_t palg = e.Arg(0), pb = e.Arg(3), out = e.Arg(5), pcb = e.Arg(6);
+        const uint32_t cb = static_cast<uint32_t>(e.Arg(4));
+        std::string alg;
+        if (!palg || !ReadWideZ(e, palg, alg)) { SetErr(e, kEInvalidArg); ret(cpu, 0); return true; }
+        alg = Lower(alg);
+        const int id = alg == "sha1" ? 1 : alg == "sha256" ? 2 : alg == "sha384" ? 3 : alg == "sha512" ? 4 : alg == "md5" ? 5 : 0;
+        if (!id) { SetErr(e, 0x80090008u); ret(cpu, 0); return true; } // NTE_BAD_ALGID
+        if (!pcb) { SetErr(e, kErrorInvalidParameter); ret(cpu, 0); return true; }
+        Bytes data(cb);
+        if (cb && !e.ReadMem(pb, data.data(), cb)) return false;
+        const Bytes h = Digest(id, data.data(), data.size());
+        uint32_t have = 0;
+        if (!e.ReadU32(pcb, have)) return false;
+        e.WriteU32(pcb, static_cast<uint32_t>(h.size()));
+        if (!out) { SetErr(e, 0); ret(cpu, 1); return true; }
+        if (have < h.size()) { SetErr(e, kErrorMoreData); ret(cpu, 0); return true; }
+        if (!e.WriteMem(out, h.data(), h.size())) return false;
+        SetErr(e, 0);
+        ret(cpu, 1);
+        return true;
+    });
+
+    // BOOL CertAddStoreToCollection(HCERTSTORE collection, HCERTSTORE sibling, DWORD updateFlags, DWORD priority)
+    // The collection keeps the sibling's certificates alive even after the sibling handle is closed (as on Windows).
+    ex.RegisterImport("CertAddStoreToCollection", [=](X64CpuState& cpu, E& e) {
+        const uint64_t hc = e.Arg(0), hs = e.Arg(1);
+        std::lock_guard<std::mutex> lk(st->mu);
+        auto c = st->stores.find(hc), s = st->stores.find(hs);
+        if (c == st->stores.end() || c->second.closed || s == st->stores.end() || s->second.closed || c->second.name != "collection") {
+            SetErr(e, kErrorInvalidHandle);
+            ret(cpu, 0);
+            return true;
+        }
+        c->second.siblings.push_back(s->second.data);
+        for (const auto& sib : s->second.siblings) c->second.siblings.push_back(sib); // a collection added to a collection
+        SetErr(e, 0);
+        ret(cpu, 1);
+        return true;
+    });
+
     auto wvt = [ret](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t data = e.Arg(2);
         if (!data) { ret(cpu, 0x80070057u); return true; } // E_INVALIDARG
