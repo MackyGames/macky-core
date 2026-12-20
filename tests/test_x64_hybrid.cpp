@@ -5443,6 +5443,9 @@ void TestAomRetoldPrologue() {
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
     const char* budget_env = std::getenv("MACKY_X64_AOM_STEPS"); // diagnostics: look past the asserted budget
+    // A diagnostic run is usually piped to a log: line-buffer stdout so a crash after the stop does not
+    // swallow the end of the summary.
+    if (budget_env) std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const uint64_t step_budget = budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000;
     X64RunResult r;
     if (sdl_host.active) {
