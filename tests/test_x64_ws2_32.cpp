@@ -309,6 +309,35 @@ int main() {
         g.ex->ReadU64(ai + 32, asa);
         assert(g.PortOf(asa) == 90);
         g.C("FreeAddrInfoW", {ai});
+        // GetAddrInfoExW, synchronous and with an OVERLAPPED + event (as PlayFab Party, PartyWin rva 0x1acfea / 0x1b09a2).
+        assert(g.I("GetAddrInfoExW", {kBuf, kBuf + 0x40, 0, 0, kBuf2, kLen, 0, 0, 0, 0}) == 0);
+        g.ex->ReadU64(kLen, ai);
+        g.ex->ReadU64(ai + 32, asa);
+        uint64_t exnext = 1;
+        g.ex->ReadU64(ai + 64, exnext);
+        assert(g.PortOf(asa) == 90 && exnext == 0);
+        g.C("FreeAddrInfoExW", {ai});
+        {
+            const uint64_t ov = kBuf + 0x100, hcancel = kBuf + 0x180;
+            const uint64_t ev = g.ex->CallGuest(g.ex->AddImportTrampoline("kernel32.dll", "CreateEventW"), {0, 1, 0, 0});
+            assert(ev);
+            uint8_t zero[32] = {};
+            g.ex->WriteMem(ov, zero, 32);
+            g.ex->WriteU64(ov + 24, ev);
+            g.ex->WriteU64(kLen, 0);
+            assert(g.I("GetAddrInfoExW", {kBuf, kBuf + 0x40, 0, 0, kBuf2, kLen, 0, ov, 0, hcancel}) == 997); // WSA_IO_PENDING
+            assert(static_cast<uint32_t>(g.ex->CallGuest(g.ex->AddImportTrampoline("kernel32.dll", "WaitForSingleObject"), {ev, 0})) == 0);
+            assert(g.I("GetAddrInfoExOverlappedResult", {ov}) == 0);
+            g.ex->ReadU64(kLen, ai);
+            g.ex->ReadU64(ai + 32, asa);
+            assert(g.PortOf(asa) == 90);
+            g.C("FreeAddrInfoExW", {ai});
+            // A failed asynchronous lookup reports through Internal too.
+            const uint16_t bad[] = {'n', 'o', '.', 's', 'u', 'c', 'h', '.', 'i', 'n', 'v', 'a', 'l', 'i', 'd', 0};
+            g.ex->WriteMem(kBuf + 0x200, bad, sizeof(bad));
+            assert(g.I("GetAddrInfoExW", {kBuf + 0x200, 0, 0, 0, kBuf2, kLen, 0, ov, 0, 0}) == 997);
+            assert(g.I("GetAddrInfoExOverlappedResult", {ov}) == static_cast<int32_t>(w::kWsaeHostNotFound));
+        }
         // a name that cannot exist (numeric-only flag with text) -> WSAHOST_NOT_FOUND
         g.ex->WriteMem(kBuf, "no.such.host.invalid", 21);
         assert(g.I("getaddrinfo", {kBuf, 0, kBuf2, kLen}) == static_cast<int32_t>(w::kWsaeHostNotFound) && g.Err() == w::kWsaeHostNotFound);

@@ -453,6 +453,44 @@ void FreeAddrInfo(X64HybridExecutor& e, uint64_t va) {
     }
 }
 
+// ADDRINFOEXW / ADDRINFOEXA list (x64: 72-byte nodes: flags, family, socktype, protocol, addrlen, canonname, addr, blob,
+// bloblen, provider, next). No blob or provider: the DNS namespace has none.
+uint64_t BuildAddrInfoEx(X64HybridExecutor& e, const addrinfo* head, bool wide) {
+    uint64_t first = 0, prev = 0;
+    for (const addrinfo* a = head; a; a = a->ai_next) {
+        std::vector<uint8_t> w;
+        if (!a->ai_addr || !ws2::HostToWinSockaddr(reinterpret_cast<const uint8_t*>(a->ai_addr), a->ai_addr->sa_len, w)) continue;
+        const std::string canon = a->ai_canonname ? a->ai_canonname : "";
+        const size_t canon_bytes = canon.empty() ? 0 : (canon.size() + 1) * (wide ? 2 : 1);
+        const uint64_t blk = e.HeapAlloc(72 + 32 + canon_bytes, true);
+        if (!blk) break;
+        const uint64_t sa_va = blk + 72, cn_va = blk + 104;
+        const int32_t hdr[4] = {0, WinFamily(a->ai_family), a->ai_socktype, a->ai_protocol};
+        e.WriteMem(blk, hdr, sizeof(hdr));
+        e.WriteU64(blk + 16, w.size());
+        e.WriteU64(blk + 24, canon_bytes ? cn_va : 0);
+        e.WriteU64(blk + 32, sa_va);
+        e.WriteMem(sa_va, w.data(), w.size());
+        if (canon_bytes) {
+            if (wide) { const auto ws = Widen(canon); e.WriteMem(cn_va, ws.c_str(), (ws.size() + 1) * 2); }
+            else e.WriteMem(cn_va, canon.c_str(), canon.size() + 1);
+        }
+        if (!first) first = blk;
+        if (prev) e.WriteU64(prev + 64, blk);
+        prev = blk;
+    }
+    return first;
+}
+
+void FreeAddrInfoEx(X64HybridExecutor& e, uint64_t va) {
+    for (int guard = 0; va && guard < 4096; ++guard) {
+        uint64_t next = 0;
+        e.ReadU64(va + 64, next);
+        e.HeapFree(va);
+        va = next;
+    }
+}
+
 } // namespace
 
 void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
@@ -1033,6 +1071,76 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
     };
     reg("getaddrinfo", 0, [resolve](X64CpuState& cpu, X64HybridExecutor& e) { return resolve(cpu, e, false); });
     reg("GetAddrInfoW", 0, [resolve](X64CpuState& cpu, X64HybridExecutor& e) { return resolve(cpu, e, true); });
+    // INT GetAddrInfoExW(PCWSTR name, PCWSTR service, DWORD nameSpace, LPGUID nspId, const ADDRINFOEXW* hints, PADDRINFOEXW* result,
+    //                    timeval* timeout, LPOVERLAPPED, LPLOOKUPSERVICE_COMPLETION_ROUTINE, LPHANDLE cancelHandle)
+    // The lookup is the host's getaddrinfo, done at the call. With an OVERLAPPED it behaves as Windows' asynchronous form:
+    // WSA_IO_PENDING, the status in OVERLAPPED.Internal (GetAddrInfoExOverlappedResult) and hEvent signalled; a completion
+    // routine is called once with (error, 0, overlapped). Only NS_ALL / NS_DNS without a provider GUID.
+    auto resolve_ex = [st](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t pname = e.Arg(0), pserv = e.Arg(1), nsid = e.Arg(3), phints = e.Arg(4), presult = e.Arg(5), ov = e.Arg(7),
+                       routine = e.Arg(8), phandle = e.Arg(9);
+        const uint32_t ns = static_cast<uint32_t>(e.Arg(2));
+        if (!st->Initialised()) { SetErr(e, ws2::kWsaeNotInitialised); RetInt(cpu, ws2::kWsaeNotInitialised); return true; }
+        if ((ns != 0 && ns != 12) || nsid) {
+            std::fprintf(stderr, "[ws2_32] GetAddrInfoEx namespace %u / provider GUID is not supported\n", ns);
+            SetErr(e, ws2::kWsaeInval);
+            RetInt(cpu, ws2::kWsaeInval);
+            return true;
+        }
+        if (!presult || (routine && !ov)) { SetErr(e, ws2::kWsaeInval); RetInt(cpu, ws2::kWsaeInval); return true; }
+        std::string node, service;
+        if (pname) node = wide ? ReadWString(e, pname, 256) : e.ReadCString(pname, 256);
+        if (pserv) service = wide ? ReadWString(e, pserv, 64) : e.ReadCString(pserv, 64);
+        addrinfo hints{};
+        if (phints) {
+            int32_t h[4] = {};
+            e.ReadMem(phints, h, sizeof(h));
+            hints.ai_flags = HostAiFlags(h[0]);
+            hints.ai_family = HostFamily(h[1]) < 0 ? AF_UNSPEC : HostFamily(h[1]);
+            hints.ai_socktype = h[2];
+            hints.ai_protocol = h[3];
+        }
+        addrinfo* res = nullptr;
+        const int rc = ::getaddrinfo(node.empty() ? nullptr : node.c_str(), service.empty() ? nullptr : service.c_str(), &hints, &res);
+        uint32_t status = 0;
+        uint64_t list = 0;
+        if (rc != 0) status = EaiToWsa(rc);
+        else {
+            list = BuildAddrInfoEx(e, res, wide);
+            ::freeaddrinfo(res);
+            if (!list) status = ws2::kWsaeNoData;
+        }
+        e.WriteU64(presult, list);
+        if (!ov) {
+            SetErr(e, status);
+            RetInt(cpu, static_cast<int32_t>(status));
+            return true;
+        }
+        // Asynchronous form: completed already, reported as pending and then completed.
+        if (phandle) e.WriteU64(phandle, ov);
+        e.WriteU64(ov, status);  // Internal
+        e.WriteU64(ov + 8, 0);   // InternalHigh
+        uint64_t event = 0;
+        e.ReadU64(ov + 24, event);
+        if (event) e.CallGuest(e.AddImportTrampoline("kernel32.dll", "SetEvent"), {event});
+        if (routine) e.CallGuest(routine, {status, 0, ov});
+        SetErr(e, 997);
+        RetInt(cpu, 997); // WSA_IO_PENDING
+        return true;
+    };
+    reg("GetAddrInfoExW", 0, [resolve_ex](X64CpuState& cpu, X64HybridExecutor& e) { return resolve_ex(cpu, e, true); });
+    reg("GetAddrInfoExA", 0, [resolve_ex](X64CpuState& cpu, X64HybridExecutor& e) { return resolve_ex(cpu, e, false); });
+    reg("FreeAddrInfoExW", 0, [](X64CpuState&, X64HybridExecutor& e) { FreeAddrInfoEx(e, e.Arg(0)); return true; });
+    reg("FreeAddrInfoEx", 0, [](X64CpuState&, X64HybridExecutor& e) { FreeAddrInfoEx(e, e.Arg(0)); return true; });
+    // INT GetAddrInfoExOverlappedResult(LPOVERLAPPED): the status the lookup left in Internal.
+    reg("GetAddrInfoExOverlappedResult", 0, [](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint64_t internal = 0;
+        if (!e.Arg(0) || !e.ReadU64(e.Arg(0), internal)) { RetInt(cpu, ws2::kWsaeInval); return true; }
+        RetInt(cpu, static_cast<int32_t>(internal));
+        return true;
+    });
+    // INT GetAddrInfoExCancel(LPHANDLE): every lookup has completed by the time the caller holds its handle.
+    reg("GetAddrInfoExCancel", 0, [](X64CpuState& cpu, X64HybridExecutor&) { RetInt(cpu, 6 /* WSA_INVALID_HANDLE */); return true; });
     reg("freeaddrinfo", 0, [](X64CpuState&, X64HybridExecutor& e) { FreeAddrInfo(e, e.Arg(0)); return true; });
     reg("FreeAddrInfoW", 0, [](X64CpuState&, X64HybridExecutor& e) { FreeAddrInfo(e, e.Arg(0)); return true; });
 
