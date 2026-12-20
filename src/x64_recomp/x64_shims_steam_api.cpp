@@ -393,6 +393,19 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
         sb::SteamErrMsg err{};
         const sb::InitResult r = sb::SteamInternal_SteamAPI_Init(versions_va ? versions.data() : nullptr, &err);
         if (err_va) e.WriteMem(err_va, err, sizeof(err));
+        // A successful Init leaves steamclient64.dll mapped in the process: the original steam_api64.dll
+        // loads it (LoadLibraryExA, 0x13b406e17) and only frees it on failure or in SteamAPI_Shutdown. The game
+        // checks it right after Init (AoMRT 0x1401587e6: GetModuleHandleA("steamclient64.dll") and
+        // GetProcAddress(.., "Steam_FreeLastCallback"), both XOR-obfuscated names; NULL reports -41 to its
+        // tamper flag). The module is the loader view of the host steamclient; its exports are the ones
+        // steam_api64 resolves from it.
+        // DEVIATION (Mac): it stays registered after SteamAPI_Shutdown, like steamclient.dylib stays loaded.
+        if (r == sb::InitResult::OK && !e.LoaderModuleBase("steamclient64.dll")) {
+            for (const char* fn : {"CreateInterface", "Steam_BGetCallback", "Steam_FreeLastCallback",
+                                   "Steam_GetAPICallResult", "Steam_ReleaseThreadLocalMemory"})
+                e.AddLoaderExport("steamclient64.dll", fn);
+            e.AddLoaderModule("steamclient64.dll");
+        }
         ret(cpu, static_cast<uint32_t>(r));
         return finish(true);
     };

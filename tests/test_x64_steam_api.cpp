@@ -296,7 +296,10 @@ void TestInit() {
         const uint64_t err = kData + 0x4000;
         std::string junk(1024, '\x55');
         gu.ex.WriteMem(err, junk.data(), junk.size());
+        assert(gu.ex.LoaderModuleBase("steamclient64.dll") == 0);  // not mapped before Init
         assert(static_cast<uint32_t>(gu.Call("SteamInternal_SteamAPI_Init", {versions, err})) == 0);
+        // Init leaves steamclient64.dll in the loader (GetModuleHandleA finds it, as on Windows).
+        assert(gu.ex.LoaderModuleBase("steamclient64.dll") != 0);
         char out[1024];
         gu.ex.ReadMem(err, out, sizeof(out));
         assert(out[0] == 0);
@@ -325,6 +328,7 @@ void TestInit() {
         gu.ex.ReadMem(err, out, sizeof(out));
         assert(std::string(out).find(c.text) != std::string::npos);
         assert(!sb::GetStatus().initialized);  // a failure is never reported as a connected client
+        assert(gu.ex.LoaderModuleBase("steamclient64.dll") == 0);  // nor leaves steamclient64.dll mapped
         std::printf("[x64_steam_api]   init failure \"%s\": %u \"%s\"\n", c.what, c.result, out);
     }
     {   // SteamAPI_Init (older entry point): bool.
