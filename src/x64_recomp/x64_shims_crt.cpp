@@ -24,6 +24,7 @@
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_bcrypt.hpp"
 #include "macky/x64_recomp/x64_shims_crypt32.hpp"
+#include "macky/x64_recomp/x64_shims_sspi.hpp"
 #include "macky/x64_recomp/x64_shims_winhttp.hpp"
 #include "macky/x64_recomp/x64_shims_wininet.hpp"
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
@@ -7363,6 +7364,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
     RegisterX64BcryptShims(ex, st->random_fill); // bcrypt: CNG (RNG, hashes, HMAC, AES, PBKDF2) over CommonCrypto
     RegisterX64Crypt32Shims(ex);           // crypt32: certificate stores / chains over the macOS root CAs
+    RegisterX64SspiShims(ex);              // SspiCli / secur32: Schannel DTLS over OpenSSL 3 (when linked)
     RegisterX64Ws2_32Shims(ex);            // ws2_32: Winsock 2 over BSD sockets, by name and ordinal
     RegisterX64WinHttpShims(ex);           // winhttp: HTTP/1.1 client over BSD sockets, HTTPS via SecureTransport
     RegisterX64WinInetShims(ex);           // wininet: HTTP/1.1 client over BSD sockets, HTTPS via SecureTransport (A/W)

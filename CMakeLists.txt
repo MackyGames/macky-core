@@ -142,6 +142,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_ws2_32.cpp
     src/x64_recomp/x64_shims_bcrypt.cpp
     src/x64_recomp/x64_shims_crypt32.cpp
+    src/x64_recomp/x64_shims_sspi.cpp
     src/x64_recomp/x64_shims_winhttp.cpp
     src/x64_recomp/x64_shims_wininet.cpp
     src/x64_recomp/x64_shims_win32_ops.cpp
@@ -318,6 +319,22 @@ if(MACKY_DXC_LIB)
         PROPERTIES COMPILE_DEFINITIONS "MACKY_DXC_LIB_PATH=\"${MACKY_DXC_LIB}\"")
 else()
     message(STATUS "DirectX Shader Compiler not found: D3DCompile needs MACKY_DXC_LIB at runtime")
+endif()
+
+# Optional: OpenSSL 3 (Apache 2.0), linked statically, for Schannel DTLS in the x64 SSPI shims
+# (src/x64_recomp/x64_shims_sspi.cpp, PlayFab Party). Default: Homebrew's openssl@3. Without it Schannel stays a clear
+# SEC_E_SECPKG_NOT_FOUND wall (logged), never a crash.
+set(MACKY_OPENSSL_ROOT "/opt/homebrew/opt/openssl@3" CACHE PATH "OpenSSL 3 prefix with lib/libssl.a, lib/libcrypto.a, include/")
+find_path(MACKY_OPENSSL_INCLUDE openssl/ssl.h PATHS "${MACKY_OPENSSL_ROOT}/include" NO_DEFAULT_PATH)
+find_library(MACKY_OPENSSL_SSL_LIB NAMES libssl.a PATHS "${MACKY_OPENSSL_ROOT}/lib" NO_DEFAULT_PATH)
+find_library(MACKY_OPENSSL_CRYPTO_LIB NAMES libcrypto.a PATHS "${MACKY_OPENSSL_ROOT}/lib" NO_DEFAULT_PATH)
+if(MACKY_OPENSSL_INCLUDE AND MACKY_OPENSSL_SSL_LIB AND MACKY_OPENSSL_CRYPTO_LIB)
+    message(STATUS "OpenSSL 3 (static, Schannel DTLS): ${MACKY_OPENSSL_SSL_LIB}")
+    set_source_files_properties(src/x64_recomp/x64_shims_sspi.cpp PROPERTIES
+        COMPILE_DEFINITIONS MACKY_HAS_OPENSSL=1 INCLUDE_DIRECTORIES "${MACKY_OPENSSL_INCLUDE}")
+    target_link_libraries(macky_core PRIVATE "${MACKY_OPENSSL_SSL_LIB}" "${MACKY_OPENSSL_CRYPTO_LIB}")
+else()
+    message(STATUS "OpenSSL 3 not found: Schannel DTLS (SspiCli) disabled")
 endif()
 
 # ---- macky::prep: generic "Preparing the game" (include/macky/shader_prep.hpp) ----------------
@@ -1051,6 +1068,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_crypt32 PRIVATE macky_core)
     target_compile_options(test_x64_crypt32 PRIVATE -UNDEBUG)
     add_test(NAME x64_crypt32 COMMAND test_x64_crypt32)
+    add_executable(test_x64_sspi tests/test_x64_sspi.cpp)
+    target_link_libraries(test_x64_sspi PRIVATE macky_core)
+    target_compile_options(test_x64_sspi PRIVATE -UNDEBUG)
+    add_test(NAME x64_sspi COMMAND test_x64_sspi)
 
     add_executable(test_x64_winhttp tests/test_x64_winhttp.cpp)
     target_link_libraries(test_x64_winhttp PRIVATE macky_core)

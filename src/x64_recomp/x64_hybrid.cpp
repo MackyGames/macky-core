@@ -3,6 +3,7 @@
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_bcrypt.hpp"
 #include "macky/x64_recomp/x64_shims_crypt32.hpp"
+#include "macky/x64_recomp/x64_shims_sspi.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2935,6 +2936,9 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
     }
     if (const char* const* extra = X64Crypt32Exports(m.name.c_str())) { // crypt32.dll (x64_shims_crypt32.cpp)
+        for (; *extra; ++extra) m.exports.push_back(*extra);
+    }
+    if (const char* const* extra = X64SspiExports(m.name.c_str())) { // sspicli.dll / secur32.dll (x64_shims_sspi.cpp)
         for (; *extra; ++extra) m.exports.push_back(*extra);
     }
     if (m.name == "advapi32.dll") {
