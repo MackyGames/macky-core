@@ -18,14 +18,17 @@ namespace macky {
  * SetDIBits, SetDIBitsToDevice, StretchDIBits, BitBlt, StretchBlt, PatBlt (every ternary raster operation), GetPixel,
  * SetPixel, CreateSolidBrush, CreatePen, CreatePalette, Get/SetPaletteEntries, SelectPalette, RealizePalette, GetDeviceCaps,
  * SetBkMode, SetBkColor, SetTextColor, SetMapMode, SetWindowOrgEx, CreateFontW, CreateFontIndirectW/A, AddFontMemResourceEx,
- * GetTextMetricsW, GetTextExtentPointW, GetTextExtentPoint32W, ExtTextOutW, GetGlyphOutlineW/A.
+ * RemoveFontMemResourceEx, GetTextMetricsW/A, GetTextExtentPointW, GetTextExtentPoint32W, ExtTextOutW, GetGlyphOutlineW/A,
+ * GetGlyphIndicesW/A, GetCharABCWidths*, GetCharWidth32W/A, GetOutlineTextMetricsW/A, GetTextFaceW/A.
  *
  * What is modelled: bitmaps of 1, 4, 8, 16 (555 / BI_BITFIELDS), 24 and 32 bits per pixel in memory DCs, with colour tables,
  * mono <-> colour conversion with the DCs' background / text colours, and the window origin of MM_TEXT. A window DC has no
  * pixels (the game presents through D3D): drawing on it succeeds and reading from it gives black.
- * What is not: fonts have no rasteriser here. Text metrics are an em-based approximation (not the measure of a real face),
- * ExtTextOutW only fills the ETO_OPAQUE rectangle, GetGlyphOutline returns GDI_ERROR, and AddFontMemResourceEx accepts the
- * font without registering it. Hatched brushes draw as solid ones; map modes other than MM_TEXT do not scale.
+ * Text goes through x64_gdi_text (CoreText): AddFontMemResourceEx keeps the faces private to the process, the DC's font is
+ * mapped and realized like GDI's mapper does it, and TEXTMETRIC, GLYPHMETRICS, the GetGlyphOutline bitmaps (GGO_BITMAP,
+ * GGO_GRAY2/4/8, GGO_METRICS) and ExtTextOutW's glyphs come from the real face. Pending: GGO_NATIVE / GGO_BEZIER outlines,
+ * kerning pairs, GetFontData, the font's real Unicode ranges, underline / strikeout lines and SetTextAlign. Hatched brushes draw
+ * as solid ones; map modes other than MM_TEXT do not scale.
  */
 void RegisterX64Gdi32Shims(X64HybridExecutor& ex);
 

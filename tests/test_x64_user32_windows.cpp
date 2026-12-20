@@ -10,6 +10,7 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -997,10 +998,13 @@ void TestGdiBitmapsAndDcs() {
     assert(G("GetTextExtentPoint32W", {memdc4, g.W(u"Hello"), 5, sz}) == 1 && g.I32(sz) > 0 && g.I32(sz + 4) == g.I32(tm));
     assert(G("GetTextExtentPointW", {memdc4, g.W(u"Hello"), 0, sz}) == 1 && g.I32(sz) == 0);
     assert(G("GetGlyphOutlineW", {memdc4, 'A', 0, 0, 0, 0, 0}) == 0xFFFFFFFFu);
+    // 16 zero bytes are not a font: NULL and no faces (the real font cases are in TestGdiText).
     const uint64_t nfonts = g.Alloc(4), fontblob = g.Alloc(16);
-    const uint64_t fh = G("AddFontMemResourceEx", {fontblob, 16, 0, nfonts});
-    assert(fh != 0 && g.R32(nfonts) == 1 && G("AddFontMemResourceEx", {0, 16, 0, nfonts}) == 0);
-    assert(G("RemoveFontMemResourceEx", {fh}) == 1 && G("RemoveFontMemResourceEx", {0}) == 0);
+    g.ex.WriteU32(nfonts, 7);
+    assert(G("AddFontMemResourceEx", {fontblob, 16, 0, nfonts}) == 0 && g.R32(nfonts) == 0);
+    set_error0();
+    assert(G("AddFontMemResourceEx", {0, 16, 0, nfonts}) == 0 && g.LastError() == 87);
+    assert(G("RemoveFontMemResourceEx", {0x1234}) == 0);
     const uint64_t gs_sz = G("GetFontUnicodeRanges", {memdc4, 0});
     assert(gs_sz == 24);
     const uint64_t gs_buf = g.Alloc(gs_sz);
@@ -1033,6 +1037,122 @@ void TestGdiBitmapsAndDcs() {
     // Stock objects survive DeleteObject; so does the 1x1 monochrome bitmap every new DC starts with.
     assert(G("DeleteObject", {mono0}) == 1 && G("GetObjectType", {mono0}) == kBitmap);
     std::puts("[test_x64_user32_windows] gdi32 bitmaps, DIB sections, memory DCs, SelectObject, GetObject, blits, GetDIBits, SetDIBits, GetDeviceCaps, text state OK");
+}
+
+// gdi32 text on CoreText, the way AoMRT_s.exe uses it (0x14164cb10 loads each TTF of fonts.bar with AddFontMemResourceEx;
+// 0x1416db580 builds a LOGFONTW {-size, weight 400/700, DEFAULT_CHARSET, ANTIALIASED_QUALITY, face} for CreateFontIndirectW;
+// 0x1416dc390 asks GetGlyphOutlineW for GGO_GRAY8_BITMAP (GGO_BITMAP without anti-aliasing) with an identity MAT2, first for
+// the size and then into its buffer). Georgia.ttf is one of the fonts.bar faces and ships with macOS.
+void TestGdiText() {
+    std::FILE* fp = std::fopen("/System/Library/Fonts/Supplemental/Georgia.ttf", "rb");
+    if (!fp) { std::puts("[test_x64_user32_windows] Georgia.ttf missing: gdi32 text skipped"); return; }
+    std::vector<uint8_t> ttf;
+    for (int ch; (ch = std::fgetc(fp)) != EOF;) ttf.push_back(static_cast<uint8_t>(ch));
+    std::fclose(fp);
+    Guest g;
+    auto G = [&](const char* fn, std::initializer_list<uint64_t> args) { return g.Call("gdi32.dll", fn, args); };
+    auto set_error0 = [&] { g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0); };
+    constexpr uint32_t kGdiError = 0xFFFFFFFFu, GGO_METRICS = 0, GGO_BITMAP = 1, GGO_NATIVE = 2, GGO_GRAY8 = 6;
+
+    const uint64_t blob = g.ex.HeapAlloc(ttf.size(), false), nfonts = g.Alloc(4);
+    assert(blob && g.ex.WriteMem(blob, ttf.data(), ttf.size()));
+    set_error0();
+    assert(G("AddFontMemResourceEx", {blob, ttf.size(), 0, 0}) == 0 && g.LastError() == 87); // pcFonts is required
+    const uint64_t fh = G("AddFontMemResourceEx", {blob, ttf.size(), 0, nfonts});
+    assert(fh && g.R32(nfonts) == 1);
+    g.ex.HeapFree(blob); // GDI copied the font
+
+    const uint64_t lf = g.Alloc(92);
+    const int32_t height = -24, weight = 400;
+    g.ex.WriteMem(lf, &height, 4);
+    g.ex.WriteMem(lf + 16, &weight, 4);
+    const uint8_t charset = 1, quality = 4;
+    g.ex.WriteMem(lf + 23, &charset, 1);
+    g.ex.WriteMem(lf + 26, &quality, 1);
+    g.ex.WriteMem(lf + 28, u"Georgia", 16);
+    const uint64_t font = G("CreateFontIndirectW", {lf});
+    const uint64_t dc = G("CreateCompatibleDC", {0});
+    assert(font && dc && G("SelectObject", {dc, font}) != 0);
+    const uint64_t tm = g.Alloc(60);
+    assert(G("GetTextMetricsW", {dc, tm}) == 1);
+    const int32_t tm_height = g.I32(tm), tm_ascent = g.I32(tm + 4), tm_descent = g.I32(tm + 8);
+    assert(tm_height == tm_ascent + tm_descent && g.I32(tm + 12) == tm_height - 24 && g.I32(tm + 28) == 400);
+    const uint64_t face = g.Alloc(64);
+    assert(G("GetTextFaceW", {dc, 32, face}) == 8 && g.RW(face) == u"Georgia");
+
+    // GetGlyphOutlineW as 0x1416dc390 calls it: size first, then the bitmap.
+    const uint64_t mat = g.Alloc(16), gm = g.Alloc(20), gm2 = g.Alloc(20), widths = g.Alloc(4);
+    const uint16_t one = 1;
+    g.ex.WriteMem(mat + 2, &one, 2);  // eM11.value
+    g.ex.WriteMem(mat + 14, &one, 2); // eM22.value
+    const uint32_t size = static_cast<uint32_t>(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, gm, 0, 0, mat}));
+    const uint32_t bbx = g.R32(gm), bby = g.R32(gm + 4);
+    const int32_t org_x = g.I32(gm + 8), org_y = g.I32(gm + 12);
+    int16_t inc = 0;
+    g.ex.ReadMem(gm + 16, &inc, 2);
+    assert(size != kGdiError && size == ((bbx + 3) & ~3u) * bby && bbx > 8 && bby > 10 && org_y <= tm_ascent && org_x >= 0);
+    assert(G("GetCharWidth32W", {dc, 'H', 'H', widths}) == 1 && g.I32(widths) == inc);
+    const uint64_t buf = g.ex.HeapAlloc(size, true);
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, gm2, size, buf, mat}) == size);
+    std::vector<uint8_t> px(size);
+    g.ex.ReadMem(buf, px.data(), size);
+    assert(*std::max_element(px.begin(), px.end()) == 64);
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, gm2, size - 1, buf, mat}) == kGdiError);
+    // GGO_BITMAP: 1 bit per pixel, DWORD rows, same black box.
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_BITMAP, gm2, 0, 0, mat}) == (bbx + 31) / 32 * 4 * bby && g.R32(gm2) == bbx);
+    // A space has no bitmap (the caller marks the glyph empty when the size is 0); GGO_METRICS fills the metrics.
+    assert(G("GetGlyphOutlineW", {dc, ' ', GGO_GRAY8, gm2, 0, 0, mat}) == 0 && g.R32(gm2) == 1 && g.R32(gm2 + 4) == 1);
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_METRICS, gm2, 0, 0, mat}) == 1 && g.R32(gm2) == bbx);
+    // The A form takes an ANSI character: 'H' and 0xE9 (e acute in the Latin code pages) match the W answers.
+    assert(G("GetGlyphOutlineA", {dc, 'H', GGO_GRAY8, gm2, 0, 0, mat}) == size && g.R32(gm2 + 4) == bby);
+    const uint64_t eacute = G("GetGlyphOutlineW", {dc, 0xE9, GGO_GRAY8, gm, 0, 0, mat});
+    assert(eacute != kGdiError && G("GetGlyphOutlineA", {dc, 0xE9, GGO_GRAY8, gm2, 0, 0, mat}) == eacute && g.R32(gm2) == g.R32(gm));
+    // No GLYPHMETRICS or no MAT2: GDI_ERROR. Outlines are not produced (yet).
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, 0, 0, 0, mat}) == kGdiError);
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, gm2, 0, 0, 0}) == kGdiError);
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_NATIVE, gm2, 0, 0, mat}) == kGdiError);
+
+    // GetTextExtentPoint32W: the advances and the cell height.
+    const uint64_t sz = g.Alloc(8);
+    assert(G("GetTextExtentPoint32W", {dc, g.W(u"HH"), 2, sz}) == 1 && g.I32(sz) == 2 * inc && g.I32(sz + 4) == tm_height);
+
+    // ExtTextOutW into a 64 x 40 top-down 32-bit DIB: white background, black glyph with its ink where GetGlyphOutline put it.
+    const uint64_t bmi = g.Alloc(44), slot = g.Alloc(8);
+    const int32_t hdr[3] = {40, 64, -40};
+    g.ex.WriteMem(bmi, hdr, 12);
+    const uint16_t pb[2] = {1, 32};
+    g.ex.WriteMem(bmi + 12, pb, 4);
+    const uint64_t dib = G("CreateDIBSection", {dc, bmi, 0, slot, 0, 0});
+    const uint64_t bits = g.R64(slot);
+    assert(dib && bits && G("SelectObject", {dc, dib}) != 0);
+    const int32_t rc[4] = {0, 0, 64, 40};
+    const uint64_t rcp = g.Alloc(16);
+    g.ex.WriteMem(rcp, rc, 16);
+    G("SetBkColor", {dc, 0x00FFFFFFu});
+    G("SetTextColor", {dc, 0});
+    G("SetBkMode", {dc, 1}); // TRANSPARENT
+    assert(G("ExtTextOutW", {dc, 4, 4, 2, rcp, g.W(u"H"), 1, 0}) == 1);
+    std::vector<uint32_t> img(64 * 40);
+    g.ex.ReadMem(bits, img.data(), img.size() * 4);
+    int ink = 0, top = 40, left = 64;
+    for (int y = 0; y < 40; ++y)
+        for (int x = 0; x < 64; ++x)
+            if ((img[y * 64 + x] & 0xFFFFFF) != 0xFFFFFF) { ++ink; top = std::min(top, y); left = std::min(left, x); }
+    assert(ink > 20 && (img[39 * 64 + 63] & 0xFFFFFF) == 0xFFFFFF);
+    assert(top == 4 + tm_ascent - org_y && left == 4 + org_x); // TA_TOP: the baseline is tmAscent below y
+    // ETO_CLIPPED keeps the glyph inside the rectangle.
+    const int32_t clip[4] = {0, 0, 64, 40};
+    g.ex.WriteMem(rcp, clip, 16);
+    g.ex.WriteMem(rcp + 8, &clip[0], 4); // right = 0: nothing may be drawn
+    assert(G("ExtTextOutW", {dc, 30, 4, 4, rcp, g.W(u"H"), 1, 0}) == 1);
+    std::vector<uint32_t> img2(64 * 40);
+    g.ex.ReadMem(bits, img2.data(), img2.size() * 4);
+    assert(img2 == img);
+
+    assert(G("RemoveFontMemResourceEx", {fh}) == 1 && G("RemoveFontMemResourceEx", {fh}) == 0);
+    // The font already created keeps drawing after its resource is removed.
+    assert(G("GetGlyphOutlineW", {dc, 'H', GGO_GRAY8, gm2, 0, 0, mat}) != kGdiError);
+    std::puts("[test_x64_user32_windows] gdi32 AddFontMemResourceEx, CreateFontIndirectW, GetTextMetricsW, GetGlyphOutlineW/A (GRAY8, BITMAP, METRICS), ExtTextOutW glyphs OK");
 }
 
 // LoadIconW from the module's own resources, in a hand-built PE32+ image mapped in guest memory:
@@ -1194,6 +1314,7 @@ int main() {
     TestWindowEnumeration();
     TestGdiStockObjectsAndPalettes();
     TestGdiBitmapsAndDcs();
+    TestGdiText();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
 }
