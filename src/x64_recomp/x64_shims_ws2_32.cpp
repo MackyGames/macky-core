@@ -2,6 +2,8 @@
 
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
 
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -14,15 +16,19 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace macky {
 
@@ -171,6 +177,19 @@ struct State {
     std::map<uint32_t, uint64_t> inet_ntoa_buf;  // guest thread -> 16-byte buffer
     std::map<uint32_t, uint64_t> hostent_block;  // guest thread -> last HOSTENT / SERVENT block (freed on the next call)
     std::map<uint32_t, uint64_t> servent_block;
+    // Overlapped receives still waiting for a datagram (touched only with the execution token held: shims and the wait
+    // poller). WSABUF arrays are captured at the call, as Winsock does; the buffers must stay valid until completion.
+    struct PendingRecv {
+        uint64_t socket = 0;
+        std::vector<std::pair<uint64_t, uint32_t>> bufs; // (pointer, length)
+        uint64_t from = 0, fromlen = 0;
+        int wflags = 0;
+        bool want_from = false;
+        uint64_t ov = 0, event = 0;
+    };
+    std::vector<PendingRecv> pending;
+    // Result of each completed OVERLAPPED (Winsock error, flags) for WSAGetOverlappedResult.
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> ov_result;
 
     ~State() {
         for (auto& [h, s] : socks) ::close(s.fd);
@@ -403,6 +422,96 @@ bool DoRecv(Io io, uint64_t s, size_t cap, int wflags, std::vector<uint8_t>& out
     return true;
 }
 
+// ---- overlapped I/O ------------------------------------------------------------------------------------------------
+// OVERLAPPED (x64): Internal (NTSTATUS) at +0, InternalHigh (bytes) at +8, Offset/OffsetHigh at +16, hEvent at +24.
+constexpr uint64_t kStatusPending = 0x103;
+constexpr uint32_t kWsaIoPending = 997, kWsaIoIncomplete = 996, kWsaOperationAborted = 995;
+
+uint64_t NtStatusOfWsa(uint32_t wsa) {
+    switch (wsa) {
+        case 0: return 0;
+        case kWsaOperationAborted: return 0xC0000120; // STATUS_CANCELLED
+        case ws2::kWsaeMsgSize: return 0x80000005;    // STATUS_BUFFER_OVERFLOW
+        case ws2::kWsaeConnReset: return 0xC000020D;  // STATUS_CONNECTION_RESET
+        case ws2::kWsaeNetUnreach: return 0xC000023C; // STATUS_NETWORK_UNREACHABLE
+        case ws2::kWsaeHostUnreach: return 0xC000023D; // STATUS_HOST_UNREACHABLE
+        case ws2::kWsaeConnRefused: return 0xC0000236; // STATUS_CONNECTION_REFUSED
+        case ws2::kWsaeAcces: return 0xC0000022;      // STATUS_ACCESS_DENIED
+        default: return 0xC0000001;                   // STATUS_UNSUCCESSFUL
+    }
+}
+
+// Completes an OVERLAPPED: Internal / InternalHigh, the result for WSAGetOverlappedResult and hEvent signalled (the low
+// bit of hEvent only keeps the completion off an I/O completion port).
+void CompleteOverlapped(State& st, X64HybridExecutor& e, uint64_t ov, uint64_t event, uint32_t wsa, uint64_t bytes, uint32_t flags) {
+    e.WriteU64(ov, NtStatusOfWsa(wsa));
+    e.WriteU64(ov + 8, bytes);
+    st.ov_result[ov] = {wsa, flags};
+    if (event & ~1ull) X64SetEventHandleState(e, event & ~1ull, true);
+}
+
+// One non-blocking attempt at a pending receive. False: still nothing to read.
+bool TryRecv(State& st, X64HybridExecutor& e, const State::PendingRecv& p, uint32_t& wsa, size_t& got, uint32_t& out_flags) {
+    wsa = 0;
+    got = 0;
+    out_flags = 0;
+    int fd;
+    if (!st.Fd(p.socket, fd)) { wsa = kWsaOperationAborted; return true; }
+    size_t cap = 0;
+    for (auto& b : p.bufs) cap += b.second;
+    cap = std::min(cap, kMaxIo);
+    std::vector<uint8_t> data(cap ? cap : 1);
+    sockaddr_storage ss{};
+    iovec iov{data.data(), cap};
+    msghdr m{};
+    m.msg_name = &ss;
+    m.msg_namelen = sizeof(ss);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    const ssize_t n = ::recvmsg(fd, &m, HostMsgFlags(p.wflags) | MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return false;
+        wsa = ws2::ErrnoToWsa(errno);
+        return true;
+    }
+    got = static_cast<size_t>(n);
+    size_t off = 0;
+    for (auto& b : p.bufs) {
+        if (off >= got) break;
+        const size_t k = std::min<size_t>(b.second, got - off);
+        if (k) e.WriteMem(b.first, data.data() + off, k);
+        off += k;
+    }
+    if (p.want_from && p.from && m.msg_namelen > 0) {
+        if (ss.ss_len == 0) ss.ss_len = static_cast<uint8_t>(m.msg_namelen);
+        WriteSockaddr(e, p.from, p.fromlen, ss);
+    }
+    if (m.msg_flags & MSG_TRUNC) { wsa = ws2::kWsaeMsgSize; out_flags = 0x8000; } // MSG_PARTIAL
+    return true;
+}
+
+// The wait poller: completes every pending receive that has a datagram (or an error) now.
+void PumpPending(State& st, X64HybridExecutor& e) {
+    for (size_t i = 0; i < st.pending.size();) {
+        uint32_t wsa, flags;
+        size_t got;
+        if (!TryRecv(st, e, st.pending[i], wsa, got, flags)) { ++i; continue; }
+        const auto p = std::move(st.pending[i]);
+        st.pending.erase(st.pending.begin() + static_cast<std::ptrdiff_t>(i));
+        CompleteOverlapped(st, e, p.ov, p.event, wsa, got, flags);
+    }
+}
+
+// closesocket / WSACleanup: the socket's pending receives end with WSA_OPERATION_ABORTED (all of them when socket == 0).
+void AbortPending(State& st, X64HybridExecutor& e, uint64_t socket) {
+    for (size_t i = 0; i < st.pending.size();) {
+        if (socket && st.pending[i].socket != socket) { ++i; continue; }
+        const auto p = std::move(st.pending[i]);
+        st.pending.erase(st.pending.begin() + static_cast<std::ptrdiff_t>(i));
+        CompleteOverlapped(st, e, p.ov, p.event, kWsaOperationAborted, 0, 0);
+    }
+}
+
 bool InterfaceAddresses(std::vector<std::vector<uint8_t>>& out) {
     ifaddrs* ifa = nullptr;
     if (::getifaddrs(&ifa) != 0) return false;
@@ -528,7 +637,10 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
     reg("WSACleanup", 116, [st](X64CpuState& cpu, X64HybridExecutor& e) {
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->startups == 0) return Fail(cpu, e, ws2::kWsaeNotInitialised);
-        if (--st->startups == 0) st->CloseAll();
+        if (--st->startups == 0) {
+            st->CloseAll();
+            AbortPending(*st, e, 0);
+        }
         return Ok(cpu, e);
     });
     reg("WSAGetLastError", 111, [](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -626,6 +738,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             fd = it->second.fd;
             st->socks.erase(it);
         }
+        AbortPending(*st, e, e.Arg(0));
         if (::close(fd) != 0) return FailErrno(cpu, e);
         return Ok(cpu, e);
     });
@@ -727,47 +840,148 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         if (!d.empty() && !e.WriteMem(e.Arg(1), d.data(), d.size())) return Fail(cpu, e, ws2::kWsaeFault);
         return Ok(cpu, e, static_cast<int32_t>(d.size()));
     });
-    // int WSASend(SOCKET, LPWSABUF, DWORD count, LPDWORD sent, DWORD flags, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE)
-    reg("WSASend", 0, [st](X64CpuState& cpu, X64HybridExecutor& e) {
+    // Overlapped WSASend / WSASendTo / WSARecv / WSARecvFrom (an OVERLAPPED, no completion routine): as Winsock, hEvent is
+    // reset at the call. A send is done at once (a datagram never waits for the peer): 0, with the OVERLAPPED completed
+    // and hEvent signalled. A receive with a datagram ready completes the same way; otherwise SOCKET_ERROR +
+    // WSA_IO_PENDING, Internal = STATUS_PENDING, and the wait poller completes it when the datagram arrives (the guest
+    // waits on hEvent and collects it with WSAGetOverlappedResult). Completion routines (alertable APCs) are not
+    // implemented: refused with WSAEOPNOTSUPP and logged.
+    auto no_routine = [](X64CpuState& cpu, X64HybridExecutor& e, const char* fn, uint64_t routine) {
+        if (!routine) return false;
+        std::fprintf(stderr, "[ws2_32] %s with a completion routine is not implemented\n", fn);
+        Fail(cpu, e, ws2::kWsaeOpNotSupp);
+        return true;
+    };
+    auto send_common = [st, no_routine](X64CpuState& cpu, X64HybridExecutor& e, const char* fn, uint64_t to, int tolen, uint64_t ov, uint64_t routine) {
+        if (no_routine(cpu, e, fn, routine)) return true;
         std::vector<uint8_t> d;
         if (!GatherBufs(e, e.Arg(1), static_cast<uint32_t>(e.Arg(2)), d)) return Fail(cpu, e, ws2::kWsaeFault);
+        uint64_t event = 0;
+        if (ov) {
+            e.ReadU64(ov + 24, event);
+            if (event & ~1ull) X64SetEventHandleState(e, event & ~1ull, false);
+        }
         int64_t sent = 0;
-        if (!DoSend({*st, cpu, e}, e.Arg(0), d, I32(e.Arg(4)), 0, 0, sent)) { RetInt(cpu, kSocketError); return true; }
+        bool ok = DoSend({*st, cpu, e}, e.Arg(0), d, I32(e.Arg(4)), to, tolen, sent);
+        if (!ok && ov) { // the socket is in non-blocking mode and its buffer is full: Winsock would pend; wait for room
+            uint32_t err = 0;
+            e.ReadU32(e.Teb() + kTebLastError, err);
+            int fd;
+            if (err == ws2::kWsaeWouldBlock && st->Fd(e.Arg(0), fd)) {
+                pollfd pf{fd, POLLOUT, 0};
+                ::poll(&pf, 1, 1000);
+                ok = DoSend({*st, cpu, e}, e.Arg(0), d, I32(e.Arg(4)), to, tolen, sent);
+            }
+        }
+        if (!ok) { RetInt(cpu, kSocketError); return true; }
         if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(sent));
+        if (ov) CompleteOverlapped(*st, e, ov, event, 0, static_cast<uint64_t>(sent), 0);
         return Ok(cpu, e);
+    };
+    auto recv_common = [st, no_routine](X64CpuState& cpu, X64HybridExecutor& e, const char* fn, bool want_from, uint64_t from, uint64_t fromlen,
+                                         uint64_t ov, uint64_t routine) {
+        if (no_routine(cpu, e, fn, routine)) return true;
+        const uint32_t count = static_cast<uint32_t>(e.Arg(2));
+        uint32_t flags = 0;
+        if (e.Arg(4)) e.ReadU32(e.Arg(4), flags);
+        if (!ov) {
+            std::vector<uint8_t> d;
+            if (!DoRecv({*st, cpu, e}, e.Arg(0), BufsCapacity(e, e.Arg(1), count), static_cast<int>(flags), d, from, fromlen, want_from)) { RetInt(cpu, kSocketError); return true; }
+            ScatterBufs(e, e.Arg(1), count, d.data(), d.size());
+            if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(d.size()));
+            if (e.Arg(4)) e.WriteU32(e.Arg(4), 0);
+            return Ok(cpu, e);
+        }
+        int fd;
+        if (!st->Fd(e.Arg(0), fd)) return Fail(cpu, e, ws2::kWsaeNotSock);
+        if (!e.Arg(1) || count == 0 || count > 1024) return Fail(cpu, e, ws2::kWsaeFault);
+        State::PendingRecv p;
+        p.socket = e.Arg(0);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t len = 0;
+            uint64_t ptr = 0;
+            if (!e.ReadU32(e.Arg(1) + i * 16, len) || !e.ReadU64(e.Arg(1) + i * 16 + 8, ptr)) return Fail(cpu, e, ws2::kWsaeFault);
+            p.bufs.emplace_back(ptr, len);
+        }
+        p.from = from;
+        p.fromlen = fromlen;
+        p.wflags = static_cast<int>(flags);
+        p.want_from = want_from;
+        p.ov = ov;
+        e.ReadU64(ov + 24, p.event);
+        if (p.event & ~1ull) X64SetEventHandleState(e, p.event & ~1ull, false);
+        uint32_t wsa, out_flags;
+        size_t got;
+        if (TryRecv(*st, e, p, wsa, got, out_flags)) {
+            CompleteOverlapped(*st, e, ov, p.event, wsa, got, out_flags);
+            if (wsa) return Fail(cpu, e, wsa);
+            if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(got));
+            if (e.Arg(4)) e.WriteU32(e.Arg(4), out_flags);
+            return Ok(cpu, e);
+        }
+        e.WriteU64(ov, kStatusPending);
+        e.WriteU64(ov + 8, 0);
+        st->ov_result.erase(ov);
+        st->pending.push_back(std::move(p));
+        return Fail(cpu, e, kWsaIoPending);
+    };
+    // int WSASend(SOCKET, LPWSABUF, DWORD count, LPDWORD sent, DWORD flags, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE)
+    reg("WSASend", 0, [send_common](X64CpuState& cpu, X64HybridExecutor& e) {
+        return send_common(cpu, e, "WSASend", 0, 0, e.Arg(5), e.Arg(6));
     });
     // int WSASendTo(SOCKET, LPWSABUF, DWORD count, LPDWORD sent, DWORD flags, const sockaddr* to, int tolen, ov, cr)
-    reg("WSASendTo", 0, [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        std::vector<uint8_t> d;
-        if (!GatherBufs(e, e.Arg(1), static_cast<uint32_t>(e.Arg(2)), d)) return Fail(cpu, e, ws2::kWsaeFault);
-        int64_t sent = 0;
-        if (!DoSend({*st, cpu, e}, e.Arg(0), d, I32(e.Arg(4)), e.Arg(5), I32(e.Arg(6)), sent)) { RetInt(cpu, kSocketError); return true; }
-        if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(sent));
-        return Ok(cpu, e);
+    reg("WSASendTo", 0, [send_common](X64CpuState& cpu, X64HybridExecutor& e) {
+        return send_common(cpu, e, "WSASendTo", e.Arg(5), I32(e.Arg(6)), e.Arg(7), e.Arg(8));
     });
     // int WSARecv(SOCKET, LPWSABUF, DWORD count, LPDWORD received, LPDWORD flags (in/out), ov, cr)
-    reg("WSARecv", 0, [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        const uint32_t count = static_cast<uint32_t>(e.Arg(2));
-        uint32_t flags = 0;
-        if (e.Arg(4)) e.ReadU32(e.Arg(4), flags);
-        std::vector<uint8_t> d;
-        if (!DoRecv({*st, cpu, e}, e.Arg(0), BufsCapacity(e, e.Arg(1), count), static_cast<int>(flags), d, 0, 0, false)) { RetInt(cpu, kSocketError); return true; }
-        ScatterBufs(e, e.Arg(1), count, d.data(), d.size());
-        if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(d.size()));
-        if (e.Arg(4)) e.WriteU32(e.Arg(4), 0);
-        return Ok(cpu, e);
+    reg("WSARecv", 0, [recv_common](X64CpuState& cpu, X64HybridExecutor& e) {
+        return recv_common(cpu, e, "WSARecv", false, 0, 0, e.Arg(5), e.Arg(6));
     });
     // int WSARecvFrom(SOCKET, LPWSABUF, DWORD count, LPDWORD received, LPDWORD flags, sockaddr* from, LPINT fromlen, ov, cr)
-    reg("WSARecvFrom", 0, [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        const uint32_t count = static_cast<uint32_t>(e.Arg(2));
-        uint32_t flags = 0;
-        if (e.Arg(4)) e.ReadU32(e.Arg(4), flags);
-        std::vector<uint8_t> d;
-        if (!DoRecv({*st, cpu, e}, e.Arg(0), BufsCapacity(e, e.Arg(1), count), static_cast<int>(flags), d, e.Arg(5), e.Arg(6), true)) { RetInt(cpu, kSocketError); return true; }
-        ScatterBufs(e, e.Arg(1), count, d.data(), d.size());
-        if (e.Arg(3)) e.WriteU32(e.Arg(3), static_cast<uint32_t>(d.size()));
-        if (e.Arg(4)) e.WriteU32(e.Arg(4), 0);
-        return Ok(cpu, e);
+    reg("WSARecvFrom", 0, [recv_common](X64CpuState& cpu, X64HybridExecutor& e) {
+        return recv_common(cpu, e, "WSARecvFrom", true, e.Arg(5), e.Arg(6), e.Arg(7), e.Arg(8));
+    });
+    // BOOL WSAGetOverlappedResult(SOCKET, LPWSAOVERLAPPED, LPDWORD transferred, BOOL fWait, LPDWORD flags)
+    reg("WSAGetOverlappedResult", 0, [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t ov = e.Arg(1);
+        int fd;
+        if (!st->Fd(e.Arg(0), fd)) { SetErr(e, ws2::kWsaeNotSock); RetInt(cpu, 0); return true; }
+        uint64_t internal = 0;
+        if (!ov || !e.ReadU64(ov, internal)) { SetErr(e, ws2::kWsaeFault); RetInt(cpu, 0); return true; }
+        if (internal == kStatusPending) {
+            if (static_cast<uint32_t>(e.Arg(3)) == 0) { SetErr(e, kWsaIoIncomplete); RetInt(cpu, 0); return true; }
+            // The network completes it, not another guest thread: wait in 10 ms slices (other threads run meanwhile) with
+            // a real poll on the socket between them, so the only thread waiting is not taken for a deadlock.
+            State* sp = st.get();
+            for (;;) {
+                const auto r = e.BlockCurrentThread([sp, &e, ov] {
+                    PumpPending(*sp, e);
+                    uint64_t v = kStatusPending;
+                    e.ReadU64(ov, v);
+                    return v != kStatusPending;
+                }, false, 10000, "WSAGetOverlappedResult");
+                if (r == X64HybridExecutor::WaitResult::Ready) break;
+                if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
+                pollfd pf{fd, POLLIN, 0};
+                ::poll(&pf, 1, 10);
+            }
+            e.ReadU64(ov, internal);
+        }
+        uint64_t bytes = 0;
+        e.ReadU64(ov + 8, bytes);
+        uint32_t wsa = 0, flags = 0;
+        if (auto it = st->ov_result.find(ov); it != st->ov_result.end()) { wsa = it->second.first; flags = it->second.second; }
+        else if (internal != 0) wsa = ws2::kWsaeInval; // an OVERLAPPED no Winsock call completed
+        if (e.Arg(2)) e.WriteU32(e.Arg(2), static_cast<uint32_t>(bytes));
+        if (e.Arg(4)) e.WriteU32(e.Arg(4), flags);
+        if (wsa) { SetErr(e, wsa); RetInt(cpu, 0); return true; }
+        RetInt(cpu, 1);
+        return true;
+    });
+    // Weak: the hook registry outlives the executor, the sockets must not.
+    X64AddWaitPoller(ex, [weak = std::weak_ptr<State>(st)](X64HybridExecutor& e) {
+        const auto sp = weak.lock();
+        if (sp && !sp->pending.empty()) PumpPending(*sp, e);
     });
 
     // ---- options ----------------------------------------------------------------------------------------------------
@@ -1122,7 +1336,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         e.WriteU64(ov + 8, 0);   // InternalHigh
         uint64_t event = 0;
         e.ReadU64(ov + 24, event);
-        if (event) e.CallGuest(e.AddImportTrampoline("kernel32.dll", "SetEvent"), {event});
+        if (event & ~1ull) X64SetEventHandleState(e, event & ~1ull, true);
         if (routine) e.CallGuest(routine, {status, 0, ov});
         SetErr(e, 997);
         RetInt(cpu, 997); // WSA_IO_PENDING

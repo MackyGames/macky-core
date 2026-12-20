@@ -11,6 +11,8 @@
 #include <netinet/in.h>
 
 #include <cassert>
+#include <thread>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -205,6 +207,76 @@ int main() {
         g.ex->WriteU32(kLen + 16, 16);
         assert(g.I("WSARecvFrom", {rx, kWsabuf, 1, kLen, kLen + 8, kB, kLen + 16, 0, 0}) == 0 && g.R32(kLen) == 5);
         assert(g.ex->ReadCString(kBuf2, 5) == "hello");
+        // Overlapped WSARecvFrom / WSASendTo with events, as PlayFab Party (PartyWin rva 0x1be01e / 0x1c18b1 / 0x1baaff).
+        {
+            auto k32 = [&](const char* fn, std::initializer_list<uint64_t> a) { return g.ex->CallGuest(g.ex->AddImportTrampoline("kernel32.dll", fn), a); };
+            const uint64_t rov = kBuf + 0x400, tov = kBuf + 0x440, rdata = kBuf + 0x500, rbuf = kBuf + 0x480, from = kBuf + 0x600;
+            const uint64_t rev = k32("CreateEventW", {0, 1, 1, 0}), tev = k32("CreateEventW", {0, 1, 0, 0}); // receive event starts signalled
+            assert(rev && tev);
+            uint8_t zov[32] = {};
+            auto land = [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }; // loopback delivery is not instantaneous
+            auto arm = [&](uint64_t ov, uint64_t ev) { g.ex->WriteMem(ov, zov, 32); g.ex->WriteU64(ov + 24, ev); };
+            auto recv_ov = [&](uint32_t cap) {
+                g.ex->WriteU32(rbuf, cap); g.ex->WriteU64(rbuf + 8, rdata);
+                g.ex->WriteU32(kLen + 8, 0);
+                g.ex->WriteU32(kLen + 16, 16);
+                arm(rov, rev);
+                return g.I("WSARecvFrom", {rx, rbuf, 1, kLen, kLen + 8, from, kLen + 16, rov, 0});
+            };
+            uint64_t internal = 0;
+            // Nothing queued: pending, the event is reset, a non-waiting WSAGetOverlappedResult says WSA_IO_INCOMPLETE.
+            assert(recv_ov(64) == -1 && g.Err() == 997);
+            g.ex->ReadU64(rov, internal);
+            assert(internal == 0x103);
+            assert(static_cast<uint32_t>(k32("WaitForSingleObject", {rev, 0})) == 0x102);
+            assert(g.I("WSAGetOverlappedResult", {rx, rov, kLen + 24, 0, kLen + 28}) == 0 && g.Err() == 996);
+            // An overlapped send completes at once and signals its event.
+            g.ex->WriteMem(kBuf, "overlapped!", 11);
+            g.ex->WriteU32(kWsabuf, 11); g.ex->WriteU64(kWsabuf + 8, kBuf);
+            arm(tov, tev);
+            assert(g.I("WSASendTo", {tx, kWsabuf, 1, kLen, 0, kA, 16, tov, 0}) == 0 && g.R32(kLen) == 11);
+            assert(static_cast<uint32_t>(k32("WaitForSingleObject", {tev, 0})) == 0);
+            assert(g.I("WSAGetOverlappedResult", {tx, tov, kLen + 24, 0, kLen + 28}) == 1 && g.R32(kLen + 24) == 11);
+            land();
+            // The datagram arrives: a wait on the receive event completes the pending receive.
+            assert(static_cast<uint32_t>(k32("WaitForSingleObject", {rev, 1000})) == 0);
+            g.ex->ReadU64(rov, internal);
+            assert(internal == 0);
+            assert(g.I("WSAGetOverlappedResult", {rx, rov, kLen + 24, 0, kLen + 28}) == 1 && g.R32(kLen + 24) == 11 && g.R32(kLen + 28) == 0);
+            assert(g.ex->ReadCString(rdata, 11) == "overlapped!" && g.R32(kLen + 16) == 16 && g.PortOf(from) != 0);
+            // A datagram already queued: the receive completes at the call (0, counts written, event signalled).
+            arm(tov, tev);
+            assert(g.I("WSASendTo", {tx, kWsabuf, 1, kLen, 0, kA, 16, tov, 0}) == 0);
+            land();
+            assert(recv_ov(64) == 0 && g.R32(kLen) == 11);
+            assert(static_cast<uint32_t>(k32("WaitForSingleObject", {rev, 0})) == 0);
+            // Too small a buffer: WSAEMSGSIZE with the bytes that fit and MSG_PARTIAL.
+            arm(tov, tev);
+            assert(g.I("WSASendTo", {tx, kWsabuf, 1, kLen, 0, kA, 16, tov, 0}) == 0);
+            land();
+            assert(recv_ov(4) == -1 && g.Err() == w::kWsaeMsgSize);
+            assert(g.I("WSAGetOverlappedResult", {rx, rov, kLen + 24, 0, kLen + 28}) == 0 && g.Err() == w::kWsaeMsgSize);
+            assert(g.R32(kLen + 24) == 4 && g.R32(kLen + 28) == 0x8000);
+            // A waiting WSAGetOverlappedResult completes the receive itself.
+            assert(recv_ov(64) == -1 && g.Err() == 997);
+            arm(tov, tev);
+            assert(g.I("WSASendTo", {tx, kWsabuf, 1, kLen, 0, kA, 16, tov, 0}) == 0);
+            assert(g.I("WSAGetOverlappedResult", {rx, rov, kLen + 24, 1, kLen + 28}) == 1 && g.R32(kLen + 24) == 11);
+            // Completion routines are refused.
+            assert(g.I("WSARecvFrom", {rx, rbuf, 1, kLen, kLen + 8, from, kLen + 16, rov, 0x1234}) == -1 && g.Err() == w::kWsaeOpNotSupp);
+            // closesocket aborts a pending receive: STATUS_CANCELLED and the event signalled.
+            const uint64_t tmp = g.C("socket", {2, 2, 17});
+            g.SetIn(kB, 0, "127.0.0.1");
+            assert(g.I("bind", {tmp, kB, 16}) == 0);
+            g.ex->WriteU32(rbuf, 64); g.ex->WriteU64(rbuf + 8, rdata);
+            arm(rov, rev);
+            assert(g.I("WSARecvFrom", {tmp, rbuf, 1, kLen, kLen + 8, from, kLen + 16, rov, 0}) == -1 && g.Err() == 997);
+            assert(g.I("closesocket", {tmp}) == 0);
+            g.ex->ReadU64(rov, internal);
+            assert(internal == 0xC0000120 && static_cast<uint32_t>(k32("WaitForSingleObject", {rev, 0})) == 0);
+            k32("CloseHandle", {rev});
+            k32("CloseHandle", {tev});
+        }
         // Non-blocking read of an empty socket: WSAEWOULDBLOCK.
         g.ex->WriteU32(kLen, 1);
         assert(g.I("#10", {rx, 0x8004667E, kLen}) == 0);

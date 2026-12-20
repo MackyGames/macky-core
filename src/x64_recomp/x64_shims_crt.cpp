@@ -2183,12 +2183,28 @@ bool SatisfyWait(State::KObject& o, uint32_t tid) {
 // (X64HybridExecutor::BlockCurrentThread: the token goes to another thread, and the condition is checked again, in
 // creation order, whenever the scheduler considers this thread). `status` gets STATUS_WAIT_0 + i,
 // STATUS_ABANDONED_WAIT_0 (0x80) + i or STATUS_TIMEOUT (0x102), which match WAIT_OBJECT_0 / WAIT_ABANDONED / WAIT_TIMEOUT.
+// Per-executor hooks for other shim modules (X64AddWaitPoller / X64SetEventHandleState).
+struct WaitHooks {
+    std::weak_ptr<State> state;
+    std::vector<std::function<void(X64HybridExecutor&)>> pollers;
+};
+std::mutex g_wait_hooks_mu;
+std::unordered_map<const X64HybridExecutor*, std::shared_ptr<WaitHooks>> g_wait_hooks;
+std::shared_ptr<WaitHooks> WaitHooksOf(const X64HybridExecutor& e) {
+    std::lock_guard<std::mutex> lk(g_wait_hooks_mu);
+    auto it = g_wait_hooks.find(&e);
+    return it == g_wait_hooks.end() ? nullptr : it->second;
+}
+
 X64HybridExecutor::WaitResult WaitObjects(X64HybridExecutor& e, const std::vector<std::shared_ptr<State::KObject>>& objs,
                                           bool wait_all, bool infinite, uint64_t micros, const std::string& what,
                                           uint32_t& status) {
     const uint32_t tid = e.CurrentThreadId(); // captured: the scheduler may evaluate `ready` from another host thread
     status = 0x102;
-    auto ready = [&objs, wait_all, tid, &status]() -> bool {
+    const auto hooks = WaitHooksOf(e);
+    auto ready = [&objs, wait_all, tid, &status, &hooks, &e]() -> bool {
+        if (hooks)
+            for (auto& poll : hooks->pollers) poll(e);
         if (wait_all) {
             for (const auto& o : objs)
                 if (!o || !IsSignaledFor(*o, tid)) return false;
@@ -2772,8 +2788,29 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
 
 } // namespace
 
+// Pollers must not own the state they poll (capture it weakly): the registry entry outlives the executor.
+void X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll) {
+    if (auto hooks = WaitHooksOf(ex)) hooks->pollers.push_back(std::move(poll)); // registration time: no wait is running
+}
+
+bool X64SetEventHandleState(X64HybridExecutor& ex, uint64_t handle, bool signaled) {
+    const auto hooks = WaitHooksOf(ex);
+    const auto st = hooks ? hooks->state.lock() : nullptr;
+    if (!st) return false;
+    auto it = st->handles.find(handle);
+    if (it == st->handles.end() || it->second->kind != State::KObject::Event) return false;
+    it->second->signaled = signaled;
+    return true;
+}
+
 void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimConfig& config) {
     auto st = std::make_shared<State>();
+    {
+        auto hooks = std::make_shared<WaitHooks>();
+        hooks->state = st;
+        std::lock_guard<std::mutex> lk(g_wait_hooks_mu);
+        g_wait_hooks[&ex] = hooks;
+    }
     st->cfg = config;
     st->paths.prefixes = config.path_map;
     st->writable = config.writable_prefixes;
