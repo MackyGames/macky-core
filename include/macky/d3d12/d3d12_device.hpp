@@ -875,6 +875,15 @@ private:
     void Pending(const std::string& what);   // logged once per text
     void WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                   D3D12GpuDescriptor* entry);
+    // Texture a view of `resource` binds (format UNKNOWN = the resource's; zero counts = the rest):
+    // the texture itself when the view covers it as it is, a gpu::GpuDevice::GetTextureView view
+    // otherwise. nullptr (with a pending line naming `what`) when the core refuses the view.
+    gpu::GpuTexture* ViewOf(D3D12Resource* resource, DXGI_FORMAT format, gpu::GpuTextureType type,
+                            uint32_t base_level, uint32_t levels, uint32_t first_slice, uint32_t slices,
+                            const char* what);
+    // Typed buffer SRV / UAV entry (texture buffer, IRDescriptorTableSetBufferView).
+    void WriteTypedBufferView(gpu::GpuBuffer* buffer, DXGI_FORMAT format, uint64_t first, uint32_t count,
+                              D3D12GpuDescriptor* entry, const char* what);
     // Texture description of a D3D12 texture desc (TYPELESS, 1D as 2D, MSAA). False with `why`.
     bool TextureDescFor(const D3D12_RESOURCE_DESC& desc, gpu::GpuTextureDesc* out, const char** why) const;
     std::unique_ptr<gpu::GpuDevice> gpu_;

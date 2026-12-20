@@ -856,6 +856,19 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME d3d12_resources COMMAND test_d3d12_resources)
 
+    add_executable(test_d3d12_views
+        tests/test_d3d12_views.cpp
+    )
+
+    target_link_libraries(test_d3d12_views
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_d3d12_views PRIVATE -UNDEBUG)
+
+    add_test(NAME d3d12_views COMMAND test_d3d12_views)
+
     add_executable(test_d3d12_uav_clear tests/test_d3d12_uav_clear.cpp)
     target_link_libraries(test_d3d12_uav_clear PRIVATE macky_core)
     target_compile_options(test_d3d12_uav_clear PRIVATE -UNDEBUG)
@@ -1416,7 +1429,7 @@ endif()
 # cache folder with every other unbundled process (VIvid gives its tools their own identifier;
 # docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
-foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
+foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_views test_d3d12_msc test_x64_d3d12_bridge
                     test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot
                     macky_prep_bench test_prep_dxil)
     if(TARGET ${_macky_tool})

@@ -1021,6 +1021,10 @@ ChLayout StorageLayout(GpuFormat f) {
         case GpuFormat::R8Unorm: return Layout(K::kUnorm, 1, 8);
         case GpuFormat::RG8Unorm: return Layout(K::kUnorm, 2, 8);
         case GpuFormat::RGBA16Unorm: return Layout(K::kUnorm, 4, 16);
+        case GpuFormat::RG16Unorm: return Layout(K::kUnorm, 2, 16);
+        case GpuFormat::RGBA32Uint: return Layout(K::kUint, 4, 32);
+        case GpuFormat::RG32Uint: return Layout(K::kUint, 2, 32);
+        case GpuFormat::RGBA8Snorm: return Layout(K::kSnorm, 4, 8);
         default: return {};   // sRGB, depth, block-compressed, shared exponent: not UAV formats
     }
 }
@@ -2285,6 +2289,8 @@ bool D3D12Device::TextureDescFor(const D3D12_RESOURCE_DESC& desc, GpuTextureDesc
     GpuTextureDesc td;
     const bool ds = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     td.format = dxgi::ToGpuResourceFormat(desc.Format, ds, &td.srgb_view);
+    // A TYPELESS resource is viewed in the formats of its family (D3D12 casting rules).
+    td.format_views = dxgi::IsTypeless(desc.Format) && !ds;
     if (td.format == GpuFormat::Invalid) {
         *why = "format without a Metal equivalent";
         return false;
@@ -2589,7 +2595,8 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
         const bool raw = desc->BufferFlags() & D3D12_BUFFER_SRV_FLAG_RAW;
         const uint32_t stride = raw ? 4u : desc->BufferStride();
         if (!stride) {
-            Pending("CreateShaderResourceView: typed buffer views (texture buffer) not implemented");
+            WriteTypedBufferView(b, desc->Format, desc->BufferFirstElement(), desc->BufferNumElements(), e,
+                                 "CreateShaderResourceView");
             return;
         }
         const uint64_t first = desc->BufferFirstElement() * stride;
@@ -2602,26 +2609,123 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
         e->metadata = bytes & 0xFFFFFFFFu;   // IRDescriptorTableGetBufferMetadata, untyped
         return;
     }
-    const GpuTexture* t = resource->Texture();
+    GpuTexture* t = resource->Texture();
     if (!t) return;
-    bool srgb = false;
     float min_lod = 0.0f;
+    const GpuTexture* view = t;
     if (desc) {
         if (desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             Pending("CreateShaderResourceView: component swizzle not implemented (identity used)");
-        const uint32_t mips = desc->MipLevels();
-        if (desc->MostDetailedMip() != 0 || (mips != 0xFFFFFFFFu && mips != 0 && mips < t->desc.mip_levels))
-            Pending("CreateShaderResourceView: mip subset not implemented (whole chain bound)");
-        if (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) std::memcpy(&min_lod, &desc->u[3], 4);
-        const GpuFormat vf = desc->Format == dxgi::DXGI_FORMAT_UNKNOWN ? t->desc.format : dxgi::ToGpuFormat(desc->Format);
-        if (vf != t->desc.format) {
-            srgb = t->srgb_resource_id != 0;
-            if (!srgb) Pending("CreateShaderResourceView: format reinterpretation not implemented (resource format used)");
+        // Union layouts (d3d12.h): Texture2D {MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp},
+        // Texture2DArray {MostDetailedMip, MipLevels, FirstArraySlice, ArraySize, PlaneSlice, MinLODClamp},
+        // Texture3D / TextureCube {MostDetailedMip, MipLevels, ResourceMinLODClamp}.
+        GpuTextureType type = t->desc.type;
+        uint32_t first_slice = 0, slices = 0, clamp_word = 0xFFu;
+        switch (desc->ViewDimension) {
+            case D3D12_SRV_DIMENSION_TEXTURE1D:
+            case D3D12_SRV_DIMENSION_TEXTURE2D:
+                type = GpuTextureType::Tex2D;
+                slices = 1;
+                clamp_word = desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? 3 : 2;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+                type = GpuTextureType::Tex2DArray;
+                first_slice = desc->u[2];
+                slices = desc->u[3];
+                clamp_word = desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ? 5 : 4;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE3D:
+                type = GpuTextureType::Tex3D;
+                clamp_word = 2;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURECUBE:
+                type = GpuTextureType::Cube;
+                slices = 6;
+                clamp_word = 2;
+                break;
+            default:   // MS and cube arrays: the resource as it is
+                break;
         }
+        const bool has_mips = clamp_word != 0xFFu;
+        const uint32_t most = has_mips ? desc->MostDetailedMip() : 0;
+        const uint32_t levels = has_mips && desc->MipLevels() != 0xFFFFFFFFu ? desc->MipLevels() : 0;
+        if (has_mips) {
+            // The clamp is absolute (resource levels); the converted shader applies it in the view's.
+            std::memcpy(&min_lod, &desc->u[clamp_word], 4);
+            min_lod = std::max(0.0f, min_lod - static_cast<float>(most));
+        }
+        view = ViewOf(resource, desc->Format, type, most, levels, first_slice, slices, "CreateShaderResourceView");
+        if (!view) view = t;
     }
     // IRDescriptorTableSetTexture(entry, texture, minLODClamp, 0).
-    e->texture_view_id = srgb ? t->srgb_resource_id : t->resource_id;
+    e->texture_view_id = view->resource_id;
     e->metadata = FloatBits(min_lod);
+}
+
+GpuTexture* D3D12Device::ViewOf(D3D12Resource* resource, DXGI_FORMAT format, GpuTextureType type, uint32_t base_level,
+                                uint32_t levels, uint32_t first_slice, uint32_t slices, const char* what) {
+    GpuTexture* t = resource->Texture();
+    const GpuFormat tf = t->desc.format;
+    GpuFormat vf = tf;
+    // Depth resources: their SRVs (R32_FLOAT, R24_UNORM_X8, ...) read the depth texture itself.
+    if (format != dxgi::DXGI_FORMAT_UNKNOWN && tf != GpuFormat::D32Float && tf != GpuFormat::D32Float_S8) {
+        vf = dxgi::ToGpuFormat(format);
+        if (vf == GpuFormat::Invalid) {
+            Pending(std::string(what) + ": view format " + std::to_string(format) +
+                    " has no core equivalent (resource format used)");
+            vf = tf;
+        }
+    }
+    // Whole resource in its own type and format: the texture itself.
+    const uint32_t mips = std::max(1u, t->desc.mip_levels);
+    const uint32_t all_slices = t->desc.type == GpuTextureType::Tex2DArray ? std::max(1u, t->desc.depth)
+                                : t->desc.type == GpuTextureType::Cube   ? 6u
+                                                                         : 1u;
+    const bool whole = type == t->desc.type && base_level == 0 && (levels == 0 || levels >= mips) &&
+                       first_slice == 0 && (slices == 0 || slices >= all_slices);
+    if (whole && vf == tf) return t;
+    GpuTextureViewDesc v;
+    v.format = vf;
+    v.type = type;
+    v.base_level = base_level;
+    v.level_count = levels;
+    v.base_slice = first_slice;
+    v.slice_count = slices;
+    GpuTexture* view = gpu_->GetTextureView(t, v);
+    if (!view)
+        Pending(std::string(what) + ": view refused (resource format " + std::to_string(resource->GetDesc().Format) +
+                ", view format " + std::to_string(format) + ", type " + std::to_string(static_cast<int>(type)) +
+                ", mips " + std::to_string(base_level) + "+" + std::to_string(levels) + ", slices " +
+                std::to_string(first_slice) + "+" + std::to_string(slices) + "): resource bound");
+    return view;
+}
+
+void D3D12Device::WriteTypedBufferView(GpuBuffer* b, DXGI_FORMAT format, uint64_t first, uint32_t count,
+                                       D3D12GpuDescriptor* e, const char* what) {
+    const GpuFormat f = dxgi::ToGpuFormat(format);
+    const uint32_t bytes = dxgi::DxgiPlane(format, 0).bytes;
+    if (f == GpuFormat::Invalid || !bytes || dxgi::DxgiPlane(format, 0).block != 1) {
+        Pending(std::string(what) + ": typed buffer format " + std::to_string(format) + " has no core equivalent");
+        return;
+    }
+    const uint64_t offset = first * bytes;
+    const uint64_t size = uint64_t(count) * bytes;
+    if (!count || offset + size > b->size) {
+        std::fprintf(stderr, "[d3d12] %s: typed buffer view out of range\n", what);
+        return;
+    }
+    uint32_t skip = 0;
+    const uint64_t id = gpu_->GetTextureBufferView(b, offset, f, count, &skip);
+    if (!id) {
+        Pending(std::string(what) + ": Metal refused the texture buffer (format " + std::to_string(format) + ")");
+        return;
+    }
+    // IRDescriptorTableSetBufferView: address of the view, the texture buffer, and the metadata
+    // (size, element offset of the view inside the 16-byte aligned texture, typed bit).
+    e->gpu_va = b->gpu_address + offset;
+    e->texture_view_id = id;
+    e->metadata = (size & 0xFFFFFFFFu) | (uint64_t(skip & 0xFFu) << 32) | (uint64_t(1) << 63);
 }
 
 void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
@@ -2652,7 +2756,8 @@ void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_
         const bool raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
         const uint32_t stride = raw ? 4u : desc->BufferStride();
         if (!stride) {
-            Pending("CreateUnorderedAccessView: typed buffer views (texture buffer) not implemented");
+            WriteTypedBufferView(b, desc->Format, desc->BufferFirstElement(), desc->BufferNumElements(), e,
+                                 "CreateUnorderedAccessView");
             return;
         }
         const uint64_t first = desc->BufferFirstElement() * stride;
@@ -2665,10 +2770,35 @@ void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_
         e->metadata = bytes & 0xFFFFFFFFu;
         return;
     }
-    const GpuTexture* t = resource->Texture();
+    GpuTexture* t = resource->Texture();
     if (!t) return;
     if (!(t->desc.usage & kUsageStorage)) Log("CreateUnorderedAccessView: texture without ALLOW_UNORDERED_ACCESS");
-    if (desc && desc->MipSlice() != 0) Pending("CreateUnorderedAccessView: mip slice != 0 not implemented (mip 0 bound)");
+    // Texture2D {MipSlice, PlaneSlice}, Texture2DArray {MipSlice, FirstArraySlice, ArraySize, PlaneSlice},
+    // Texture3D {MipSlice, FirstWSlice, WSize}: one level, as D3D12 binds it.
+    if (desc) {
+        GpuTextureType type = t->desc.type;
+        uint32_t first_slice = 0, slices = 0;
+        switch (desc->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+            case D3D12_UAV_DIMENSION_TEXTURE2D: type = GpuTextureType::Tex2D; slices = 1; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                type = GpuTextureType::Tex2DArray;
+                first_slice = desc->u[1];
+                slices = desc->u[2];
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                type = GpuTextureType::Tex3D;
+                if (desc->u[1] != 0 || (desc->u[2] != 0xFFFFFFFFu && desc->u[2] < std::max(1u, t->desc.depth >> desc->MipSlice())))
+                    Pending("CreateUnorderedAccessView: Texture3D W-slice range (whole depth bound)");
+                break;
+            default: break;
+        }
+        GpuTexture* view = ViewOf(resource, desc->Format, type, desc->MipSlice(), 1, first_slice, slices,
+                                  "CreateUnorderedAccessView");
+        e->texture_view_id = (view ? view : t)->resource_id;
+        return;
+    }
     e->texture_view_id = t->resource_id;
 }
 
@@ -2732,18 +2862,17 @@ void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RE
         Log("CreateRenderTargetView: null or non-texture resource (null RTVs are open)");
         return;
     }
-    if (desc && (desc->MipSlice != 0 || desc->FirstArraySlice != 0)) {
-        Log("CreateRenderTargetView: mip/array slice != 0 not supported by gpu::GpuRenderPassDesc yet");
-        return;
-    }
-    if (desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN &&
-        dxgi::ToGpuFormat(desc->Format) != resource->Texture()->desc.format) {
-        Log("CreateRenderTargetView: format reinterpretation (views) not supported yet");
-        return;
+    GpuTexture* target = resource->Texture();
+    if (desc) {
+        // One level and one slice (the bridge reports array sizes > 1 as pending).
+        const bool array = desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        target = ViewOf(resource, desc->Format, GpuTextureType::Tex2D, desc->MipSlice, 1,
+                        array ? desc->FirstArraySlice : 0, 1, "CreateRenderTargetView");
+        if (!target) return;   // null RTV, as before: draws to it are dropped
     }
     d->kind = D3D12Descriptor::kRtv;
     d->resource = resource;
-    d->texture = resource->Texture();
+    d->texture = target;
     d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format
                                                                  : dxgi::FromGpuFormat(resource->Texture()->desc.format);
 }
@@ -2759,13 +2888,23 @@ void D3D12Device::CreateDepthStencilView(D3D12Resource* resource, const D3D12_DE
         Log("CreateDepthStencilView: resource is not a depth format");
         return;
     }
+    GpuTexture* target = resource->Texture();
     if (desc && desc->MipSlice != 0) {
-        Log("CreateDepthStencilView: mip slice != 0 not supported yet");
-        return;
+        GpuTextureViewDesc v;
+        v.format = f;
+        v.type = GpuTextureType::Tex2D;
+        v.base_level = desc->MipSlice;
+        v.level_count = 1;
+        v.slice_count = 1;
+        target = gpu_->GetTextureView(resource->Texture(), v);
+        if (!target) {
+            Log("CreateDepthStencilView: mip slice out of range");
+            return;
+        }
     }
     d->kind = D3D12Descriptor::kDsv;
     d->resource = resource;
-    d->texture = resource->Texture();
+    d->texture = target;
     d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format : dxgi::FromGpuFormat(f);
 }
 

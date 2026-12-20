@@ -32,6 +32,7 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_R16G16B16A16_SNORM = 13,
     DXGI_FORMAT_R16G16B16A16_SINT = 14,
     DXGI_FORMAT_R32G32_FLOAT = 16,
+    DXGI_FORMAT_R32G32_UINT = 17,
     DXGI_FORMAT_D32_FLOAT_S8X24_UINT = 20,
     DXGI_FORMAT_R10G10B10A2_UNORM = 24,
     DXGI_FORMAT_R8G8B8A8_UNORM = 28,
@@ -144,6 +145,10 @@ constexpr gpu::GpuFormat ToGpuFormat(DXGI_FORMAT f) {
         case DXGI_FORMAT_R32_UINT: return gpu::GpuFormat::R32Uint;
         case DXGI_FORMAT_R32G32_FLOAT: return gpu::GpuFormat::RG32Float;
         case DXGI_FORMAT_R16G16B16A16_UNORM: return gpu::GpuFormat::RGBA16Unorm;
+        case DXGI_FORMAT_R16G16_UNORM: return gpu::GpuFormat::RG16Unorm;
+        case DXGI_FORMAT_R32G32B32A32_UINT: return gpu::GpuFormat::RGBA32Uint;
+        case DXGI_FORMAT_R32G32_UINT: return gpu::GpuFormat::RG32Uint;
+        case DXGI_FORMAT_R8G8B8A8_SNORM: return gpu::GpuFormat::RGBA8Snorm;
         case DXGI_FORMAT_R32G32B32A32_TYPELESS: return gpu::GpuFormat::RGBA32Float;
         case DXGI_FORMAT_R16G16B16A16_TYPELESS: return gpu::GpuFormat::RGBA16Float;
         case DXGI_FORMAT_R32G32_TYPELESS: return gpu::GpuFormat::RG32Float;
@@ -285,6 +290,10 @@ constexpr DXGI_FORMAT FromGpuFormat(gpu::GpuFormat f) {
         case gpu::GpuFormat::R32Uint: return DXGI_FORMAT_R32_UINT;
         case gpu::GpuFormat::RG32Float: return DXGI_FORMAT_R32G32_FLOAT;
         case gpu::GpuFormat::RGBA16Unorm: return DXGI_FORMAT_R16G16B16A16_UNORM;
+        case gpu::GpuFormat::RG16Unorm: return DXGI_FORMAT_R16G16_UNORM;
+        case gpu::GpuFormat::RGBA32Uint: return DXGI_FORMAT_R32G32B32A32_UINT;
+        case gpu::GpuFormat::RG32Uint: return DXGI_FORMAT_R32G32_UINT;
+        case gpu::GpuFormat::RGBA8Snorm: return DXGI_FORMAT_R8G8B8A8_SNORM;
         case gpu::GpuFormat::D32Float: return DXGI_FORMAT_D32_FLOAT;
         case gpu::GpuFormat::D32Float_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         default: return DXGI_FORMAT_UNKNOWN;   // Invalid, BGR10A2Unorm (no DXGI equivalent)

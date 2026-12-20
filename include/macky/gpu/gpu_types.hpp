@@ -49,6 +49,9 @@ enum class GpuFormat : uint16_t {
     RG32Float,
     RGBA16Unorm,
     RG16Unorm,      // DXGI_FORMAT_R16G16_UNORM (views of R16G16_TYPELESS)
+    RGBA32Uint,     // DXGI_FORMAT_R32G32B32A32_UINT (typed buffers)
+    RG32Uint,       // DXGI_FORMAT_R32G32_UINT
+    RGBA8Snorm,     // DXGI_FORMAT_R8G8B8A8_SNORM (views of R8G8B8A8_TYPELESS)
 };
 
 // Block-compressed (4x4 blocks): BC1..BC7.

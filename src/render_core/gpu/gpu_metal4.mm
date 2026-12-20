@@ -191,6 +191,9 @@ MTLPixelFormat ToMtlFormat(GpuFormat f) {
         case GpuFormat::RG32Float: return MTLPixelFormatRG32Float;
         case GpuFormat::RGBA16Unorm: return MTLPixelFormatRGBA16Unorm;
         case GpuFormat::RG16Unorm: return MTLPixelFormatRG16Unorm;
+        case GpuFormat::RGBA32Uint: return MTLPixelFormatRGBA32Uint;
+        case GpuFormat::RG32Uint: return MTLPixelFormatRG32Uint;
+        case GpuFormat::RGBA8Snorm: return MTLPixelFormatRGBA8Snorm;
         case GpuFormat::Invalid: break;
     }
     return MTLPixelFormatInvalid;
@@ -213,13 +216,16 @@ uint32_t BytesPerPixel(GpuFormat f) {
         case GpuFormat::RGBA8_sRGB:
         case GpuFormat::RG16Float:
         case GpuFormat::RG16Unorm:
+        case GpuFormat::RGBA8Snorm:
         case GpuFormat::R32Float:
         case GpuFormat::BGR10A2Unorm:
         case GpuFormat::RGB10A2Unorm: return 4;
         case GpuFormat::RGBA16Float:
         case GpuFormat::RG32Float:
+        case GpuFormat::RG32Uint:
         case GpuFormat::RGBA16Unorm: return 8;
-        case GpuFormat::RGBA32Float: return 16;
+        case GpuFormat::RGBA32Float:
+        case GpuFormat::RGBA32Uint: return 16;
         default: return 0;
     }
 }
@@ -1995,7 +2001,8 @@ GpuComputePipeline* FillPipeline(GpuCompiler& c, uint32_t index, const char* ent
 }
 
 bool IsIntegerFormat(GpuFormat f) {
-    return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint;
+    return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint || f == GpuFormat::RG32Uint ||
+           f == GpuFormat::RGBA32Uint;
 }
 
 // metal_irconverter_runtime.h (MSC 4.0.3) structures and helpers, rebuilt here so the gpu core does
