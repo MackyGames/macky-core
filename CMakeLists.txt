@@ -157,6 +157,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_nt_registry.cpp
     src/x64_recomp/x64_shims_user32_windows.cpp
     src/x64_recomp/x64_shims_gdi32.cpp
+    src/x64_recomp/x64_gdi_text.cpp
     src/x64_recomp/x64_shims_imm32.cpp
     src/x64_recomp/x64_shims_console.cpp
     src/x64_recomp/x64_printf.cpp
@@ -1159,6 +1160,19 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_x64_user32_windows PRIVATE -UNDEBUG)
 
     add_test(NAME x64_user32_windows COMMAND test_x64_user32_windows)
+
+    add_executable(test_x64_gdi_text
+        tests/test_x64_gdi_text.cpp
+    )
+
+    target_link_libraries(test_x64_gdi_text
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_gdi_text PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_gdi_text COMMAND test_x64_gdi_text)
 
     add_executable(test_x64_imm32
         tests/test_x64_imm32.cpp
