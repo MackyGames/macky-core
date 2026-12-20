@@ -14,6 +14,10 @@
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
+#include "macky/game_guest.hpp"
+#include "macky/game_input.hpp"
+#include "macky/guion.hpp"
+#include "macky/x64_game_host.hpp"
 
 #include <SDL.h>
 #include <algorithm>
@@ -5300,7 +5304,9 @@ void TestAomRetoldPrologue() {
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
     std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
     struct SdlWindowHost {
-        struct Entry { SDL_Window* win = nullptr; SDL_MetalView view = nullptr; void* layer = nullptr; };
+        // scale: the panel's pixels per point. The guest sizes its windows in screen pixels (what the DXGI outputs and
+        // GetSystemMetrics report); the SDL window takes points (macky/x64_game_host.hpp).
+        struct Entry { SDL_Window* win = nullptr; SDL_MetalView view = nullptr; void* layer = nullptr; float scale = 1.0f; };
         bool active = false;
         std::mutex mu;
         std::condition_variable cv;
@@ -5371,9 +5377,18 @@ void TestAomRetoldPrologue() {
                             if (sw) {
                                 SDL_MetalView mv = SDL_Metal_CreateView(sw);
                                 layer = macky::FindWindowMetalLayer(sw);
-                                sdl_host.windows[d.hwnd] = {sw, mv, layer};
-                                std::fprintf(stderr, "[x64 window] created SDL2 Metal window %dx%d '%s' (hwnd=0x%llx, layer=%p)\n",
-                                             w, h, title, (unsigned long long)d.hwnd, layer);
+                                // Retina: the drawable/points ratio of the new window is the panel's scale; the
+                                // guest's w x h pixels become w / s x h / s points, as on a DPI-aware Windows.
+                                int pw = 0, ph = 0, dw = 0, dh = 0;
+                                SDL_GetWindowSize(sw, &pw, &ph);
+                                SDL_Metal_GetDrawableSize(sw, &dw, &dh);
+                                const float scale = (pw > 0 && dw > 0) ? static_cast<float>(dw) / static_cast<float>(pw) : 1.0f;
+                                SDL_SetWindowSize(sw, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale));
+                                SDL_SetWindowPosition(sw, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                                sdl_host.windows[d.hwnd] = {sw, mv, layer, scale};
+                                std::fprintf(stderr, "[x64 window] created SDL2 Metal window %dx%d px = %dx%d pt (x%.2f) '%s' (hwnd=0x%llx, layer=%p)\n",
+                                             w, h, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale), scale,
+                                             title, (unsigned long long)d.hwnd, layer);
                                 std::fflush(stderr);
                             }
                         });
@@ -5382,8 +5397,16 @@ void TestAomRetoldPrologue() {
                     hooks.move = [&sdl_host](uint64_t hwnd, int32_t, int32_t, int32_t w, int32_t h, int32_t cw, int32_t ch) {
                         sdl_host.RunOnMain([&]() {
                             auto it = sdl_host.windows.find(hwnd);
-                            if (it != sdl_host.windows.end() && it->second.win)
-                                SDL_SetWindowSize(it->second.win, cw > 0 ? cw : w, ch > 0 ? ch : h);
+                            if (it != sdl_host.windows.end() && it->second.win) {
+                                const int pxw = cw > 0 ? cw : w, pxh = ch > 0 ? ch : h;
+                                const int ptw = macky::game::PixelsToPoints(pxw, it->second.scale);
+                                const int pth = macky::game::PixelsToPoints(pxh, it->second.scale);
+                                SDL_SetWindowSize(it->second.win, ptw, pth);
+                                int aw = 0, ah = 0;
+                                SDL_GetWindowSize(it->second.win, &aw, &ah);
+                                std::fprintf(stderr, "[x64 window] hwnd=0x%llx client %dx%d px -> %dx%d pt (got %dx%d pt)\n",
+                                             (unsigned long long)hwnd, pxw, pxh, ptw, pth, aw, ah);
+                            }
                         });
                     };
                     hooks.show = [&sdl_host](uint64_t hwnd, bool visible) {
@@ -5449,6 +5472,40 @@ void TestAomRetoldPrologue() {
     const uint64_t step_budget = budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000;
     X64RunResult r;
     if (sdl_host.active) {
+        // Host input: SDL events -> WM_* through GuestInput, the path every macky game host takes
+        // (macky/game_input.hpp). Window points map to guest client pixels by the real sizes of both.
+        auto windowing = macky::X64WindowingOf(ex);
+        macky::game::X64Guest guest(ex);
+        macky::game::GuestInput host_input;
+        auto hwnd_of = [&sdl_host](uint32_t window_id) -> std::pair<uint64_t, SDL_Window*> {
+            for (auto& [h, e] : sdl_host.windows)
+                if (e.win && SDL_GetWindowID(e.win) == window_id) return {h, e.win};
+            if (!sdl_host.windows.empty()) return {sdl_host.windows.begin()->first, sdl_host.windows.begin()->second.win};
+            return {0, nullptr};
+        };
+        auto client_size = [&windowing](uint64_t hwnd, int* cw, int* ch) {
+            int32_t rc[4] = {};
+            if (!windowing || !hwnd || !windowing->ClientScreenRect(hwnd, rc)) return false;
+            *cw = rc[2] - rc[0];
+            *ch = rc[3] - rc[1];
+            return *cw > 0 && *ch > 0;
+        };
+        // Script (MACKY_GUION, docs/guion.md): clicks at guest client pixels are pushed into SDL's queue at the
+        // matching window point and come back through the loop below like the physical mouse.
+        std::atomic<bool> guest_started{false};
+        auto to_host = [&](int cx, int cy, uint32_t* id, float* wx, float* wy) {
+            if (sdl_host.windows.empty()) return false;
+            const auto& e = sdl_host.windows.begin()->second;
+            int ww = 0, wh = 0, cw = 0, ch = 0;
+            if (!e.win) return false;
+            SDL_GetWindowSize(e.win, &ww, &wh);
+            if (!client_size(sdl_host.windows.begin()->first, &cw, &ch)) return false;
+            *id = SDL_GetWindowID(e.win);
+            return macky::game::ClientToWindow(cx, cy, ww, wh, cw, ch, wx, wy);
+        };
+        auto guion = macky::guion::FromEnv(macky::game::X64GuionHooks(
+            [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); }));
+        guest_started.store(true);
         std::atomic<bool> guest_done{false};
         std::thread guest_thread([&]() {
             // The guest's main thread runs here while the process main thread serves SDL: give it the main
@@ -5462,8 +5519,27 @@ void TestAomRetoldPrologue() {
             sdl_host.Drain();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_QUIT) ex.RequestStop();
+                if (ev.type == SDL_QUIT) { ex.RequestStop(); continue; }
+                uint32_t wid = 0;
+                if (ev.type == SDL_MOUSEMOTION) wid = ev.motion.windowID;
+                else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) wid = ev.button.windowID;
+                else if (ev.type == SDL_MOUSEWHEEL) wid = ev.wheel.windowID;
+                const auto [hwnd, sw] = hwnd_of(wid);
+                const macky::game::PointMapper map = [&, hwnd = hwnd, sw = sw](float x, float y) {
+                    int ww = 0, wh = 0, cw = 0, ch = 0;
+                    if (sw) SDL_GetWindowSize(sw, &ww, &wh);
+                    if (!client_size(hwnd, &cw, &ch)) return macky::game::GamePoint{false, 0, 0};
+                    return macky::game::WindowToClient(x, y, ww, wh, cw, ch);
+                };
+                if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                    const macky::game::GamePoint p = map(static_cast<float>(ev.button.x), static_cast<float>(ev.button.y));
+                    std::fprintf(stderr, "[x64 input] button %d %s at %d,%d pt -> client %u,%u%s\n", ev.button.button,
+                                 ev.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", ev.button.x, ev.button.y, p.x, p.y,
+                                 p.inside ? "" : " (outside)");
+                }
+                host_input.OnEvent(ev, guest, map);
             }
+            if (guion) guion->Tick();
             // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
             // done) is served at once instead of after the rest of the sleep.
             std::unique_lock<std::mutex> lk(sdl_host.mu);

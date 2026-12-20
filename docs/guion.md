@@ -58,6 +58,8 @@ MACKY_GUION fin fallo paso 5            |   MACKY_GUION fin ok 9 pasos en 152.3 
 
 Pending: capture only exists in the x86 D3D9 bridge. DirectDraw (`x86_ddraw.cpp`), D3D12/DXGI and the x64 executor do not implement it yet; a game on those paths returns `false` from `request_frame` and the step fails with a clear reason.
 
+**x64 games (`macky/x64_game_host.hpp`, AoM's harness `test_x64_hybrid aom` with `MACKY_X64_AOM_WINDOW=1`).** `X64GuionHooks` gives the virtual clock, `clic` (pushed into SDL's queue at the window point of the guest client pixel, so it takes the physical mouse's path: SDL → `GuestInput` → `HostInput` → `WM_*`), `tecla`, `escribir`, the state `juego` and `salir`. There is no drawn-frame counter or capture on the D3D12 path yet: wait with `esperar_log "present dump #1500 "` (with `MACKY_DUMP_PRESENT_DIR/EVERY/LIST`) or `esperar_log "Present #1500 "` (`MACKY_AT_TRACE=1`, every 60th Present) and take pictures with the present dump. Click coordinates are guest client pixels (AoM full screen on a 3024 × 1964 panel: the back buffer's pixels).
+
 ## Template for another game
 
 What a new game (AoM, NFSU2…) does to get scripts. Everything generic is already in macky-core; the game only wires hooks into its host loop. Full reference: `sims2-mac/src/main.cpp` (search for `MACKY_GUION`) and `sims2-mac/guiones/`.

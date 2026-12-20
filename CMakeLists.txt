@@ -217,6 +217,7 @@ add_library(macky_core STATIC
     src/game_host/game_guest.cpp
     src/game_host/game_input.cpp
     src/game_host/x86_game_host.cpp
+    src/game_host/x64_game_host.cpp
     src/game_host/prepare_screen.cpp
     src/game_host/boot_screen_d3d9.cpp
     src/shared_cache/state.cpp
