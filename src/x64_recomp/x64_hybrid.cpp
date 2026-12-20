@@ -3465,8 +3465,43 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     if (!t.quiet) {
         ++imports_dispatched_;
         if (import_logging_) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+        // Diagnostic: MACKY_X64_IMPORT_TRACE_FROM=<steps> prints every dispatched import from that step on (stderr).
+        static const uint64_t trace_from = [] {
+            const char* v = std::getenv("MACKY_X64_IMPORT_TRACE_FROM");
+            return v && *v ? std::strtoull(v, nullptr, 0) : ~0ull;
+        }();
+        // Diagnostic: MACKY_X64_WATCH_U32=<va> prints the first import dispatched after the u32 at <va> changes.
+        static const uint64_t watch_va = [] {
+            const char* v = std::getenv("MACKY_X64_WATCH_U32");
+            return v && *v ? std::strtoull(v, nullptr, 0) : 0ull;
+        }();
+        if (watch_va) {
+            static uint32_t last = 0;
+            static bool primed = false;
+            uint32_t now = 0;
+            if (ReadU32(watch_va, now) && (!primed || now != last)) {
+                if (primed)
+                    std::fprintf(stderr, "[watch_u32] 0x%llx: 0x%x -> 0x%x at step=%llu tid=0x%x next import %s!%s ret=0x%llx\n",
+                                 static_cast<unsigned long long>(watch_va), last, now, static_cast<unsigned long long>(StepsExecuted()),
+                                 last_tid_cache_, t.dll.c_str(), t.function.c_str(), static_cast<unsigned long long>(ret));
+                last = now;
+                primed = true;
+            }
+        }
+        if (trace_from != ~0ull && StepsExecuted() >= trace_from)
+            std::fprintf(stderr, "[import_trace] step=%llu tid=0x%x %s!%s ret=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                         static_cast<unsigned long long>(StepsExecuted()), last_tid_cache_, t.dll.c_str(), t.function.c_str(),
+                         static_cast<unsigned long long>(ret), static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RCX]),
+                         static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RDX]));
     }
     const bool ok = (*h)(T().cpu, *this);
+    static const uint64_t ret_trace_from = [] {
+        const char* v = std::getenv("MACKY_X64_IMPORT_TRACE_FROM");
+        return v && *v ? std::strtoull(v, nullptr, 0) : ~0ull;
+    }();
+    if (ret_trace_from != ~0ull && !t.quiet && StepsExecuted() >= ret_trace_from)
+        std::fprintf(stderr, "[import_trace]   -> rax=0x%llx (%s)\n", static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RAX]),
+                     t.function.c_str());
     if (T().guest_call_failed) {
         // A guest function the shim called (CallGuest) stopped: report that stop, not the shim.
         T().guest_call_failed = false;
