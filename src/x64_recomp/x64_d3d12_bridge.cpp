@@ -477,8 +477,17 @@ private:
             return kOk;
         }
         W64(ppv, 0);
-        if (o && ReadIid(riid, iid) && !IsDebugLayerIid(iid)) LogUnknownIid(o->kind, iid);
+        // A type probe (ID3D12Resource asked of an allocator, heap or list: AoM does it ~950 times)
+        // is an interface the bridge has, on another kind: Windows answers E_NOINTERFACE, nothing
+        // is missing. Only IIDs no kind implements are pending.
+        if (o && ReadIid(riid, iid) && !IsDebugLayerIid(iid) && !AnyKindSupports(iid)) LogUnknownIid(o->kind, iid);
         return kNoInterface;
+    }
+    static bool AnyKindSupports(const Iid& iid) {
+        for (uint8_t k = 0; k < static_cast<uint8_t>(Kind::Count_); ++k)
+            for (const Iid& x : KindIids(static_cast<Kind>(k)))
+                if (x == iid) return true;
+        return false;
     }
     // Hands a freshly created object (refs == 1) to the guest as `riid` through `ppv`.
     // ppv == NULL: the D3D12 validation form (object dropped, S_FALSE).

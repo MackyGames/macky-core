@@ -1872,6 +1872,14 @@ void TestDeviceInterfaces() {
     assert(br.RefCount(list) == 1);
     for (const auto& kv : br.PendingCalls())
         assert(kv.first.find("{0742a90b") == std::string::npos && kv.first.find("{09e0bf36") == std::string::npos);
+    // Type probes: ID3D12Resource asked of an allocator and a list is E_NOINTERFACE, *ppv = NULL,
+    // no reference and no pending line (Windows: neither is a resource; AoM asks ~950 times).
+    for (const uint64_t obj : {alloc, list}) {
+        g.ex.WriteU64(out, 0xdead);
+        assert(g.Hr(obj, slot::QI, {g.Put(IID_ID3D12Resource), out}) == E_NOINTERFACE && g.R64(out) == 0);
+        assert(br.RefCount(obj) == 1);
+    }
+    for (const auto& kv : br.PendingCalls()) assert(kv.first.find("{696442be") == std::string::npos);
     // An interface the bridge does not have yet is still a pending line (CommandList5 here).
     assert(g.Hr(list, slot::QI, {g.Put(IID_ID3D12GraphicsCommandList5), out}) == E_NOINTERFACE);
     assert(br.PendingCalls().count("ID3D12GraphicsCommandList4::QueryInterface {55050859-4024-474c-87f5-6472eaee44ea}") == 1);
