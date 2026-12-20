@@ -941,6 +941,31 @@ void RegisterX64Win32SysMiscShims(X64HybridExecutor& ex, X64Win32SysMiscOptions 
     reg("EtwEventEnabled", etw_disabled);
     reg("EventProviderEnabled", etw_disabled);
     reg("EtwEventProviderEnabled", etw_disabled);
+    // ---- Classic (WPP / MOF) trace providers (api-ms-win-eventing-classicprovider-l1-1-0.dll / advapi32) ---------------
+    // As on a Windows with no trace session enabling the provider: registration succeeds and hands out handles, the
+    // control callback (RequestAddress) is never called, so the logger handle, enable flags and level stay 0.
+    reg("RegisterTraceGuidsW", [next_etw](X64CpuState& cpu, E& e) {
+        const uint64_t request = e.Arg(0), control_guid = e.Arg(2), count = e.Arg(3) & 0xFFFFFFFFull, regs = e.Arg(4);
+        const uint64_t out = e.Arg(7);
+        if (!request || !control_guid || !out || (count && !regs)) { Ret(cpu, kErrorInvalidParameter); return true; }
+        for (uint64_t i = 0; i < count; ++i) e.WriteU64(regs + 16 * i + 8, (*next_etw)++); // TRACE_GUID_REGISTRATION.RegHandle
+        e.WriteU64(out, (*next_etw)++);
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("UnregisterTraceGuids", etw_ok);
+    // Only valid inside the control callback (the WNODE_HEADER it receives); no session ever calls it here.
+    reg("GetTraceLoggerHandle", [](X64CpuState& cpu, E& e) {
+        SetLastError(e, kErrorInvalidHandle);
+        Ret(cpu, ~0ull); // (TRACEHANDLE)INVALID_HANDLE_VALUE
+        return true;
+    });
+    auto trace_disabled = [](X64CpuState& cpu, E& e) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; };
+    reg("GetTraceEnableFlags", trace_disabled);
+    reg("GetTraceEnableLevel", trace_disabled);
+    // WPP only calls it once a session enabled the provider; with the no-session logger handle it fails like Windows.
+    reg("TraceMessage", [](X64CpuState& cpu, E&) { Ret(cpu, kErrorInvalidHandle); return true; });
+    reg("TraceMessageVa", [](X64CpuState& cpu, E&) { Ret(cpu, kErrorInvalidHandle); return true; });
     reg("EventActivityIdControl", [](X64CpuState& cpu, E& e) {
         const uint32_t code = static_cast<uint32_t>(e.Arg(0));
         const uint64_t guid = e.Arg(1);

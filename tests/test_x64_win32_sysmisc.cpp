@@ -394,6 +394,19 @@ int main() {
     assert(g.K("EventUnregister", {etw_h}) == 0);
     assert(g.K("EventRegister", {0, 0, 0, kOut}) == 87);
 
+    // ---- Classic (WPP) trace provider: registered, never enabled (no trace session) -------------------------------------------
+    const uint64_t guid_regs = kArgs; // TRACE_GUID_REGISTRATION[2] = {LPCGUID Guid; HANDLE RegHandle;}
+    g.ex.WriteU64(guid_regs, kData); g.ex.WriteU64(guid_regs + 8, 0);
+    g.ex.WriteU64(guid_regs + 16, kData); g.ex.WriteU64(guid_regs + 24, 0);
+    assert(g.K("RegisterTraceGuidsW", {kCode, 0, kData, 2, guid_regs, 0, 0, kOut + 8}) == 0);
+    const uint64_t trace_h = g.R64(kOut + 8);
+    assert(trace_h != 0 && g.R64(guid_regs + 8) != 0 && g.R64(guid_regs + 24) != 0 && g.R64(guid_regs + 8) != trace_h);
+    assert(g.K("RegisterTraceGuidsW", {0, 0, kData, 0, 0, 0, 0, kOut + 8}) == 87);
+    assert(g.K("GetTraceLoggerHandle", {kData}) == ~0ull && g.Err() == 6);
+    assert(g.K("GetTraceEnableFlags", {~0ull}) == 0 && g.K("GetTraceEnableLevel", {~0ull}) == 0);
+    assert(g.K("TraceMessage", {~0ull, 0, kData, 1}) == 6);
+    assert(g.K("UnregisterTraceGuids", {trace_h}) == 0);
+
     std::puts("[test_x64_win32_sysmisc] power, affinity, priority, psapi, FormatMessage, date/time formats, string types, CompareString, lstrlen, "
               "ExpandEnvironmentStrings, FlushViewOfFile, GetStdHandle, ETW OK.");
     return 0;
