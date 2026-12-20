@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -5503,8 +5504,39 @@ void TestAomRetoldPrologue() {
             *id = SDL_GetWindowID(e.win);
             return macky::game::ClientToWindow(cx, cy, ww, wh, cw, ch, wx, wy);
         };
-        auto guion = macky::guion::FromEnv(macky::game::X64GuionHooks(
-            [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); }));
+        macky::guion::Hooks guion_hooks = macky::game::X64GuionHooks(
+            [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); });
+        // Operator step for long runs: `orden <file>` waits until <file> exists, then runs the one line in it
+        // ("clic X Y", "clic_derecho X Y", "tecla NAME" or "nada") through the same hooks and deletes the file, so
+        // whoever watches the frame dumps decides each input after seeing the screen, without restarting the game.
+        guion_hooks.commands["orden"] = [click = guion_hooks.click, key = guion_hooks.key](
+                                            const std::vector<std::string>& args, double) -> macky::guion::CommandResult {
+            if (args.size() != 1) return macky::guion::CommandResult::Fail("usage: orden <file>");
+            std::ifstream in(args[0]);
+            if (!in) return macky::guion::CommandResult::Pending();
+            std::string op;
+            int x = 0, y = 0;
+            in >> op;
+            bool ok = false;
+            std::string detail = op;
+            if (op == "clic" || op == "clic_derecho") {
+                in >> x >> y;
+                ok = click && click(x, y, op == "clic" ? 0 : 1);
+                detail += " " + std::to_string(x) + " " + std::to_string(y);
+            } else if (op == "tecla") {
+                std::string name;
+                in >> name;
+                ok = key && key(name);
+                detail += " " + name;
+            } else if (op == "nada") {
+                ok = true;
+            }
+            if (!ok) return macky::guion::CommandResult::Pending(); // no window yet, or an unknown line: retried
+            in.close();
+            std::remove(args[0].c_str());
+            return macky::guion::CommandResult::Ok(detail);
+        };
+        auto guion = macky::guion::FromEnv(std::move(guion_hooks));
         guest_started.store(true);
         std::atomic<bool> guest_done{false};
         std::thread guest_thread([&]() {
