@@ -1047,16 +1047,20 @@ void TestPrintfFamily() {
     // vsprintf passes count = -1 (SIZE_MAX).
     h.FillBuf(0xCD);
     assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, ~0ull, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
-    // Legacy _vsnprintf: exactly full -> returns len, NO terminator.
+    // Legacy _vsnprintf (LEGACY_VSPRINTF_NULL_TERMINATION): exactly full -> returns len, NO terminator.
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 7, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 7, kPfFmt, 0, kPfVa}) == 7);
     assert(h.BufByte(6) == '5' && h.BufByte(7) == 0xCD);
     // Legacy truncation: count chars stored, no NUL, returns -1.
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -1);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -1);
     assert(h.BufByte(0) == 'n' && h.BufByte(3) == '2' && h.BufByte(4) == 0xCD);
-    // count == 0 and NULL buffer, legacy: nothing to store, -1 (output does not fit).
-    assert(h.Call("__stdio_common_vsprintf", {0, 0, 0, kPfFmt, 0, kPfVa}) == -1);
+    // NULL buffer and count 0: the output is only counted (_vsnprintf(NULL, 0) returns the length).
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, 0, 0, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vsprintf", {0, 0, 0, kPfFmt, 0, kPfVa}) == 7);
+    // Buffer with count 0: nothing stored, -1.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 0, kPfFmt, 0, kPfVa}) == -1 && h.BufByte(0) == 0xCD);
     // _vscprintf / snprintf(NULL, 0): STANDARD_SNPRINTF_BEHAVIOR returns the needed length.
     assert(h.Call("__stdio_common_vsprintf", {kStd, 0, 0, kPfFmt, 0, kPfVa}) == 7);
     // C99 snprintf truncation: count-1 chars + NUL, returns the full length.
@@ -1067,13 +1071,17 @@ void TestPrintfFamily() {
     assert(h.Call("__stdio_common_vsprintf", {kStd, kPfBuf, 1, kPfFmt, 0, kPfVa}) == 7 && h.BufByte(0) == 0 && h.BufByte(1) == 0xCD);
     h.FillBuf(0xCD);
     assert(h.Call("__stdio_common_vsprintf", {kStd, kPfBuf, 7, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=1234");
-    // LEGACY_VSPRINTF_NULL_TERMINATION (_snprintf_c): always terminated, -1 when it does not fit.
+    // No flag (_vsnprintf_c, vsprintf): always terminated; a full buffer keeps count-1 characters, -2.
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -1 && h.BufA() == "n=1");
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -2 && h.BufA() == "n=1");
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 7, kPfFmt, 0, kPfVa}) == -1 && h.BufA() == "n=1234");
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 7, kPfFmt, 0, kPfVa}) == -2 && h.BufA() == "n=1234");
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 8, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 8, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // StringCchPrintfW pattern (PartyWin.dll's HTTP headers): _vsnwprintf(dest, cchDest - 1) with an
+    // exact fit returns the length, and strsafe terminates at cchDest - 1 itself.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf", {kTerm | macky::kCrtPrintfLegacyWide, kPfBuf, 7, kPfFmt + 0x100, 0, kPfVa}) == 7);
     // Validation: NULL format / NULL buffer with count > 0 -> -1, errno EINVAL.
     assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 10, 0, 0, kPfVa}) == -1 && h.Errno() == 22);
     assert(h.Call("__stdio_common_vsprintf", {0, 0, 10, kPfFmt, 0, kPfVa}) == -1);
@@ -1134,10 +1142,10 @@ void TestPrintfFamily() {
     assert(h.Call("__stdio_common_vswprintf", {kStd, 0, 0, kPfFmt + 0x100, 0, kPfVa}) == 7);
     assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 100, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=12345"));
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 7, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vswprintf", {kTerm, kPfBuf, 7, kPfFmt + 0x100, 0, kPfVa}) == 7);
     assert(h.BufByte(12) == '5' && h.BufByte(14) == 0xCD);                      // 7 units = 14 bytes, no NUL
     h.FillBuf(0xCD);
-    assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 3, kPfFmt + 0x100, 0, kPfVa}) == -1);
+    assert(h.Call("__stdio_common_vswprintf", {kTerm, kPfBuf, 3, kPfFmt + 0x100, 0, kPfVa}) == -1);
     assert(h.BufByte(4) == '1' && h.BufByte(6) == 0xCD);
     h.FillBuf(0xCD);
     assert(h.Call("__stdio_common_vswprintf", {kStd, kPfBuf, 4, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=1"));
