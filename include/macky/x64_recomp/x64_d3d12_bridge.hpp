@@ -12,6 +12,7 @@ namespace macky {
 
 namespace d3d12 {
 class DxilTranslator;
+class HlslCompiler;
 }
 
 /**
@@ -21,6 +22,8 @@ class DxilTranslator;
  *   d3d12.dll: D3D12CreateDevice (also by ordinal #101), D3D12GetDebugInterface (#102),
  *              D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature
  *   dxgi.dll:  CreateDXGIFactory, CreateDXGIFactory1, CreateDXGIFactory2
+ *   d3dcompiler_47.dll: D3DCompile, D3DCompile2 (HLSL -> DXIL SM 6.0 with DXC, only when a DXC library
+ *              is available; d3d12/hlsl_compiler.hpp)
  *   amd_ags_x64.dll: agsInitialize (AGS_NO_AMD_DRIVER_INSTALLED, null context), agsCheckDriverVersion (undefined)
  * and hands the guest real COM objects: a guest heap block whose first qword is a vtable of
  * import trampolines ("macky.d3d12!<Interface>::<Method>"), one per method in d3d12.h / dxgi*.h
@@ -52,6 +55,9 @@ struct X64D3d12BridgeConfig {
     // DXIL -> Metal translator used at pipeline state creation. nullptr: the bridge creates
     // d3d12::CreateDefaultDxilTranslator(shader_cache_dir).
     std::shared_ptr<d3d12::DxilTranslator> translator;
+    // HLSL compiler behind D3DCompile. nullptr: d3d12::CreateDxcHlslCompiler with the D3DCompile cache
+    // ($MACKY_D3DCOMPILE_CACHE, else <shader_cache_dir>/d3dcompile, else ~/Library/Caches/macky/d3dcompile).
+    std::shared_ptr<d3d12::HlslCompiler> hlsl_compiler;
     // Disk cache root for translated shaders: ~/Library/Application Support/MackyGames/<Game>
     // (never inside the .app). Empty: memory cache only.
     std::string shader_cache_dir;

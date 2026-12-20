@@ -13,6 +13,7 @@
 #include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/d3d12/hlsl_compiler.hpp"
 #include "macky/dxgi/dxgi_device.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/win32_registry.hpp"
@@ -38,6 +39,15 @@ namespace macky {
 namespace {
 
 using namespace macky::d3d12;
+
+// Disk cache of D3DCompile results: $MACKY_D3DCOMPILE_CACHE ("0" = none), else <shader cache>/d3dcompile,
+// else ~/Library/Caches/macky/d3dcompile (the game's HLSL and its DXIL; nothing leaves the Mac).
+std::string D3DCompileCacheDir(const X64D3d12BridgeConfig& cfg) {
+    if (const char* env = std::getenv("MACKY_D3DCOMPILE_CACHE"); env && *env) return std::strcmp(env, "0") == 0 ? std::string() : std::string(env);
+    if (!cfg.shader_cache_dir.empty()) return cfg.shader_cache_dir + "/d3dcompile";
+    const char* home = std::getenv("HOME");
+    return home && *home ? std::string(home) + "/Library/Caches/macky/d3dcompile" : std::string();
+}
 using dxgi::DxgiAdapter;
 using dxgi::DxgiFactory;
 using dxgi::DxgiSwapChain;
@@ -313,6 +323,7 @@ class Bridge final : public X64D3d12Bridge {
 public:
     Bridge(X64HybridExecutor& ex, const X64D3d12BridgeConfig& cfg) : ex_(ex), cfg_(cfg) {
         translator_ = cfg.translator ? cfg.translator : std::shared_ptr<DxilTranslator>(CreateDefaultDxilTranslator(cfg.shader_cache_dir));
+        hlsl_ = cfg.hlsl_compiler ? cfg.hlsl_compiler : std::shared_ptr<HlslCompiler>(CreateDxcHlslCompiler(D3DCompileCacheDir(cfg)));
         // MACKY_D3D12_STRICT_PSO=1: a PSO the slice cannot draw with fails creation (E_NOTIMPL) as
         // before, instead of succeeding and dropping its draws (debugging only).
         const char* strict = std::getenv("MACKY_D3D12_STRICT_PSO");
@@ -532,6 +543,7 @@ private:
     uint64_t CreateFactory(uint32_t flags, uint64_t riid, uint64_t ppv);
     uint64_t CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, uint64_t ppv);
     uint64_t SerializeRootSig(uint64_t desc_va, uint32_t version, bool versioned, uint64_t blob_pp, uint64_t err_pp);
+    uint64_t D3DCompile(X64HybridExecutor& e, bool v2);
     uint64_t NewBlob(const void* data, size_t size);
 
     // ---- helpers ------------------------------------------------------------------------------
@@ -588,6 +600,7 @@ private:
     X64HybridExecutor& ex_;
     X64D3d12BridgeConfig cfg_;
     std::shared_ptr<DxilTranslator> translator_;
+    std::shared_ptr<HlslCompiler> hlsl_;   // d3dcompiler_47.dll!D3DCompile (DXC, dlopen)
     bool strict_pso_ = false;
     D3D12PsoList pso_list_;          // <cache>/pso_user_d3d12.tsv (empty path: in memory only)
     DxilSourceStore sources_;        // <cache>/dxil_src
@@ -3568,6 +3581,60 @@ bool Bridge::ReadRootSigDesc(uint64_t va, uint32_t version, RootSignatureDesc& o
     return true;
 }
 
+
+// ================================================================================================
+// d3dcompiler_47.dll!D3DCompile / D3DCompile2
+// ================================================================================================
+// HLSL compiled while the game runs (AoM Retold: the Dear ImGui DX12 backend, vs_5_0 + ps_5_0
+// from 0x14177741f). FXC would return DXBC; here DXC (hlsl_compiler.hpp) returns DXIL for SM 6.0
+// (targets below 6.0 are raised, a documented deviation): the bridge's pipeline states take DXIL
+// only. Blobs are real guest ID3DBlob objects. Compile errors answer E_FAIL with the messages
+// blob, as d3dcompiler_47 does. pInclude: NULL compiles without includes (as on Windows an
+// #include then fails); D3D_COMPILE_STANDARD_FILE_INCLUDE or a guest ID3DInclude is pending
+// (no guest callback into ID3DInclude::Open yet), the source is compiled without it.
+
+uint64_t Bridge::D3DCompile(X64HybridExecutor& e, bool v2) {
+    const uint64_t src = e.Arg(0), src_size = e.Arg(1), name_va = e.Arg(2), defs_va = e.Arg(3), include = e.Arg(4);
+    const uint64_t entry_va = e.Arg(5), target_va = e.Arg(6);
+    const uint32_t flags1 = static_cast<uint32_t>(e.Arg(7)), flags2 = static_cast<uint32_t>(e.Arg(8));
+    const uint64_t code_pp = e.Arg(v2 ? 12 : 9), err_pp = e.Arg(v2 ? 13 : 10);
+    if (code_pp) W64(code_pp, 0);
+    if (err_pp) W64(err_pp, 0);
+    if (!src || !target_va || src_size > (64u << 20)) return kInvalidArg;
+    if (v2 && e.Arg(10)) Pending("D3DCompile2 secondary data", kOk);
+    HlslCompileRequest req;
+    req.source.resize(src_size);
+    if (src_size && !e.ReadMem(src, req.source.data(), src_size)) return kInvalidArg;
+    if (name_va) req.source_name = e.ReadCString(name_va, 1024);
+    if (entry_va) req.entry = e.ReadCString(entry_va, 256);
+    req.target = e.ReadCString(target_va, 64);
+    req.flags1 = flags1;
+    req.flags2 = flags2;
+    for (uint64_t d = defs_va, i = 0; d && i < 4096; ++i, d += 16) {   // D3D_SHADER_MACRO {Name, Definition}
+        const uint64_t n = R64(d), v = R64(d + 8);
+        if (!n) break;
+        req.defines.push_back({e.ReadCString(n, 1024), v ? e.ReadCString(v, 64 * 1024) : std::string()});
+    }
+    if (include == 1) Pending("D3DCompile pInclude D3D_COMPILE_STANDARD_FILE_INCLUDE", kOk);
+    else if (include) Pending("D3DCompile pInclude guest ID3DInclude", kOk);
+    const HlslCompileResult r = hlsl_->Compile(req);
+    if (!r.messages.empty() && err_pp) W64(err_pp, NewBlob(r.messages.c_str(), r.messages.size() + 1));
+    if (!r.ok) {
+        const std::string first = r.messages.substr(0, r.messages.find('\n'));
+        std::fprintf(stderr, "[x64 d3d12] D3DCompile %s %s (%zu bytes): failed: %s\n", req.target.c_str(),
+                     req.entry.c_str(), req.source.size(), first.c_str());
+        return kFail;
+    }
+    std::fprintf(stderr, "[x64 d3d12] D3DCompile %s -> %s %s (%zu bytes HLSL): %zu bytes DXIL (%s)\n", req.target.c_str(),
+                 r.dxc_target.c_str(), req.entry.c_str(), req.source.size(), r.code.size(), r.from_cache ? "cache" : "dxc");
+    if (code_pp) {
+        const uint64_t b = NewBlob(r.code.data(), r.code.size());
+        if (!b) return kOutOfMemory;
+        W64(code_pp, b);
+    }
+    return kOk;
+}
+
 uint64_t Bridge::SerializeRootSig(uint64_t desc_va, uint32_t version, bool versioned, uint64_t blob_pp, uint64_t err_pp) {
     if (blob_pp) W64(blob_pp, 0);
     if (err_pp) W64(err_pp, 0);
@@ -3839,6 +3906,13 @@ void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     reg("dxgi.dll!CreateDXGIFactory2", [this](X64HybridExecutor& e) {
         return CreateFactory(static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2));
     });
+    // d3dcompiler_47.dll!D3DCompile(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, pEntrypoint, pTarget,
+    // Flags1, Flags2, ppCode, ppErrorMsgs) and D3DCompile2 (+ SecondaryDataFlags, pSecondaryData, SecondaryDataSize
+    // before ppCode). Only with a DXC library: without one the import stays unsupported (the executor stops there).
+    if (hlsl_->Available()) {
+        reg("d3dcompiler_47.dll!D3DCompile", [this](X64HybridExecutor& e) { return D3DCompile(e, false); });
+        reg("d3dcompiler_47.dll!D3DCompile2", [this](X64HybridExecutor& e) { return D3DCompile(e, true); });
+    }
     RegisterKmtExports();
 }
 

@@ -98,6 +98,7 @@ add_library(macky_core STATIC
     src/render_core/frontends/d3d12/d3d12_device.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
     src/render_core/frontends/d3d12/dxil_translator.cpp
+    src/render_core/frontends/d3d12/hlsl_compiler_dxc.cpp
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/shader_ir_msl.cpp
@@ -303,6 +304,20 @@ if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
     target_link_libraries(macky_core PUBLIC "${MACKY_METAL_IRCONVERTER_LIB}")
 else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
+endif()
+
+# Optional: Microsoft's DirectX Shader Compiler (HLSL -> DXIL) for d3dcompiler_47.dll!D3DCompile
+# (include/macky/d3d12/hlsl_compiler.hpp). Never linked: libdxcompiler is opened with dlopen at the
+# first runtime compile, from $MACKY_DXC_LIB or this path. Build it outside the repo (default search:
+# ../.deps/DirectXShaderCompiler/build/lib). Without it D3DCompile stays an unsupported import.
+find_library(MACKY_DXC_LIB dxcompiler
+    PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../.deps/DirectXShaderCompiler/build/lib" NO_DEFAULT_PATH)
+if(MACKY_DXC_LIB)
+    message(STATUS "DirectX Shader Compiler (dlopen): ${MACKY_DXC_LIB}")
+    set_source_files_properties(src/render_core/frontends/d3d12/hlsl_compiler_dxc.cpp
+        PROPERTIES COMPILE_DEFINITIONS "MACKY_DXC_LIB_PATH=\"${MACKY_DXC_LIB}\"")
+else()
+    message(STATUS "DirectX Shader Compiler not found: D3DCompile needs MACKY_DXC_LIB at runtime")
 endif()
 
 # ---- macky::prep: generic "Preparing the game" (include/macky/shader_prep.hpp) ----------------

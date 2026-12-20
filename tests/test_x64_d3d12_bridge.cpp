@@ -5,6 +5,7 @@
 
 #include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/d3d12/hlsl_compiler.hpp"
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
@@ -78,12 +79,12 @@ struct Guest {
     std::shared_ptr<macky::X64D3d12Bridge> bridge;
     uint64_t next = kData;
 
-    Guest() {
+    explicit Guest(const macky::X64D3d12BridgeConfig& cfg = {}) {
         assert(ex.Reset());
         assert(ex.MapRegion(kCode, 0x1000, "code"));
         assert(ex.MapRegion(kData, kDataSize, "data"));
         macky::RegisterX64CrtAndKernelBaseShims(ex);
-        bridge = macky::RegisterX64D3d12Bridge(ex);
+        bridge = macky::RegisterX64D3d12Bridge(ex, cfg);
     }
 
     uint64_t Alloc(size_t n) {
@@ -2130,6 +2131,196 @@ size_t CountRts0(const std::string& dir, std::string* first) {
     return n;
 }
 
+// d3dcompiler_47.dll!D3DCompile with DXC: the two Dear ImGui 1.88 DX12 sources AoMRT compiles in
+// ImGui_ImplDX12_CreateDeviceObjects (0x141777100; VS 733 B at 0x1442bc1e0, PS 446 B at 0x1442bc4d0,
+// vs_5_0 / ps_5_0, flags 0, no name / defines / include). They must come back as DXIL the bridge turns
+// into a usable PSO with ImGui's root signature; a second compiler over the same cache does not run
+// DXC; an invalid source answers E_FAIL with the messages blob.
+const char kImGuiVs[] =
+    "cbuffer vertexBuffer : register(b0) { float4x4 ProjectionMatrix; };\n"
+    "struct VS_INPUT { float2 pos : POSITION; float4 col : COLOR0; float2 uv  : TEXCOORD0; };\n"
+    "struct PS_INPUT { float4 pos : SV_POSITION; float4 col : COLOR0; float2 uv  : TEXCOORD0; };\n"
+    "PS_INPUT main(VS_INPUT input) { PS_INPUT output;\n"
+    "  output.pos = mul( ProjectionMatrix, float4(input.pos.xy, 0.f, 1.f));\n"
+    "  output.col = input.col; output.uv  = input.uv; return output; }\n";
+const char kImGuiPs[] =
+    "struct PS_INPUT { float4 pos : SV_POSITION; float4 col : COLOR0; float2 uv  : TEXCOORD0; };\n"
+    "SamplerState sampler0 : register(s0);\n"
+    "Texture2D texture0 : register(t0);\n"
+    "float4 main(PS_INPUT input) : SV_Target {\n"
+    "  float4 out_col = input.col * texture0.Sample(sampler0, input.uv); return out_col; }\n";
+
+void TestD3DCompile() {
+    using namespace macky::d3d12;
+    std::string t;
+    assert(MapD3DCompileTarget("vs_5_0", &t) && t == "vs_6_0");
+    assert(MapD3DCompileTarget("ps_4_0_level_9_3", &t) && t == "ps_6_0");
+    assert(MapD3DCompileTarget("cs_6_5", &t) && t == "cs_6_5");
+    assert(!MapD3DCompileTarget("fx_5_0", &t) && !MapD3DCompileTarget("vs", &t) && !MapD3DCompileTarget("lib_5_0", &t));
+    {
+        HlslCompileRequest r;
+        r.entry = "main";
+        r.target = "ps_5_0";
+        r.flags1 = (1u << 2) | (1u << 3) | (1u << 18);
+        r.defines = {{"A", "2"}, {"B", ""}};
+        const std::vector<std::string> a = DxcArgumentsFor(r, "ps_6_0");
+        const std::vector<std::string> want = {"-E", "main", "-T", "ps_6_0", "-D", "A=2", "-D", "B=1", "-HV", "2018",
+                                               "-Od", "-Zpr", "-WX"};
+        assert(a == want);
+    }
+    if (DxcLibraryPath().empty()) {
+        std::cout << "[x64_d3d12_bridge] DXC (libdxcompiler) not available: D3DCompile tests skipped" << std::endl;
+        return;
+    }
+    char tmpl[] = "/tmp/macky_d3dcompile_XXXXXX";
+    const std::string cache = mkdtemp(tmpl) ? std::string(tmpl) : std::string();
+    assert(!cache.empty());
+    std::vector<uint8_t> vs, ps;
+    {
+        macky::X64D3d12BridgeConfig cfg;
+        auto hc = std::shared_ptr<HlslCompiler>(CreateDxcHlslCompiler(cache));
+        assert(hc->Available());
+        cfg.hlsl_compiler = hc;
+        Guest g(cfg);
+        auto compile = [&g](const char* src, const char* target, uint64_t defines, uint32_t* hr, uint64_t* err) {
+            const uint64_t code_pp = g.Alloc(8), err_pp = g.Alloc(8);
+            const uint64_t s = g.Put(src, std::strlen(src)), entry = g.Put("main", 5), tgt = g.Put(target, std::strlen(target) + 1);
+            *hr = static_cast<uint32_t>(g.Export("d3dcompiler_47.dll", "D3DCompile",
+                                                 {s, std::strlen(src), 0, defines, 0, entry, tgt, 0, 0, code_pp, err_pp}));
+            *err = g.R64(err_pp);
+            return g.R64(code_pp);
+        };
+        uint32_t hr = 0;
+        uint64_t err = 0;
+        const uint64_t vs_blob = compile(kImGuiVs, "vs_5_0", 0, &hr, &err);
+        assert(hr == S_OK && vs_blob && err == 0);
+        const uint64_t ps_blob = compile(kImGuiPs, "ps_5_0", 0, &hr, &err);
+        assert(hr == S_OK && ps_blob && err == 0);
+        vs = BlobBytes(g, vs_blob);
+        ps = BlobBytes(g, ps_blob);
+        for (const auto* b : {&vs, &ps}) {
+            assert(b->size() > 32 && std::memcmp(b->data(), "DXBC", 4) == 0);
+            bool signed_digest = false;   // DXC's validator fills the container digest (bytes 4..19)
+            for (int i = 4; i < 20; ++i) signed_digest = signed_digest || (*b)[i] != 0;
+            assert(signed_digest);
+        }
+        assert(hc->DxcCompiles() == 2);
+        // ID3DBlob is a real COM object: QueryInterface(IID_ID3DBlob), AddRef, Release.
+        {
+            const Iid iid_blob = MakeIid(0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02});
+            const uint64_t out = g.Alloc(8);
+            assert(g.Hr(vs_blob, slot::QI, {g.Put(iid_blob), out}) == S_OK && g.R64(out) == vs_blob);
+            assert(g.bridge->RefCount(vs_blob) == 2);
+            assert(g.Release(vs_blob) == 1);
+        }
+        // Defines (D3D_SHADER_MACRO {Name, Definition}, null-terminated).
+        {
+            const uint64_t name = g.Put("COLOR_VALUE", 12), val = g.Put("float4(1, 0, 0, 1)", 19);
+            const uint64_t macros[4] = {name, val, 0, 0};
+            const uint64_t blob = compile("float4 main() : SV_Target { return COLOR_VALUE; }\n", "ps_5_0",
+                                          g.Put(macros, sizeof(macros)), &hr, &err);
+            assert(hr == S_OK && blob);
+        }
+        // Invalid source: E_FAIL, no code, the messages blob says why.
+        const uint64_t bad = compile("float4 main() : SV_Target { return undefined_symbol; }\n", "ps_5_0", 0, &hr, &err);
+        assert(hr == 0x80004005u && bad == 0 && err != 0);
+        const std::vector<uint8_t> msg = BlobBytes(g, err);
+        const std::string text(msg.begin(), msg.end());
+        assert(text.find("undefined_symbol") != std::string::npos && text.find("error") != std::string::npos);
+
+        // The DXIL reaches a usable PSO through the bridge with ImGui 1.88's root signature
+        // (16 root constants b0 for the VS, one SRV table t0 for the PS, static sampler s0).
+        if (MetalShaderConverterLinked()) {
+            auto& br = *g.bridge;
+            const uint64_t out = g.Alloc(8);
+            assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+            const uint64_t factory = g.R64(out);
+            assert(g.Hr(factory, slot::EnumAdapters1, {0, out}) == S_OK);
+            const uint64_t adapter = g.R64(out);
+            assert(g.Export("d3d12.dll", "#101", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) == S_OK);
+            const uint64_t dev = g.R64(out);
+            RootSignatureDesc rsd;
+            rsd.flags = 0x1 | 0x4 | 0x8 | 0x10;   // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | DENY_HULL/DOMAIN/GEOMETRY
+            RootParameter consts, table;
+            consts.type = kRootParam32BitConstants;
+            consts.num_32bit_values = 16;
+            consts.visibility = 1;
+            table.visibility = 5;
+            table.ranges.push_back({kRangeSrv, 1, 0, 0, 0, 0});
+            rsd.params = {consts, table};
+            StaticSampler smp;
+            smp.filter = 0x15;
+            smp.comparison_func = 8;
+            smp.visibility = 5;
+            rsd.samplers = {smp};
+            std::vector<uint8_t> blob;
+            std::string serr;
+            assert(SerializeRootSignature(rsd, blob, serr));
+            const uint64_t root_sig =
+                g.Create(dev, slot::CreateRootSignature, {0, g.Put(blob.data(), blob.size()), blob.size()}, IID_ID3D12RootSignature);
+            const size_t pending_before = br.PendingCalls().size();
+            uint8_t pso[656] = {};
+            const uint64_t vs_va = g.Com(vs_blob, slot::GetBufferPointer), ps_va = g.Com(ps_blob, slot::GetBufferPointer);
+            const uint64_t vs_len = vs.size(), ps_len = ps.size();
+            std::memcpy(pso, &root_sig, 8);
+            std::memcpy(pso + 8, &vs_va, 8);
+            std::memcpy(pso + 16, &vs_len, 8);
+            std::memcpy(pso + 24, &ps_va, 8);
+            std::memcpy(pso + 32, &ps_len, 8);
+            const uint32_t mask = 0xF, all = 0xFFFFFFFFu, solid = 3, none = 1, tri = 3, one = 1, rgba8 = 28, rg32f = 16;
+            std::memcpy(pso + 128 + 36, &mask, 4);
+            std::memcpy(pso + 448, &all, 4);
+            std::memcpy(pso + 452, &solid, 4);
+            std::memcpy(pso + 456, &none, 4);
+            std::memcpy(pso + 452 + 24, &one, 4);
+            // ImDrawVert: pos (R32G32_FLOAT) @0, uv (R32G32_FLOAT) @8, col (R8G8B8A8_UNORM) @16.
+            uint8_t elems[3][32] = {};
+            const uint64_t n_pos = g.Put("POSITION", 9), n_uv = g.Put("TEXCOORD", 9), n_col = g.Put("COLOR", 6);
+            const uint32_t eight = 8, sixteen = 16;
+            std::memcpy(elems[0], &n_pos, 8);
+            std::memcpy(elems[0] + 12, &rg32f, 4);
+            std::memcpy(elems[1], &n_uv, 8);
+            std::memcpy(elems[1] + 12, &rg32f, 4);
+            std::memcpy(elems[1] + 20, &eight, 4);
+            std::memcpy(elems[2], &n_col, 8);
+            std::memcpy(elems[2] + 12, &rgba8, 4);
+            std::memcpy(elems[2] + 20, &sixteen, 4);
+            const uint64_t elems_va = g.Put(elems, sizeof(elems));
+            const uint32_t three = 3;
+            std::memcpy(pso + 552, &elems_va, 8);
+            std::memcpy(pso + 560, &three, 4);
+            std::memcpy(pso + 572, &tri, 4);
+            std::memcpy(pso + 576, &one, 4);
+            std::memcpy(pso + 580, &rgba8, 4);
+            std::memcpy(pso + 616, &one, 4);
+            const uint64_t pipeline = g.Create(dev, slot::CreateGraphicsPipelineState, {g.Put(pso, sizeof(pso))}, IID_ID3D12PipelineState);
+            assert(pipeline != 0);
+            if (br.PendingCalls().size() != pending_before)
+                for (const auto& kv : br.PendingCalls()) std::fprintf(stderr, "  pending %s x%llu\n", kv.first.c_str(), (unsigned long long)kv.second);
+            assert(br.PendingCalls().size() == pending_before);   // usable: no "created but cannot draw"
+            std::cout << "[x64_d3d12_bridge] D3DCompile ImGui VS/PS -> DXIL -> PSO OK (" << vs.size() << " + " << ps.size()
+                      << " bytes)" << std::endl;
+        }
+    }
+    {
+        // Second run: a new compiler over the same cache serves both without DXC.
+        macky::X64D3d12BridgeConfig cfg;
+        auto hc = std::shared_ptr<HlslCompiler>(CreateDxcHlslCompiler(cache));
+        cfg.hlsl_compiler = hc;
+        Guest g(cfg);
+        const uint64_t code_pp = g.Alloc(8);
+        const uint64_t s = g.Put(kImGuiVs, std::strlen(kImGuiVs)), entry = g.Put("main", 5), tgt = g.Put("vs_5_0", 7);
+        assert(g.Export("d3dcompiler_47.dll", "D3DCompile", {s, std::strlen(kImGuiVs), 0, 0, 0, entry, tgt, 0, 0, code_pp, 0}) == S_OK);
+        assert(BlobBytes(g, g.R64(code_pp)) == vs && hc->DxcCompiles() == 0);
+    }
+    if (DIR* d = opendir(cache.c_str())) {
+        while (dirent* e = readdir(d)) if (e->d_name[0] != '.') unlink((cache + "/" + e->d_name).c_str());
+        closedir(d);
+    }
+    rmdir(cache.c_str());
+    std::cout << "[x64_d3d12_bridge] D3DCompile (DXC) OK" << std::endl;
+}
+
 int main() {
     char rts0_tmpl[] = "/tmp/macky_rts0_XXXXXX";
     const std::string rts0_dir = mkdtemp(rts0_tmpl) ? std::string(rts0_tmpl) : std::string();
@@ -2147,6 +2338,7 @@ int main() {
     TestResourcesBridge();
     TestDeviceInterfaces();
     TestUavClearBridge();
+    TestD3DCompile();
     {
         std::string first;
         const size_t n = CountRts0(rts0_dir, &first);
