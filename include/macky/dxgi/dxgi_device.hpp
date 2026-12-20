@@ -1,6 +1,7 @@
 #pragma once
 
 #include "macky/dxgi/dxgi_types.hpp"
+#include "macky/dxgi/present_dump.hpp"
 #include "macky/gpu/gpu_device.hpp"
 
 #include <cstdint>
@@ -190,6 +191,11 @@ public:
     gpu::GpuPresenter* Presenter() const { return presenter_.get(); }
     gpu::GpuTimeline LastPresentTimeline() const { return last_present_timeline_; }
 
+    // Back buffer dump at Present (present_dump.hpp). The factory turns it on from
+    // MACKY_DUMP_PRESENT_DIR; tests pass a config. A disabled config removes it (flushing first).
+    void EnableDump(PresentDumpConfig config);
+    PresentDumper* Dumper() const { return dumper_.get(); }
+
 private:
     friend class DxgiFactory;
     DxgiSwapChain(gpu::GpuDevice& device, const DXGI_SWAP_CHAIN_DESC1& desc);
@@ -205,6 +211,7 @@ private:
     uint64_t dropped_frames_ = 0;
     gpu::GpuTimeline last_present_timeline_ = 0;
     std::unique_ptr<gpu::GpuPresenter> presenter_;
+    std::unique_ptr<PresentDumper> dumper_;   // nullptr = off (the normal case)
 };
 
 // ---- Factory ---------------------------------------------------------------------------------

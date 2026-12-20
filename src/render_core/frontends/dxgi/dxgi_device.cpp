@@ -426,7 +426,15 @@ HRESULT DxgiAdapter::GetDesc1(DXGI_ADAPTER_DESC1* out) const {
 DxgiSwapChain::DxgiSwapChain(gpu::GpuDevice& device, const DXGI_SWAP_CHAIN_DESC1& desc)
     : device_(device), desc_(desc) {}
 
-DxgiSwapChain::~DxgiSwapChain() { DestroyBuffers(); }
+DxgiSwapChain::~DxgiSwapChain() {
+    dumper_.reset();   // flushes: captures in flight still reference the device, not the buffers
+    DestroyBuffers();
+}
+
+void DxgiSwapChain::EnableDump(PresentDumpConfig config) {
+    dumper_.reset();
+    if (config.Enabled()) dumper_ = std::make_unique<PresentDumper>(device_, std::move(config));
+}
 
 bool DxgiSwapChain::CreateBuffers() {
     gpu::GpuTextureDesc td;
@@ -493,17 +501,17 @@ HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuC
         return DXGI_ERROR_INVALID_CALL;
     if (flags & DXGI_PRESENT_TEST) return S_OK;   // occlusion probe: nothing is presented
 
-    if (presenter_) {
-        presenter_->SetInterval(sync_interval);
+    // Back buffer dump (off: one pointer test). The copy goes into the list that carries the frame.
+    const bool dump = dumper_ && (dumper_->Poll(), dumper_->Wants(present_count_ + 1));
+    if (presenter_ || dump) {
+        if (presenter_) presenter_->SetInterval(sync_interval);
         gpu::GpuTexture* src = buffers_[index_];
-        if (list) {
-            if (!presenter_->Present(list, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
-        } else {
-            gpu::GpuCommandList* own = device_.BeginCommandList();
-            if (!own) return E_FAIL;
-            if (!presenter_->Present(own, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
-            last_present_timeline_ = device_.Submit(own);
-        }
+        gpu::GpuCommandList* own = list ? nullptr : device_.BeginCommandList();
+        gpu::GpuCommandList* target = list ? list : own;
+        if (!target) return E_FAIL;
+        if (dump) dumper_->Capture(target, src, present_count_ + 1);
+        if (presenter_ && !presenter_->Present(target, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
+        if (own) last_present_timeline_ = device_.Submit(own);
     }
     // Flip model: the next back buffer is current even when the frame was dropped.
     index_ = (index_ + 1) % desc_.BufferCount;
@@ -569,6 +577,8 @@ HRESULT DxgiFactory::CreateSwapChainForLayer(gpu::GpuDevice& device, void* ca_me
         if (!sc->presenter_->Attach(ca_metal_layer)) return E_INVALIDARG;
     }
     if (!sc->CreateBuffers()) return E_OUTOFMEMORY;
+    static const PresentDumpConfig dump_env = PresentDumpConfig::FromEnv();
+    if (dump_env.Enabled()) sc->EnableDump(dump_env);
     *out = std::move(sc);
     return S_OK;
 }

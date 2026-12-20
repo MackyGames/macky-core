@@ -94,6 +94,7 @@ add_library(macky_core STATIC
     src/render_core/gpu/gpu_metal4.mm
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
+    src/render_core/frontends/dxgi/present_dump.cpp
     src/render_core/frontends/dxgi/dxgi_metal.mm
     src/render_core/frontends/d3d12/d3d12_device.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
@@ -827,6 +828,12 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_d3d12_metal4 PRIVATE -UNDEBUG)
 
     add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
+
+    add_executable(test_dxgi_present_dump tests/test_dxgi_present_dump.cpp)
+    target_link_libraries(test_dxgi_present_dump PRIVATE macky_core)
+    target_compile_options(test_dxgi_present_dump PRIVATE -UNDEBUG)
+    add_test(NAME dxgi_present_dump COMMAND test_dxgi_present_dump)
+    set_tests_properties(dxgi_present_dump PROPERTIES TIMEOUT 60)
 
     add_executable(test_d3d12_queues tests/test_d3d12_queues.cpp)
     target_link_libraries(test_d3d12_queues PRIVATE macky_core)
