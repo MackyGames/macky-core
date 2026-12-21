@@ -3,10 +3,11 @@
 // and reports the mixer's health. Development tool: nothing of the game is copied or written.
 //
 //   x64_fmod_probe <dir with fmodstudio.dll> <bank> [<bank>...] [--event <event:/path>] [--instances N] [--seconds N]
-//                  [--busy N] [--spu N] [--list]
+//                  [--busy N] [--spu N] [--at X,Y,Z] [--list]
 //   MACKY_AUDIO_STATS=2 MACKY_AUDIO_WAV=out.wav: see x64_shims_wasapi.hpp. Sound plays on the default output.
 //   MACKY_X64_DLL_MODULES=<dir>: run the DLLs' native modules (macky_recomp <dll> --dll-cache <dir>).
 //
+// --at places the event around the listener, which looks at +Z with +X to its right (a 3D event pans to those speakers).
 // --busy N adds N guest threads that never wait (what a loading game does to the mixer). --list prints the event paths.
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
@@ -33,7 +34,8 @@ struct Options {
     std::vector<std::string> banks;
     int seconds = 10, busy = 0, instances = 1;
     uint64_t spu = 3000; // the rate the AoM harness uses
-    bool list = false;
+    bool list = false, placed = false;
+    float at[3] = {};
 };
 
 struct Probe {
@@ -52,6 +54,12 @@ struct Probe {
         const uint32_t r = static_cast<uint32_t>(ex.CallGuest(f, a));
         if (r && !ex.GuestCallFailed()) std::fprintf(stderr, "%s: FMOD error %u\n", name, r);
         return ex.GuestCallFailed() ? ~0u : r;
+    }
+    bool Place(uint64_t inst) { // FMOD_3D_ATTRIBUTES: position, velocity, forward, up
+        if (!o.placed) return true;
+        const float a[12] = {o.at[0], o.at[1], o.at[2], 0, 0, 0, 0, 0, 1, 0, 1, 0};
+        const uint64_t p = ex.HeapAlloc(sizeof a, true);
+        return ex.WriteMem(p, a, sizeof a) && !Studio("FMOD_Studio_EventInstance_Set3DAttributes", {inst, p});
     }
     void Sleep(uint32_t ms) { ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "Sleep"), {ms}); }
     uint64_t Ptr(uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; }
@@ -108,11 +116,11 @@ struct Probe {
         if (!desc) { std::fprintf(stderr, "event not found\n"); return false; }
         if (Studio("FMOD_Studio_EventDescription_CreateInstance", {desc, out})) return false;
         uint64_t inst = Ptr(out);
-        if (Studio("FMOD_Studio_EventInstance_Start", {inst})) return false;
+        if (!Place(inst) || Studio("FMOD_Studio_EventInstance_Start", {inst})) return false;
         for (int i = 1; i < o.instances; ++i) {
             if (Studio("FMOD_Studio_EventDescription_CreateInstance", {desc, out})) return false;
             inst = Ptr(out);
-            if (Studio("FMOD_Studio_EventInstance_Start", {inst})) return false;
+            if (!Place(inst) || Studio("FMOD_Studio_EventInstance_Start", {inst})) return false;
         }
         for (int i = 0; i < o.busy; ++i) ex.CreateGuestThread(kCode + 0x100, 0, {});
         const auto t0 = std::chrono::steady_clock::now();
@@ -139,13 +147,14 @@ int main(int argc, char** argv) {
         else if (a == "--seconds") o.seconds = std::atoi(next().c_str());
         else if (a == "--busy") o.busy = std::atoi(next().c_str());
         else if (a == "--instances") o.instances = std::atoi(next().c_str());
+        else if (a == "--at") o.placed = std::sscanf(next().c_str(), "%f,%f,%f", &o.at[0], &o.at[1], &o.at[2]) == 3;
         else if (a == "--spu") o.spu = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--list") o.list = true;
         else if (o.dir.empty()) o.dir = a;
         else o.banks.push_back(a);
     }
     if (o.dir.empty() || o.banks.empty()) {
-        std::fprintf(stderr, "usage: x64_fmod_probe <dir with fmodstudio.dll> <bank>... [--event P] [--instances N] [--seconds N] [--busy N] [--spu N] [--list]\n");
+        std::fprintf(stderr, "usage: x64_fmod_probe <dir with fmodstudio.dll> <bank>... [--event P] [--instances N] [--seconds N] [--busy N] [--spu N] [--at X,Y,Z] [--list]\n");
         return 2;
     }
     Probe p{o};
