@@ -61,6 +61,17 @@ The cycle that closes "Preparing the game" without reinstalling: testers send wh
 - **Seeds:** `macky_seed keygen|public-key|publish` builds `version.json` + `.sig` (Ed25519) + `pso_manifest.tsv` + `exec.bin.gz` + `edges.txt.gz` from `<repo>/data/`. The private key lives outside the repo (0600) and the public one goes into the game. Same signature and format from the Worker (today) or GitHub Releases of `macky-games` (later): only the base URL changes.
 - **Rules:** IPs, paths and personal identifiers are never stored; no keys, tokens or R2 credentials in the repo; the data that reaches the repo is metadata only (hashes, offsets, edges), as the org's base rule requires.
 
+## Audio: spatial audio is the rule (for all games)
+
+Esteban's decision, 2026-12-21, extending what `sims2-mac` already has. It applies to every audio path in macky-core: DirectSound, WASAPI, XAudio2 and those to come.
+
+- **Every audio path supports surround and spatial audio, on by default** (`MACKY_AUDIO_ESPACIAL=auto`). An audio path that only does stereo is not finished.
+- **The game must be able to give us its channels:** if its engine asks the device for the layout, it is offered a multichannel one (5.1 or 7.1) even when the Mac's output is stereo, so its own surround or home-theater mix is used.
+- **One shared output layer.** Multichannel device: channels go straight to their speakers. Stereo device: the channel bed goes through `AUSpatialMixer`. A new audio API plugs into that layer; it does not write its own.
+- **Do not invent surround.** A game that only sends stereo keeps the flat, bit-for-bit path; there is no artificial upmix.
+- **Always with a way out:** `MACKY_AUDIO_ESPACIAL=0` turns it off, and if the AU fails it falls back to the flat mix without cutting out.
+- **No new permission prompts** for spatial audio. Head tracking or a personalized profile only if they need none.
+
 ## Audio: DirectSound on CoreAudio (for all games)
 
 `src/win32_shims/dsound_coreaudio.cpp`. All of the game's buffers are mixed into 8 channels (FL FR C LFE Ls Rs Lb Rb; a multichannel buffer puts each channel on its speaker according to `dwChannelMask`) and go out through a 44.1 kHz `AudioQueue`. With an external clock (the x86 bridge) the mix goes through a FIFO that the callback drains.
