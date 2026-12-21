@@ -138,6 +138,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_com.cpp
     src/x64_recomp/x64_shims_wasapi.cpp
     src/audio/host_output_coreaudio.cpp
+    src/audio/spatial.cpp
     src/x64_recomp/x64_shims_winrt.cpp
     src/x64_recomp/x64_shims_msxml_sax.cpp
     src/x64_recomp/x64_shims_oleaut32.cpp
