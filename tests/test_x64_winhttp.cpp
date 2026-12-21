@@ -647,6 +647,19 @@ void TestOptionsAndTimeouts(Guest& g, uint16_t port) {
     assert(g.C("WinHttpQueryOption", {rq, wh::kOptionMaxHttpAutomaticRedirects, kBuf, kLen}) == 1 &&
            g.U32(kBuf) == 3);
 
+    // CLIENT_CERT_CONTEXT: libHttpClient sets WINHTTP_NO_CLIENT_CERT_CONTEXT (NULL, 0) on every HTTPS request and gives up
+    // with HRESULT_FROM_WIN32(last error) when it fails (libHttpClient.Win32.dll 0x18001d12b). Request handles over https
+    // only; a real certificate is not implemented and must not be reported as set.
+    const uint64_t srq = OpenRequest(g, cn, u"GET", u"/hello", wh::kFlagSecure);
+    assert(g.C("WinHttpSetOption", {srq, wh::kOptionClientCertContext, 0, 0}) == 1 && g.LastError() == 0);
+    assert(g.C("WinHttpSetOption", {srq, wh::kOptionClientCertContext, kOpt, 40}) == 0 &&
+           g.LastError() == wh::kErrInvalidOption);
+    assert(g.C("WinHttpSetOption", {rq, wh::kOptionClientCertContext, 0, 0}) == 0 &&
+           g.LastError() == wh::kErrIncorrectHandleState);
+    assert(g.C("WinHttpSetOption", {ses, wh::kOptionClientCertContext, 0, 0}) == 0 &&
+           g.LastError() == wh::kErrIncorrectHandleType);
+    assert(g.C("WinHttpCloseHandle", {srq}) == 1);
+
     // inert-but-accepted options
     g.ex->WriteU32(kOpt, 1);
     assert(g.C("WinHttpSetOption", {ses, wh::kOptionAutologonPolicy, kOpt, 4}) == 1);

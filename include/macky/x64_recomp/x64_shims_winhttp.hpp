@@ -79,7 +79,7 @@ inline constexpr uint32_t kOptionCallback = 1, kOptionResolveTimeout = 2, kOptio
                           kOptionConnectRetries = 4, kOptionSendTimeout = 5, kOptionReceiveTimeout = 6,
                           kOptionReceiveResponseTimeout = 7, kOptionHandleType = 9, kOptionParentHandle = 21,
                           kOptionSecurityFlags = 31, kOptionUrl = 34, kOptionSecurityKeyBitness = 36,
-                          kOptionProxy = 38, kOptionUserAgent = 41, kOptionContextValue = 45,
+                          kOptionProxy = 38, kOptionUserAgent = 41, kOptionContextValue = 45, kOptionClientCertContext = 47,
                           kOptionDisableFeature = 63, kOptionCodepage = 68, kOptionAutologonPolicy = 77,
                           kOptionEnableFeature = 79, kOptionSecureProtocols = 84, kOptionRedirectPolicy = 88,
                           kOptionMaxHttpAutomaticRedirects = 89, kOptionHttpVersion = 59;

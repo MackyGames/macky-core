@@ -1484,6 +1484,15 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
         const uint64_t buf_va = e.Arg(2);
         const uint64_t buflen_va = e.Arg(3);
         if (!buflen_va) return Fail(cpu, e, kErrInvalidParameter);
+            case kOptionClientCertContext: {
+                // NULL is WINHTTP_NO_CLIENT_CERT_CONTEXT: "if the server asks for a client certificate, send none", which
+                // is what this TLS path does (a handshake without an identity). Handle checks as Wine request.c.
+                if (o->type != kHandleTypeRequest) return Fail(cpu, e, kErrIncorrectHandleType);
+                if (!(o->flags & kFlagSecure)) return Fail(cpu, e, kErrIncorrectHandleState);
+                if (!buf_va) return Ok(cpu, e);
+                std::fprintf(stderr, "[x64 winhttp] pending: WINHTTP_OPTION_CLIENT_CERT_CONTEXT with a certificate\n");
+                return Fail(cpu, e, kErrInvalidOption);
+            }
         uint32_t buflen = 0; e.ReadU32(buflen_va, buflen);
         auto out32 = [&](uint32_t v) {
             if (!buf_va || buflen < 4) { e.WriteU32(buflen_va, 4); return Fail(cpu, e, kErrInsufficientBuffer); }
