@@ -6,6 +6,7 @@
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_http_trace.hpp"
 #include "macky/x64_recomp/x64_shims_winhttp.hpp"
 
 #include <arpa/inet.h>
@@ -975,3 +976,13 @@ int main() {
               "options, timeouts, callbacks, proxy, CrackUrl/CreateUrl OK");
     return 0;
 }
+// What a MACKY_X64_HTTP_TRACE line may show of a request target.
+void TestTracePath() {
+    using macky::http_trace::SafePath;
+    assert(SafePath("/Client/LoginWithSteam?sdk=x&ticket=SECRET") == "/Client/LoginWithSteam");
+    assert(SafePath("/u/76561190000000000/items") == "/u/*/items");
+    assert(SafePath("/t/abcdefghijklmnopqrstuvwxyzabcdefghijklmnop") == "/t/*");
+    assert(SafePath("/v2/a.png#SECRET") == "/v2/a.png");
+}
+
+    TestTracePath();

@@ -6,6 +6,7 @@
 
 #include "macky/x64_recomp/x64_shims_wininet.hpp"
 
+#include "macky/x64_recomp/x64_http_trace.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -24,6 +25,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -940,7 +942,37 @@ bool CrackUrlHandler(R& cpu, E& e) {
 void RegisterX64WinInetShims(X64HybridExecutor& ex) {
     using H = X64HybridExecutor::ImportHandler;
     auto st = std::make_shared<State>();
-    auto reg = [&](const char* name, H h) { ex.RegisterImport(std::string("wininet.dll!") + name, std::move(h)); };
+    const bool trace = http_trace::Enabled(); // x64_http_trace.hpp: what a line may carry
+    auto describe = [st](uint64_t h) {
+        Obj* o = st->Find(h);
+        if (!o || o->type != kHandleTypeHttpRequest) return std::string();
+        const Request& rq = static_cast<const Request&>(*o);
+        Obj* co = st->Find(rq.connect_handle);
+        std::string s = " " + rq.verb + " " + (co ? static_cast<const Connect*>(co)->server : std::string("?")) +
+                        http_trace::SafePath(rq.path);
+        if (rq.state >= 2) s += " status " + std::to_string(rq.status);
+        return s;
+    };
+    auto reg = [&](const char* name, H h) {
+        if (trace) {
+            h = [name, describe, h = std::move(h)](R& cpu, E& e) {
+                const uint64_t a0 = e.Arg(0), a1 = e.Arg(1);
+                const bool option = std::strstr(name, "Option") != nullptr;
+                std::string what = describe(a0);
+                const bool ok = h(cpu, e);
+                const uint64_t ret = cpu.gpr[R::RAX];
+                uint32_t err = 0;
+                e.ReadU32(e.Teb() + kTebLastError, err);
+                if (std::strncmp(name, "HttpOpenRequest", 15) == 0) what = describe(ret);
+                else if (std::strncmp(name, "HttpSendRequest", 15) == 0) what = describe(a0);
+                if (option) what += " option " + std::to_string(static_cast<uint32_t>(a1));
+                std::fprintf(stderr, "[wininet] %s(0x%llx)%s -> 0x%llx err %u\n", name, (unsigned long long)a0, what.c_str(),
+                             (unsigned long long)ret, ret ? 0u : err);
+                return ok;
+            };
+        }
+        ex.RegisterImport(std::string("wininet.dll!") + name, std::move(h));
+    };
 
     // ---- InternetOpenA / InternetOpenW -----------------------------------------------------------------------------
     auto regOpen = [&](const char* name, bool wide) {

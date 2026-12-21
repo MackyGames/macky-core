@@ -4,6 +4,7 @@
 
 #include "macky/x64_recomp/x64_shims_winhttp.hpp"
 
+#include "macky/x64_recomp/x64_http_trace.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -929,13 +930,60 @@ uint32_t SetComp(E& e, uint64_t uc, uint64_t ptr_off, uint64_t len_off, uint64_t
 void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
     using H = X64HybridExecutor::ImportHandler;
     auto st = std::make_shared<State>();
-    auto reg = [&](const char* name, H h) { ex.RegisterImport(std::string("winhttp.dll!") + name, std::move(h)); };
+    const bool trace = http_trace::Enabled();
+    auto reg = [&](const char* name, H h) {
+        if (trace) h = Traced(st, name, std::move(h));
+        ex.RegisterImport(std::string("winhttp.dll!") + name, std::move(h));
+    };
 
     // ---- WinHttpOpen -----------------------------------------------------------------------------------------------
     reg("WinHttpOpen", [st](R& cpu, E& e) {
         const std::string agent = ReadWideZ(e, e.Arg(0));
         const uint32_t access = static_cast<uint32_t>(e.Arg(1));
         const std::string proxy = ReadWideZ(e, e.Arg(2));
+// ------------------------------------------------------------------------------------------------------------------
+// MACKY_X64_HTTP_TRACE (x64_http_trace.hpp: what a line may carry)
+// ------------------------------------------------------------------------------------------------------------------
+
+std::string DescribeHandle(State& st, uint64_t h) {
+    Obj* o = st.Find(h);
+    if (!o || o->type != kHandleTypeRequest) return {};
+    const Request& rq = static_cast<const Request&>(*o);
+    Obj* co = st.Find(rq.connect_handle);
+    std::string s = " " + rq.verb + " " + ((rq.flags & kFlagSecure) ? "https://" : "http://") +
+                    (co ? static_cast<const Connect*>(co)->server : std::string("?")) + http_trace::SafePath(rq.path);
+    if (rq.state >= 2) s += " status " + std::to_string(rq.status);
+    return s;
+}
+
+X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* name, X64HybridExecutor::ImportHandler h) {
+    return [st, name, h = std::move(h)](R& cpu, E& e) {
+        uint64_t caller = 0;
+        e.ReadU64(cpu.gpr[R::RSP], caller);
+        const uint64_t a0 = e.Arg(0), a1 = e.Arg(1), a2 = e.Arg(2), a3 = e.Arg(3);
+        const std::string fn = name;
+        std::string what = DescribeHandle(*st, a0); // before the call: WinHttpCloseHandle drops the object
+        if (fn == "WinHttpSetOption") {
+            what += " option " + std::to_string(static_cast<uint32_t>(a1)) + (a2 ? "" : " NULL") + " len " +
+                    std::to_string(static_cast<uint32_t>(a3));
+        } else if (fn == "WinHttpQueryOption") what += " option " + std::to_string(static_cast<uint32_t>(a1));
+        else if (fn == "WinHttpQueryHeaders") what += " level " + std::to_string(static_cast<uint32_t>(a1));
+        else if (fn == "WinHttpConnect") what += " " + ReadWideZ(e, a1) + ":" + std::to_string(static_cast<uint16_t>(a2));
+        else if (fn == "WinHttpSendRequest") what += " body " + std::to_string(static_cast<uint32_t>(e.Arg(4))) + "/" +
+                                                     std::to_string(static_cast<uint32_t>(e.Arg(5)));
+        else if (fn == "WinHttpWriteData" || fn == "WinHttpReadData") what += " bytes " + std::to_string(static_cast<uint32_t>(a2));
+        const bool ok = h(cpu, e);
+        const uint64_t ret = cpu.gpr[R::RAX];
+        uint32_t err = 0;
+        e.ReadU32(e.Teb() + kTebLastError, err);
+        if (fn == "WinHttpOpenRequest") what = DescribeHandle(*st, ret);
+        else if (fn == "WinHttpReceiveResponse") what = DescribeHandle(*st, a0);
+        std::fprintf(stderr, "[winhttp] %s(0x%llx)%s -> 0x%llx err %u from 0x%llx\n", name, (unsigned long long)a0, what.c_str(),
+                     (unsigned long long)ret, ret ? 0u : err, (unsigned long long)caller);
+        return ok;
+    };
+}
+
         const std::string bypass = ReadWideZ(e, e.Arg(3));
         const uint32_t flags = static_cast<uint32_t>(e.Arg(4));
         if (access != kAccessTypeDefaultProxy && access != kAccessTypeNoProxy &&
