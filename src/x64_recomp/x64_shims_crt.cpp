@@ -40,6 +40,7 @@
 #include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
+#include "macky/x64_recomp/x64_shims_xinput.hpp"
 #include "macky/x64_recomp/x64_shims_version.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
@@ -5924,6 +5925,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         uint64_t h = get_module(e, name);
         if (!h && (flags & 0x62) == 0) h = e.LoadGuestDllFromDirectory(name);
         if (e.GuestCallFailed()) return true;
+        if (!h && xinput::IsInboxDll(NormalizeDll(name))) h = e.AddLoaderModule(NormalizeDll(name)); // System32
         if (!h) SetLastError(e, kErrorModNotFound);
         Ret(cpu, h);
         return true;
@@ -7454,6 +7456,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         RegisterX64Win32OpsShims(ex, std::move(oo));
     }
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps
+    RegisterX64XinputShims(ex);            // xinput1_4 / 9_1_0: no controller connected
     RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal
     RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)
     {   // steam_api64.dll over the real steam_bridge: steam_appid.txt is looked up in the install folder, the command line
