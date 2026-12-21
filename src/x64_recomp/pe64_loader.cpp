@@ -175,6 +175,35 @@ bool Pe64Image::MapRva(uint32_t rva, uint32_t& out_offset, size_t& out_avail) co
     return true;
 }
 
+bool Pe64Image::Rebase(uint64_t new_base) {
+    if (new_base == image_base_) return true;
+    const Pe64DataDirectory dir = DataDirectory(Pe64Dir::BaseReloc);
+    if (dir.rva == 0 || dir.size == 0) return Fail("no relocations: the image only loads at its base");
+    const uint64_t delta = new_base - image_base_;
+    std::vector<uint8_t> raw = raw_;
+    for (uint32_t pos = 0; pos + 8 <= dir.size;) {
+        uint32_t page = 0, block = 0;
+        if (!ReadU32AtRva(dir.rva + pos, page) || !ReadU32AtRva(dir.rva + pos + 4, block)) break;
+        if (block < 8 || block > dir.size - pos) break;
+        for (uint32_t i = 0; i < (block - 8) / 2; ++i) {
+            uint16_t ent = 0;
+            if (!ReadU16AtRva(dir.rva + pos + 8 + i * 2, ent) || (ent >> 12) == 0) continue;
+            if ((ent >> 12) != 10) return Fail("relocation type other than DIR64");
+            uint32_t off = 0;
+            if (!RvaToOffset(page + (ent & 0xFFFu), off) || off + 8ull > raw.size()) return Fail("relocation outside the file data");
+            uint64_t v = 0;
+            std::memcpy(&v, &raw[off], 8);
+            v += delta;
+            std::memcpy(&raw[off], &v, 8);
+        }
+        pos += block;
+    }
+    uint32_t pe = 0;
+    std::memcpy(&pe, &raw[0x3C], 4);
+    std::memcpy(&raw[pe + 24 + 24], &new_base, 8); // OptionalHeader.ImageBase
+    return LoadFromBytes(std::move(raw));
+}
+
 bool Pe64Image::OverlayRva(uint32_t rva, const uint8_t* data, size_t size) {
     if (size == 0) return true;
     for (const auto& sec : sections_) {

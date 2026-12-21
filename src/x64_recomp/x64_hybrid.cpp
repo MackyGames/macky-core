@@ -1539,6 +1539,19 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 commit(r, 16);
                 return;
             }
+            case 0x2C: case 0x2D: case 0x2E: case 0x2F: { // VMASKMOVPS / VMASKMOVPD: load (2C, 2D), store (2E, 2F)
+                // The mask is the sign of each element of VEX.vvvv; an element masked out is not accessed (no fault).
+                if (!vex || pp != 1 || RmIsReg() || RexW()) Unsupported();
+                const int es = (op & 1) ? 8 : 4;
+                const uint64_t ea = Ea();
+                for (int i = 0; i < w / es; ++i) {
+                    if (!(a[es * i + es - 1] & 0x80)) continue;
+                    if (op < 0x2E) LoadBytes(ea + es * i, r + es * i, es);
+                    else StoreBytes(ea + es * i, Xmm(d) + es * i, es);
+                }
+                if (op < 0x2E) commit(r, w);
+                return;
+            }
             case 0x29: case 0x37: { // PCMPEQQ / PCMPGTQ
                 load2(w);
                 for (int i = 0; i < w / 8; ++i) {
@@ -2034,10 +2047,27 @@ void X64HybridExecutor::Interp::TwoByte() {
             WriteRM(size, r);
             break;
         }
-        case 0xAE: { // fences, LDMXCSR / STMXCSR
+        case 0xAE: { // fences, LDMXCSR / STMXCSR, FXSAVE / FXRSTOR
             DecodeModRM();
             if (RmIsReg()) break; // LFENCE / MFENCE / SFENCE
             switch (reg_ & 7) {
+                case 0: { // FXSAVE(64), 512 bytes. x87 is not modelled: its fields hold a fresh thread's state (FCW 0x27F, empty)
+                    uint8_t b[416] = {};
+                    const uint32_t mask = 0xFFFF; // MXCSR_MASK: DAZ is supported (FMOD's mixer sets it from here)
+                    b[0] = 0x7F; b[1] = 0x02;
+                    std::memcpy(b + 24, &cpu_.mxcsr, 4);
+                    std::memcpy(b + 28, &mask, 4);
+                    for (int i = 0; i < 16; ++i) std::memcpy(b + 160 + 16 * i, cpu_.ymm[i], 16);
+                    StoreBytes(Ea(), b, sizeof b); // bytes 416..511 are reserved: left as they are
+                    break;
+                }
+                case 1: { // FXRSTOR(64): MXCSR and XMM; the upper YMM halves stay
+                    uint8_t b[416];
+                    LoadBytes(Ea(), b, sizeof b);
+                    std::memcpy(&cpu_.mxcsr, b + 24, 4);
+                    for (int i = 0; i < 16; ++i) std::memcpy(cpu_.ymm[i], b + 160 + 16 * i, 16);
+                    break;
+                }
                 case 2: cpu_.mxcsr = static_cast<uint32_t>(Load(Ea(), 4)); break;
                 case 3: Store(Ea(), cpu_.mxcsr, 4); break;
                 case 6: case 7: (void)Ea(); break; // CLWB / CLFLUSH / CLFLUSHOPT (no-op on coherent UMA)
@@ -2405,11 +2435,40 @@ void X64HybridExecutor::Interp::Step() {
 // ---------------------------------------------------------------------------------------------
 // X64HybridExecutor
 
+void X64HybridExecutor::SetProcessParameters(std::u16string image_path, std::u16string command_line, std::u16string current_directory) {
+    params_image_ = std::move(image_path);
+    params_command_line_ = std::move(command_line);
+    params_directory_ = std::move(current_directory);
+    WriteProcessParameters();
+}
+
+void X64HybridExecutor::WriteProcessParameters() {
+    constexpr uint64_t p = kProcessParamsVa;
+    if (!WriteU32(p, 0x1000)) return; // not mapped yet: Reset writes it. MaximumLength
+    WriteU32(p + 0x04, 0x440);        // Length
+    WriteU32(p + 0x08, 1);            // Flags: RTL_USER_PROC_PARAMS_NORMALIZED (the strings are pointers)
+    uint64_t at = p + 0x1000;
+    auto text = [&](uint64_t field, const std::u16string& s, size_t max) { // UNICODE_STRING
+        const uint16_t n = static_cast<uint16_t>(std::min(s.size(), max) * 2), room = static_cast<uint16_t>(n + 2), zero = 0;
+        WriteMem(at, s.data(), n);
+        WriteMem(at + n, &zero, 2);
+        WriteMem(field, &n, 2);
+        WriteMem(field + 2, &room, 2);
+        WriteU64(field + 8, at);
+        at += (uint64_t{room} + 15) & ~15ull;
+    };
+    text(p + 0x38, params_directory_, 1024);     // CurrentDirectory.DosPath
+    text(p + 0x60, params_image_, 1024);         // ImagePathName
+    text(p + 0x70, params_command_line_, 16384); // CommandLine
+    WriteU64(kPebVa + 0x20, p);
+}
+
 bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     stack_size = (stack_size + 0xFFFF) & ~0xFFFFull;
     if (stack_size == 0) stack_size = 0x100000;
     if (!mem_.Map(kStackLimit, stack_size, "stack") || !mem_.Map(kTebVa, 0x2000, "teb") ||
-        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots, "heap_headers") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
+        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots, "heap_headers") ||
+        !mem_.Map(kProcessParamsVa, kProcessParamsSize, "process_parameters") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
         error_ = "cannot map system segments";
         return false;
     }
@@ -2429,6 +2488,7 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
         WriteU64(kPebVa + 0xF0, heaps_array);     // PEB.ProcessHeaps
         WriteU64(heaps_array, kHeapHeaderVa);
     }
+    WriteProcessParameters();
     // KUSER_SHARED_DATA static fields (Windows 10 22H2, build 19045, x64). Processor features
     // mirror the interpreter's CPUID; the counts mirror the host.
     {
@@ -2692,6 +2752,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     data_import_patches_.clear();
     guest_dll_dir_.clear();
     guest_dlls_.clear();
+    guest_dll_tls_.clear();
     next_guest_dll_base_ = 0x180000000ull;
     import_log_.clear();
     imports_dispatched_ = 0;
@@ -4034,6 +4095,9 @@ std::vector<X64Thread*> X64HybridExecutor::Threads() const {
     return out;
 }
 
+constexpr useconds_t kHostWakeSliceUs = 500; // AddHostWakeSource: a tenth of the shortest audio period in use
+static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 bool X64HybridExecutor::Scheduling(const X64Thread& t) const { return threads_.size() > 1 && (t.index != 0 || in_run_); }
 
 void X64HybridExecutor::UpdateQuantum() {
@@ -4081,6 +4145,8 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
             WriteU64(teb + 0x1000, t.tls_block);
         }
     }
+    for (const GuestDllTls& tls : guest_dll_tls_)
+        if (!AddThreadTlsBlock(teb, tls)) return nullptr;
     // RtlUserThreadStart(start, param) calls start(param) with RSP % 16 == 8 and returns into RtlExitUserThread.
     uint64_t rsp = ((base + size - 0x100) & ~0xFull) - 8;
     WriteU64(rsp, kThreadExitSentinel);
@@ -4122,6 +4188,8 @@ void X64HybridExecutor::WaitForToken(X64Thread& t) {
         if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
     }
     t.steps_in = StepsExecuted();
+    if (t.runnable_since_ns) t.token_wait_ns += HostNs() - t.runnable_since_ns;
+    t.runnable_since_ns = 0;
     UpdateQuantum();
     PublishProgress(t, t.cpu.rip);
     if (t.index == 0 && run_stop_pending_ && in_run_) throw ThreadUnwind{ThreadUnwind::Abort, 0};
@@ -4131,6 +4199,7 @@ void X64HybridExecutor::SwitchTo(X64Thread& cur, X64Thread& next) {
     if (&next == &cur) return;
     const uint64_t now = StepsExecuted();
     cur.steps += now - cur.steps_in;
+    cur.runnable_since_ns = cur.state == X64Thread::State::Runnable ? HostNs() : 0; // a blocked one: set when its wait ends
     {
         std::lock_guard<std::mutex> lock(sched_mu_);
         running_ = &next;
@@ -4153,18 +4222,45 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
                 return false;
             }
             t.state = X64Thread::State::Runnable;
+            t.runnable_since_ns = HostNs();
             return true;
         default: return false;
     }
 }
+
+bool X64HybridExecutor::HostWakeable(const X64Thread& t) const {
+    for (const auto& f : host_wake_)
+        if (f(t.id)) return true;
+    return false;
+}
+
+uint64_t X64HybridExecutor::CurrentThreadSteps() const {
+    const X64Thread& t = T();
+    return t.steps + (StepsExecuted() - t.steps_in);
+}
+
+uint64_t X64HybridExecutor::CurrentThreadTokenWaitNs() const { return T().token_wait_ns; }
 
 X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
     // kWallSync rule (1) at every switch: a sleeper wakes on real time even while another thread keeps the
     // virtual CPU busy below 100 steps/us; rule (3) holds back what a faster host ran ahead.
     if (WallSync()) SyncToWall();
     const size_t n = threads_.size();
+    static const bool honor_priority = [] { const char* e = std::getenv("MACKY_X64_PRIORITY"); return !e || std::strcmp(e, "0") != 0; }();
+    if (honor_priority && critical_quanta_ < kMaxCriticalQuanta) {
+        for (size_t k = 1; k <= n; ++k) { // time-critical threads first, round robin among them
+            X64Thread& t = *threads_[(cur.index + k) % n];
+            if (t.priority < kPriorityTimeCritical) continue;
+            if (&t == &cur ? cur_runnable : Eligible(t)) {
+                if (critical_quanta_++ == 0) interrupted_ = cur.index;
+                return &t;
+            }
+        }
+    }
+    const size_t from = critical_quanta_ ? interrupted_ : cur.index;
+    critical_quanta_ = 0;
     for (size_t k = 1; k <= n; ++k) {
-        X64Thread& t = *threads_[(cur.index + k) % n];
+        X64Thread& t = *threads_[(from + k) % n];
         if (&t == &cur && cur_runnable) return &cur;
         if (Eligible(t)) return &t;
     }
@@ -4175,6 +4271,26 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
         if (t.state == X64Thread::State::Blocked && t.suspend_count == 0 && !t.wait_infinite &&
             (!best || t.wait_deadline < best->wait_deadline))
             best = &t;
+    }
+    // A thread waiting for a host event (AddHostWakeSource): real time decides, not a jump of the clock. An infinite wait
+    // sleeps until the event; a timed one, at most its own duration, then the clock jumps as below.
+    if (!host_wake_.empty() && !WallSync()) {
+        bool host = false;
+        if (best) host = HostWakeable(*best);
+        else
+            for (const auto& t : threads_) host |= t->state == X64Thread::State::Blocked && t->suspend_count == 0 && HostWakeable(*t);
+        if (host) {
+            const uint64_t now = VirtualNow();
+            const uint64_t span = best ? (best->wait_deadline > now ? best->wait_deadline - now : 0) * 1000 : ~0ull;
+            const uint64_t from = HostNs();
+            while (!StopRequested() && HostNs() - from < span) {
+                usleep(kHostWakeSliceUs);
+                for (size_t k = 1; k <= n; ++k) {
+                    X64Thread& t = *threads_[(cur.index + k) % n];
+                    if (Eligible(t)) return &t;
+                }
+            }
+        }
     }
     if (!best) return nullptr;
     if (WallSync()) {
@@ -4212,6 +4328,13 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     // waiter would sit the lead out on top of what it asked.
     if (WallSync()) HoldLeadToWall(WallVirtualMicros());
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
+        if (!WallSync() && !host_wake_.empty() && HostWakeable(t)) {
+            const uint64_t from = HostNs();
+            while (!StopRequested() && (infinite || HostNs() - from < micros * 1000)) {
+                usleep(kHostWakeSliceUs);
+                if (ready()) return WaitResult::Ready;
+            }
+        }
         if (infinite) return WaitResult::Deadlock;
         if (!WallSync()) {
             AdvanceVirtualClock(micros);
@@ -4810,6 +4933,7 @@ bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
     }
     struct Fixed { uint64_t base, size; };
     const Fixed fixed[] = {{kStackLimit, stack_top_ - kStackLimit}, {kTebVa, 0x2000}, {kPebVa, 0x1000}, {kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots},
+                           {kProcessParamsVa, kProcessParamsSize},
                            {kHeapBase, heap_mapped_end_ - kHeapBase}};
     for (const Fixed& f : fixed) {
         if (f.size != 0 && addr >= f.base && addr < f.base + f.size) {

@@ -92,3 +92,12 @@ Compile time. What makes clang expensive is not the size of the code but its sha
 
   AoMRT build 26901076 (same host as the roots measurement above: 372,274,816 steps): static native instructions 89.6 % → **93.6 %**, step hook 8.3 % → 4.3 % (the top step-hook opcodes are now single bytes ~3,500 each, encrypted regions decoded as code). Compile 6 min 33 s, 422 MB. Boot: same steps per thread; step hooks 1,113 → 946 and the same 5.53 M interpreted steps, because the boot up to `_wcsupr_s` barely runs VEX; warm wall 1.51 s → 1.19 s.
 - Next: `vcomis*` native after #125; `cmpxchg`, `vcmpps`, `vblendvps`, `vinsertf128`; cases of the `switch` tables as resume points.
+
+## 7. The game's own DLLs
+
+- `macky_recomp <dll> --dll-cache <dir>` builds a module for a PE32+ DLL of the user's copy, and `SetGuestDllModuleDirectory(<dir>)` (or `MACKY_X64_DLL_MODULES=<dir>`) makes `LoadGuestDll` use it. The cache is on the user's Mac (`~/Library/Caches/macky/x64-dlls`): never in a repo, a bundle or an upload.
+- **Name:** `<dll>-<SHA-256, 32 digits>-<module ABI>.dylib`. An updated DLL or translator has no module and runs interpreted until one is built.
+- **Relocation:** translated code holds absolute addresses, and several DLLs prefer 0x180000000. Each DLL gets a base from its hash (`X64GuestDllModuleBase`: 0x7FF800000000 + slot x 16 MiB). `macky_recomp` relocates the image there before lifting, and the loader maps it there. If that range is taken, the DLL loads where it always did, interpreted, and says so on stderr. `--image-base` picks another base.
+- **At load** the loader compares the hash of the relocated code with the module's; each function is still checked on its first entry (section 4).
+- **Between modules** calls leave through the call hook. `X64State::fn_ok` is set on every entry to a module and restored after it, so the module ABI did not change.
+- AoM's FMOD 2.03.07 on an M-series Mac: `fmod.dll` 98.7 % and `fmodstudio.dll` 99.5 % of the instructions native, 51 s to build both. Mixing one 512-frame block (deadline 10667 us), interpreted to native, p50 / p99: one event 3883/3997 to 1228/1302 us, 16 instances 8281/9322 to 2112/2221 us (`x64_fmod_probe`).

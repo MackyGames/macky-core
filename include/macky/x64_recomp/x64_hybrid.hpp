@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <set>
 #include <string>
@@ -187,6 +188,10 @@ public:
     static constexpr uint64_t kHeapHeaderVa = 0x00000000'7FD00000ull; // below the 256 thread-TEB slots (down to 0x7FDD0000)
     static constexpr uint64_t kHeapHeaderSlot = 0x1000;
     static constexpr int kHeapHeaderSlots = 16;
+    // PEB.ProcessParameters (RTL_USER_PROCESS_PARAMETERS) and its strings. Every static CRT reads its Flags when a thread or the
+    // process ends (AppPolicy), so it is never NULL. Environment is left NULL: GetEnvironmentStrings is the way in.
+    static constexpr uint64_t kProcessParamsVa = 0x00000000'7FD20000ull;
+    static constexpr uint64_t kProcessParamsSize = 0x10000;
     static constexpr uint64_t kUserSharedData = 0x00000000'7FFE0000ull; // KUSER_SHARED_DATA (fixed by Windows)
     static constexpr uint64_t kTrampolineBase = 0x00007FFE'00000000ull;
     static constexpr uint64_t kTrampolineStride = 16;
@@ -224,8 +229,16 @@ public:
     static constexpr size_t kMaxThreads = 256;
     // Serial mode: steps a thread runs before the token moves on (1 ms of virtual time).
     static constexpr uint64_t kThreadQuantum = 100000;
+    // Threads at THREAD_PRIORITY_TIME_CRITICAL (SetThreadPriority: audio mixers) take the token before any other runnable
+    // thread and keep it at the end of a quantum, as Windows schedules them. After this many quanta in a row the others get
+    // one: unlike a PC there is a single virtual CPU, and a critical thread that spins must not stop the one it waits for.
+    static constexpr int kPriorityTimeCritical = 15;
+    static constexpr uint64_t kMaxCriticalQuanta = 50;
 
     X64HybridExecutor();
+    // What PEB.ProcessParameters holds: Windows paths and the command line, at most 32 KiB in all (the rest is cut).
+    // The directory is the one the process starts in: SetCurrentDirectory does not write it back.
+    void SetProcessParameters(std::u16string image_path, std::u16string command_line, std::u16string current_directory);
     ~X64HybridExecutor();
     X64HybridExecutor(const X64HybridExecutor&) = delete;
     X64HybridExecutor& operator=(const X64HybridExecutor&) = delete;
@@ -278,6 +291,9 @@ public:
     // Directory on the host where the game's own PE32+ DLLs live (e.g. PlayFab*.dll). When set, an
     // unshimmed import from a non-system DLL found there is loaded lazily on first call.
     void SetGuestDllDirectory(const std::string& host_dir);
+    // Where `macky_recomp <dll> --dll-cache <dir>` left the native modules of guest DLLs (x64_guest_dll_cache.hpp). A DLL
+    // that has one there is mapped at the base it was built for and runs natively. Default: MACKY_X64_DLL_MODULES, or none.
+    void SetGuestDllModuleDirectory(const std::string& host_dir) { guest_dll_module_dir_ = host_dir; }
     // Maps a PE32+ DLL from disk, relocates it if its preferred ImageBase is taken, recursively loads
     // dependent game DLLs, binds its IAT (forwarding data imports and shims), runs TLS callbacks and
     // DllMain(DLL_PROCESS_ATTACH), and patches matching main-image IAT slots. Returns base or 0.
@@ -428,6 +444,14 @@ public:
     // micros == 0 with !infinite polls once without giving up the token.
     enum class WaitResult { Ready, Timeout, Deadlock };
     WaitResult BlockCurrentThread(const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
+    // Waits a host thread can end (an audio device's callback): `wakeable(tid)` says whether guest thread `tid` is waiting for
+    // one now. When nobody can run and the nearest deadline (or an infinite wait) is such a thread's, the host sleeps in short
+    // slices and re-checks the waits, up to the wait's real duration, instead of jumping the clock or reporting a deadlock.
+    // Token held; set at registration time.
+    void AddHostWakeSource(std::function<bool(uint32_t tid)> wakeable) { host_wake_.push_back(std::move(wakeable)); }
+    // Token accounting of the calling guest thread: instructions it ran and host time it spent waiting for its turn.
+    uint64_t CurrentThreadSteps() const;
+    uint64_t CurrentThreadTokenWaitNs() const;
     // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none.
     bool YieldCurrentThread();
     // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
@@ -637,9 +661,15 @@ private:
     };
     class Interp; // decoder + interpreter (x64_hybrid.cpp)
     friend class Interp;
-    struct NativeModule; // x64_native.cpp
+    struct NativeModule;  // x64_native.cpp: one image's
+    struct NativeModules; // ... and all of them
     friend struct NativeHooks;
-    std::shared_ptr<NativeModule> native_;
+    std::shared_ptr<NativeModules> native_;
+    std::shared_ptr<NativeModule> OpenNativeModule(const std::string& path, std::string& error_out) const; // checks the ABI
+    static uint64_t NativeModuleBase(const NativeModule& m);
+    // Checks the base and the code as loaded, and takes the module.
+    bool AttachNativeModule(std::shared_ptr<NativeModule> m, uint64_t image_base, uint64_t image_size,
+                            const std::vector<Pe64Section>& sections, std::string& error_out);
     X64RunResult native_stop_{};          // a stop inside a hook, reported by the RunLoop that entered native code
     bool nested_abandoned_ = false;       // RunLoop with stop_rsp: the guest left that frame without returning
     uint64_t interp_steps_ = 0;
@@ -660,6 +690,8 @@ private:
     void NativeResume(macky_x64::X64State& s, const X64CpuState& cpu); // cpu -> s, fresh windows and budget
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
+    void WriteProcessParameters();
+    std::u16string params_image_, params_command_line_, params_directory_;
     bool InitSystemSegments(uint64_t stack_size);
     void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
     // MACKY_PERF_LOG=<seconds>: one [perf] line per window on stderr (steps, virtual/wall rate, share run by
@@ -697,6 +729,10 @@ private:
     void WaitForToken(X64Thread& t);
     void ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal); // a secondary thread's stop ends the run
     void QuantumYield(X64Thread& cur);
+    bool HostWakeable(const X64Thread& t) const;
+    std::vector<std::function<bool(uint32_t)>> host_wake_;
+    uint64_t critical_quanta_ = 0; // turns in a row that THREAD_PRIORITY_TIME_CRITICAL threads took from the others
+    size_t interrupted_ = 0;       // the thread whose turn they took: round robin goes on after it
     void StopThreads();                              // Kill every secondary thread and join it
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
     void UpdateQuantum();
@@ -759,7 +795,15 @@ private:
         std::unordered_map<uint32_t, uint64_t> exports_by_ordinal;
     };
     std::string guest_dll_dir_;
+    std::optional<std::string> guest_dll_module_dir_; // unset: the environment
     std::vector<GuestDll> guest_dlls_;
+    // Static TLS of the guest DLLs: `index` (never 0, the main image's) selects the slot of
+    // TEB.ThreadLocalStoragePointer; every thread, present or future, has its own copy of `bytes`.
+    struct GuestDllTls { uint32_t index = 0; std::vector<uint8_t> bytes; };
+    static constexpr uint32_t kMaxStaticTls = 64;
+    std::vector<GuestDllTls> guest_dll_tls_;
+    bool SetUpGuestDllTls(const Pe64Tls& tls, int64_t delta);
+    bool AddThreadTlsBlock(uint64_t teb, const GuestDllTls& tls);
     uint64_t next_guest_dll_base_ = 0x180000000ull;
     uint64_t ResolveGuestDllExport(const std::string& dll, const std::string& function);
     bool imports_reported_ = false;
@@ -851,6 +895,8 @@ struct X64Thread {
     X64CpuState cpu{};
     uint64_t steps = 0;               // steps this thread ran (accounted at every token handoff)
     uint64_t steps_in = 0;            // global steps when it last got the token
+    uint64_t token_wait_ns = 0;       // host time spent runnable without the token (approximate: from the wake-up to the token)
+    uint64_t runnable_since_ns = 0;   // host time when it last became runnable without the token
 
     // CallGuest nesting.
     int call_depth = 0;
@@ -871,6 +917,7 @@ struct X64Thread {
     // Scheduling (token holder only, except `cv` / `host`).
     enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
     uint32_t suspend_count = 0;
+    int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
     uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
     std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)
     bool wait_infinite = true;

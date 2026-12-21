@@ -136,6 +136,10 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_xinput.cpp
     src/x64_recomp/x64_steam_isolation.cpp
     src/x64_recomp/x64_shims_com.cpp
+    src/x64_recomp/x64_shims_wasapi.cpp
+    src/audio/host_output_coreaudio.cpp
+    src/audio/bed_output.cpp
+    src/audio/spatial.cpp
     src/x64_recomp/x64_shims_winrt.cpp
     src/x64_recomp/x64_shims_msxml_sax.cpp
     src/x64_recomp/x64_shims_wic.cpp
@@ -465,6 +469,10 @@ if(MACKY_BUILD_TOOLS)
     add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
     add_dependencies(x86_certify x86_certify_native_bin)
     # x64 certifier: x86-64 forms (REX, r8-r15) × states, interpreter and native module against Rosetta.
+    # Drives a game's own FMOD Studio DLLs without the game (sound on the default output, mixer health).
+    add_executable(x64_fmod_probe tools/x64_fmod_probe.cpp)
+    target_link_libraries(x64_fmod_probe PRIVATE macky_core)
+
     add_executable(x64_certify tools/x64_certify.cpp)
     target_link_libraries(x64_certify PRIVATE macky_core)
     target_compile_options(x64_certify PRIVATE -UNDEBUG)
@@ -1079,6 +1087,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_com PRIVATE macky_core)
     target_compile_options(test_x64_com PRIVATE -UNDEBUG)
     add_test(NAME x64_com COMMAND test_x64_com)
+
+    add_executable(test_x64_wasapi tests/test_x64_wasapi.cpp)
+    target_link_libraries(test_x64_wasapi PRIVATE macky_core)
+    target_compile_options(test_x64_wasapi PRIVATE -UNDEBUG)
+    add_test(NAME x64_wasapi COMMAND test_x64_wasapi)
     add_executable(test_x64_winrt tests/test_x64_winrt.cpp)
     target_link_libraries(test_x64_winrt PRIVATE macky_core)
     target_compile_options(test_x64_winrt PRIVATE -UNDEBUG)
@@ -1121,7 +1134,8 @@ if(MACKY_BUILD_TESTS)
     add_executable(test_x64_guest_modules tests/test_x64_guest_modules.cpp)
     target_link_libraries(test_x64_guest_modules PRIVATE macky_core)
     target_compile_options(test_x64_guest_modules PRIVATE -UNDEBUG)
-    add_test(NAME x64_guest_modules COMMAND test_x64_guest_modules)
+    add_dependencies(test_x64_guest_modules macky_recomp)
+    add_test(NAME x64_guest_modules COMMAND test_x64_guest_modules $<TARGET_FILE:macky_recomp>)
 
     add_executable(test_x64_msxml_sax tests/test_x64_msxml_sax.cpp)
     target_link_libraries(test_x64_msxml_sax PRIVATE macky_core)

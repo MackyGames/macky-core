@@ -322,6 +322,19 @@ void TestProcessHeapHeader() {
     assert(p != 0 && ex.HeapSize(p) == 64 && k32("HeapFree", {heap, 0, p}) == 1);
     const uint64_t q = k32("RtlAllocateHeap", {u64(u64(peb + 0xF0)), 0, 32});
     assert(q != 0 && k32("RtlFreeHeap", {heap, 0, q}) == 1);
+    // PEB.ProcessParameters: the static CRT's thread exit reads its Flags (fmod.dll 2.03 RVA 0x13cef6), and the strings say what
+    // GetCommandLineW and GetModuleFileName do. It survives a Reset.
+    for (int round = 0; round < 2; ++round) {
+        const uint64_t pp = u64(peb + 0x20);
+        assert(pp != 0 && u32(pp + 8) == 1);
+        auto text = [&](uint64_t at) {
+            std::u16string s((u32(at) & 0xFFFF) / 2, u'?');
+            assert(ex.ReadMem(u64(at + 8), s.data(), s.size() * 2) && u32(at) >> 16 == s.size() * 2 + 2);
+            return s;
+        };
+        assert(text(pp + 0x60) == u"C:\\Game\\game.exe" && text(pp + 0x70) == u"\"C:\\Game\\game.exe\"" && text(pp + 0x38) == u"C:\\Game");
+        if (round == 0) assert(ex.Reset());
+    }
     // HeapCreate / RtlCreateHeap return mapped headers with HEAP_GROWABLE and ForceFlags 0.
     for (const char* fn : {"HeapCreate", "RtlCreateHeap"}) {
         const uint64_t h = k32(fn, {0, 0, 0, 0, 0, 0});
@@ -624,6 +637,64 @@ void TestCpuidTopology() {
     r = ex.Run(kCode, 100);
     assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x80000001u);
     std::cout << "[x64_hybrid] CPUID: CLFLUSH line " << macky::X64HostCacheLineSize() << " bytes (host), no HTT OK" << std::endl;
+}
+
+// FXSAVE / FXRSTOR: MXCSR (24), MXCSR_MASK (28, DAZ allowed) and XMM0..15 (160), what FMOD's mixer thread reads to turn
+// denormals off; 0F AE /0 stopped the run before.
+void TestFxsave() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00});       // sub rsp, 0x208
+    c.Emit({0xB8, 0x78, 0x56, 0x34, 0x12});                   // mov eax, 0x12345678
+    c.Emit({0x66, 0x44, 0x0F, 0x6E, 0xF8});                   // movd xmm15, eax
+    c.Emit({0x0F, 0xAE, 0x04, 0x24});                         // fxsave [rsp]
+    c.Emit({0x8B, 0x4C, 0x24, 0x18});                         // mov ecx, [rsp+24] (MXCSR)
+    c.Emit({0x8B, 0x54, 0x24, 0x1C});                         // mov edx, [rsp+28] (mask)
+    c.Emit({0x44, 0x8B, 0x84, 0x24, 0x90, 0x01, 0x00, 0x00}); // mov r8d, [rsp+0x190] (XMM15)
+    c.Emit({0x66, 0x45, 0x0F, 0xEF, 0xFF});                   // pxor xmm15, xmm15
+    c.Emit({0xC7, 0x44, 0x24, 0x18, 0xC0, 0x9F, 0x00, 0x00}); // mov dword [rsp+24], 0x9FC0
+    c.Emit({0x0F, 0xAE, 0x0C, 0x24});                         // fxrstor [rsp]
+    c.Emit({0x66, 0x45, 0x0F, 0x7E, 0xF9});                   // movd r9d, xmm15
+    c.Emit({0x48, 0x81, 0xC4, 0x08, 0x02, 0x00, 0x00, 0xC3}); // add rsp, 0x208; ret
+    Setup(ex, c);
+    const X64RunResult r = ex.Run(kCode, 100);
+    assert(r.reason == X64StopReason::Returned);
+    const auto& g = r.final_cpu.gpr;
+    assert(g[X64CpuState::RCX] == 0x1F80 && g[X64CpuState::RDX] == 0xFFFF && g[X64CpuState::R8] == 0x12345678);
+    assert(g[X64CpuState::R9] == 0x12345678 && r.final_cpu.mxcsr == 0x9FC0);
+    std::cout << "[x64_hybrid] FXSAVE / FXRSTOR OK" << std::endl;
+}
+
+// VMASKMOVPS (VEX.66.0F38 2C / 2E): only the elements whose mask is negative are read or written, the rest load as zero
+// and are not touched in memory, even when they lie in an unmapped page (FMOD's mixer ends its blocks with them).
+void TestMaskMov() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC5, 0xFC, 0x10, 0x01});             // vmovups ymm0, [rcx]        (mask)
+    c.Emit({0xC4, 0xE2, 0x7D, 0x2C, 0x0A});       // vmaskmovps ymm1, ymm0, [rdx]
+    c.Emit({0xC4, 0xC2, 0x7D, 0x2E, 0x08});       // vmaskmovps [r8], ymm0, ymm1
+    c.Emit({0xC3});
+    Setup(ex, c);
+    assert(ex.MapRegion(0x500000, 0x1000, "maskmov"));
+    const uint32_t mask[8] = {0x80000000u, 0, 0xFFFFFFFFu, 0x7FFFFFFFu, 0, 0, 0, 0};
+    const float src[4] = {1.0f, 2.0f, 3.0f, 4.0f}, old[4] = {9.0f, 9.0f, 9.0f, 9.0f};
+    ex.WriteMem(0x500000, mask, sizeof mask);
+    ex.WriteMem(0x500FF0, src, sizeof src);       // the upper half of both operands is past the mapped page
+    ex.WriteMem(0x500100, old, sizeof old);
+    auto run = [&](uint64_t load, uint64_t store) {
+        ex.Cpu().gpr[X64CpuState::RCX] = 0x500000;
+        ex.Cpu().gpr[X64CpuState::RDX] = load;
+        ex.Cpu().gpr[X64CpuState::R8] = store;
+        return ex.Run(kCode, 100);
+    };
+    const X64RunResult r = run(0x500FF0, 0x500100);
+    assert(r.reason == X64StopReason::Returned);
+    float got[8], mem[4];
+    std::memcpy(got, r.final_cpu.ymm[1], 32);
+    ex.ReadMem(0x500100, mem, sizeof mem);
+    assert(got[0] == 1.0f && got[1] == 0.0f && got[2] == 3.0f && got[3] == 0.0f && got[4] == 0.0f && got[7] == 0.0f);
+    assert(mem[0] == 1.0f && mem[1] == 9.0f && mem[2] == 3.0f && mem[3] == 9.0f);
+    std::cout << "[x64_hybrid] VMASKMOVPS OK" << std::endl;
 }
 
 // SSE4.1 variable blends without VEX (66 0F 38 10/14/15): the mask is implicit in XMM0 and only the top bit of each
@@ -3342,6 +3413,49 @@ void PingPongAndSemaphore(Run& run) {
         a.Return(0);
         return main;
     });
+}
+
+// THREAD_PRIORITY_TIME_CRITICAL: the thread runs to the end of its work (4M steps, 40 quanta) while a normal one spins,
+// and one that never waits still leaves turns for the rest.
+void TestTimeCriticalPriority() {
+    constexpr uint64_t kSpin = 0x500000, kSnap = 0x500008;
+    auto run = [&](uint64_t priority, bool endless) {
+        X64HybridExecutor ex;
+        Code c;
+        c.Emit({0x48, 0x81, 0x39}); c.Imm32(300000);                  // main: cmp qword [rcx], 300000
+        c.Emit({0x72, 0xF7, 0xC3});                                   // jb main; ret
+        Setup(ex, c);
+        assert(ex.MapRegion(kSpin, 0x1000, "slots"));
+        const uint8_t spin[] = {0x48, 0xFF, 0x01, 0xEB, 0xFB};        // inc qword [rcx]; jmp $-3
+        const uint8_t work[] = {0xB8, 0x80, 0x84, 0x1E, 0x00,         // mov eax, 2000000
+                                0xFF, 0xC8, 0x75, 0xFC,               // dec eax; jnz $-2
+                                0x48, 0x8B, 0x01, 0x48, 0xFF, 0xC0,       // mov rax, [rcx]; inc rax (0 = never got here)
+                                0x48, 0x89, 0x41, 0x08, 0xC3};            // mov [rcx+8], rax; ret
+        const uint8_t forever[] = {0xEB, 0xFE};
+        ex.WriteMem(kCode + 0x100, spin, sizeof spin);
+        ex.WriteMem(kCode + 0x200, work, sizeof work);
+        ex.WriteMem(kCode + 0x300, forever, sizeof forever);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        assert(ex.CreateGuestThread(kCode + 0x100, kSpin, {}));
+        assert(ex.CreateGuestThread(endless ? kCode + 0x300 : kCode + 0x200, kSpin, {}));
+        const uint64_t h = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "GetCurrentThread"), {});
+        const uint64_t set = ex.AddImportTrampoline("kernel32.dll", "SetThreadPriority"), get = ex.AddImportTrampoline("kernel32.dll", "GetThreadPriority");
+        assert(ex.CallGuest(set, {h, 7}) == 0 && ex.CallGuest(get, {h}) == 0);           // not a level of a normal process
+        assert(ex.CallGuest(set, {h, 15}) == 1 && ex.CallGuest(get, {h}) == 15 && ex.CallGuest(set, {h, 0}) == 1);
+        assert(ex.CallGuest(set, {0x7770, 15}) == 0 && ex.CallGuest(get, {0x7770}) == 0x7FFFFFFF);
+        ex.Threads()[2]->priority = static_cast<int>(priority);
+        ex.Cpu().gpr[X64CpuState::RCX] = kSpin;
+        const X64RunResult r = ex.Run(kCode, 200000000);
+        assert(r.reason == X64StopReason::Returned);
+        uint64_t snap = 0;
+        ex.ReadU64(kSnap, snap);
+        return snap;
+    };
+    assert(run(0, false) == 0);                           // normal: main sees the spinner finish long before the worker does
+    const uint64_t critical = run(15, false);
+    assert(critical > 0 && critical <= 60000);            // critical: at most the quantum the spinner had already begun
+    run(15, true);                                        // returns: main and the spinner still get turns
+    std::cout << "[x64_hybrid] time-critical thread priority OK" << std::endl;
 }
 
 void TestGuestThreads() {
@@ -9443,6 +9557,7 @@ int main(int argc, char** argv) {
     // `test_x64_hybrid threads` runs only the guest-thread cases (quick, for the ThreadSanitizer build).
     if (argc > 1 && std::string(argv[1]) == "threads") {
         thr::TestGuestThreads();
+        thr::TestTimeCriticalPriority();
         thr::TestTimerQueue();
         return 0;
     }
@@ -9461,6 +9576,8 @@ int main(int argc, char** argv) {
     TestDotProduct();
     TestPcmpStr();
     TestCpuidTopology();
+    TestFxsave();
+    TestMaskMov();
     TestDirectSyscalls();
     TestPrintfFormatter();
     crtstr::TestStrtokFamily();
@@ -9474,6 +9591,7 @@ int main(int argc, char** argv) {
     TestCurrentDirectory();
     TestNtSync();
     thr::TestGuestThreads();
+    thr::TestTimeCriticalPriority();
     thr::TestTimerQueue();
     thr::TestClockPolicy();
     TestNtRegistry();

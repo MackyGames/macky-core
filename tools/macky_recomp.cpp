@@ -37,9 +37,11 @@
 
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/prepare.hpp"
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
 #include <spawn.h>
@@ -71,7 +73,8 @@ namespace {
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --out <output.dylib> [--coverage <coverage_dir>] [--static]\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
-                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n";
+                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n"
+                 "       macky_recomp <game's pe32+.dll> --dll-cache <dir> [--image-base 0xVA] [--jobs J]\n";
 }
 
 std::string Quote(const std::string& s) { // POSIX shell single quotes
@@ -340,7 +343,8 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
 }
 
 int main(int argc, char** argv) {
-    std::string exe, coverage_dir, out, work_dir, image_snapshot;
+    std::string exe, coverage_dir, out, work_dir, image_snapshot, dll_cache;
+    uint64_t image_base = 0; // --image-base: a PE32+ relocated there first
     std::vector<std::string> extra_sections;
     std::vector<uint64_t> explain_vas; // 64-bit: PE32+ code lives at 0x14xxxxxxx
     bool static_mode = false; // --static, or no --coverage: discover every function of .text
@@ -359,6 +363,8 @@ int main(int argc, char** argv) {
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
         else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
+        else if (a == "--dll-cache") { if (!value(dll_cache)) return Usage(), 1; }
+        else if (a == "--image-base") { if (!value(v)) return Usage(), 1; image_base = std::strtoull(v.c_str(), nullptr, 0); }
         else if (a == "--progress") progress = true;
         else if (a == "--static") static_mode = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
@@ -373,6 +379,11 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
         else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
         else { Usage(); return 1; }
+    }
+    if (!dll_cache.empty() && !exe.empty()) { // a game DLL: its place in the cache and its base come from its hash
+        const std::string sha = macky::prepare::Sha256FileHex(exe);
+        if (out.empty()) out = macky::X64GuestDllModulePath(dll_cache, exe, sha);
+        if (!image_base) image_base = macky::X64GuestDllModuleBase(sha);
     }
     if (exe.empty() || (out.empty() && explain_vas.empty())) {
         Usage();
@@ -392,6 +403,10 @@ int main(int argc, char** argv) {
     {
         macky::Pe64Image pe64;
         if (pe64.LoadFromFile(exe)) {
+            if (image_base && !pe64.Rebase(image_base)) {
+                std::cerr << "[macky_recomp] --image-base: " << pe64.Error() << "\n";
+                return 1;
+            }
             if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
             return RunX64(pe64, exe, work_dir, out_given ? out : std::string(), max_funcs, chunk_funcs, jobs, report, t_start, image_snapshot, explain_vas);
         }

@@ -40,6 +40,7 @@
 #include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
 #include "macky/x64_recomp/x64_shims_wic.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
+#include "macky/x64_recomp/x64_shims_wasapi.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
 #include "macky/x64_recomp/x64_shims_xinput.hpp"
 #include "macky/x64_recomp/x64_shims_version.hpp"
@@ -2837,6 +2838,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         st->current_dir = slash == std::string::npos ? "C:\\" : config.module_path.substr(0, slash);
         if (st->current_dir.size() == 2) st->current_dir += '\\';
     }
+    ex.SetProcessParameters(Widen(config.module_path), Widen(st->command_line), Widen(st->current_dir));
     using H = X64HybridExecutor::ImportHandler;
     auto reg = [&](const char* name, H h) { ex.RegisterImport(name, std::move(h)); };
 
@@ -5561,8 +5563,25 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // BOOL DeleteTimerQueue(HANDLE TimerQueue) = DeleteTimerQueueEx(TimerQueue, NULL)
     reg("DeleteTimerQueue", [delete_queue](X64CpuState& cpu, X64HybridExecutor& e) { return delete_queue(cpu, e, e.Arg(0), 0); });
 
-    reg("SetThreadPriority", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 1); return true; });
-    reg("GetThreadPriority", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; }); // THREAD_PRIORITY_NORMAL
+    // BOOL SetThreadPriority(hThread, nPriority): kept per thread; TIME_CRITICAL changes the schedule (PickNext). In a process
+    // of normal class the levels are IDLE (-15), LOWEST..HIGHEST (-2..2) and TIME_CRITICAL (15), plus the background mode.
+    auto thread_of = [thread_obj](X64HybridExecutor& e, uint64_t h) { return h == kCurrentThreadPseudo ? &e.CurrentThread() : thread_obj(e, h); };
+    reg("SetThreadPriority", [thread_of](X64CpuState& cpu, X64HybridExecutor& e) {
+        X64Thread* t = thread_of(e, e.Arg(0));
+        const int32_t p = static_cast<int32_t>(e.Arg(1));
+        if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (p == 0x10000 || p == 0x20000) { Ret(cpu, 1); return true; } // THREAD_MODE_BACKGROUND_BEGIN / END: the level stays
+        if (p != -15 && p != 15 && (p < -2 || p > 2)) { SetLastError(e, 87); Ret(cpu, 0); return true; } // ERROR_INVALID_PARAMETER
+        t->priority = p;
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("GetThreadPriority", [thread_of](X64CpuState& cpu, X64HybridExecutor& e) {
+        X64Thread* t = thread_of(e, e.Arg(0));
+        if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0x7FFFFFFF); return true; } // THREAD_PRIORITY_ERROR_RETURN
+        Ret(cpu, static_cast<uint32_t>(t->priority));
+        return true;
+    });
     reg("SetThreadDescription", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; }); // S_OK
     reg("SetThreadAffinityMask", [](X64CpuState& cpu, X64HybridExecutor&) {
         long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -7577,6 +7596,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
     {
         auto com_registry = RegisterX64ComShims(ex, st->random_fill); // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
+        RegisterX64WasapiShims(ex, *com_registry); // MMDeviceEnumerator and the IAudioClient family over CoreAudio
         RegisterX64WinrtShims(ex); // HSTRING + RoGetActivationFactory / RoActivateInstance (class registry is empty: honest REGDB_E_CLASSNOTREG)
         RegisterX64MsxmlSaxShims(ex, *com_registry, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // SAXXMLReader60 / 40 / 30
         RegisterX64WicShims(*com_registry); // WICImagingFactory 1 / 2: PNG, JPEG, BMP... decoding
