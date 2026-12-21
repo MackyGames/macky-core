@@ -39,6 +39,7 @@
 #include "macky/x64_recomp/x64_shims_osversion.hpp"
 #include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
+#include "macky/x64_recomp/x64_shims_wasapi.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
 #include "macky/x64_recomp/x64_shims_xinput.hpp"
 #include "macky/x64_recomp/x64_shims_version.hpp"
@@ -7571,6 +7572,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
     {
         auto com_registry = RegisterX64ComShims(ex, st->random_fill); // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
+        RegisterX64WasapiShims(ex, *com_registry); // MMDeviceEnumerator and the IAudioClient family over CoreAudio
         RegisterX64WinrtShims(ex); // HSTRING + RoGetActivationFactory / RoActivateInstance (class registry is empty: honest REGDB_E_CLASSNOTREG)
         RegisterX64MsxmlSaxShims(ex, *com_registry, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // SAXXMLReader60 / 40 / 30
     }

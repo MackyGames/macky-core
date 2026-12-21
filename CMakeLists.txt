@@ -136,6 +136,8 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_xinput.cpp
     src/x64_recomp/x64_steam_isolation.cpp
     src/x64_recomp/x64_shims_com.cpp
+    src/x64_recomp/x64_shims_wasapi.cpp
+    src/audio/host_output_coreaudio.cpp
     src/x64_recomp/x64_shims_winrt.cpp
     src/x64_recomp/x64_shims_msxml_sax.cpp
     src/x64_recomp/x64_shims_oleaut32.cpp
@@ -1078,6 +1080,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_com PRIVATE macky_core)
     target_compile_options(test_x64_com PRIVATE -UNDEBUG)
     add_test(NAME x64_com COMMAND test_x64_com)
+
+    add_executable(test_x64_wasapi tests/test_x64_wasapi.cpp)
+    target_link_libraries(test_x64_wasapi PRIVATE macky_core)
+    target_compile_options(test_x64_wasapi PRIVATE -UNDEBUG)
+    add_test(NAME x64_wasapi COMMAND test_x64_wasapi)
     add_executable(test_x64_winrt tests/test_x64_winrt.cpp)
     target_link_libraries(test_x64_winrt PRIVATE macky_core)
     target_compile_options(test_x64_winrt PRIVATE -UNDEBUG)

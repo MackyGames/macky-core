@@ -60,4 +60,8 @@ struct X64IpHelperOptions {
  */
 void RegisterX64IpHelperShims(X64HybridExecutor& ex, X64IpHelperOptions options = {});
 
+// The per-user salt behind every stable identifier handed to a guest in place of a hardware one (network card and audio
+// endpoint GUIDs): 16 random bytes, created once (0600). Empty path = the default net_id.salt.
+std::array<uint8_t, 16> X64IdentitySalt(const std::string& path = {});
+
 } // namespace macky

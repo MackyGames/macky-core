@@ -4034,6 +4034,9 @@ std::vector<X64Thread*> X64HybridExecutor::Threads() const {
     return out;
 }
 
+constexpr useconds_t kHostWakeSliceUs = 500; // AddHostWakeSource: a tenth of the shortest audio period in use
+static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 bool X64HybridExecutor::Scheduling(const X64Thread& t) const { return threads_.size() > 1 && (t.index != 0 || in_run_); }
 
 void X64HybridExecutor::UpdateQuantum() {
@@ -4122,6 +4125,8 @@ void X64HybridExecutor::WaitForToken(X64Thread& t) {
         if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
     }
     t.steps_in = StepsExecuted();
+    if (t.runnable_since_ns) t.token_wait_ns += HostNs() - t.runnable_since_ns;
+    t.runnable_since_ns = 0;
     UpdateQuantum();
     PublishProgress(t, t.cpu.rip);
     if (t.index == 0 && run_stop_pending_ && in_run_) throw ThreadUnwind{ThreadUnwind::Abort, 0};
@@ -4131,6 +4136,7 @@ void X64HybridExecutor::SwitchTo(X64Thread& cur, X64Thread& next) {
     if (&next == &cur) return;
     const uint64_t now = StepsExecuted();
     cur.steps += now - cur.steps_in;
+    cur.runnable_since_ns = cur.state == X64Thread::State::Runnable ? HostNs() : 0; // a blocked one: set when its wait ends
     {
         std::lock_guard<std::mutex> lock(sched_mu_);
         running_ = &next;
@@ -4153,10 +4159,24 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
                 return false;
             }
             t.state = X64Thread::State::Runnable;
+            t.runnable_since_ns = HostNs();
             return true;
         default: return false;
     }
 }
+
+bool X64HybridExecutor::HostWakeable(const X64Thread& t) const {
+    for (const auto& f : host_wake_)
+        if (f(t.id)) return true;
+    return false;
+}
+
+uint64_t X64HybridExecutor::CurrentThreadSteps() const {
+    const X64Thread& t = T();
+    return t.steps + (StepsExecuted() - t.steps_in);
+}
+
+uint64_t X64HybridExecutor::CurrentThreadTokenWaitNs() const { return T().token_wait_ns; }
 
 X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
     // kWallSync rule (1) at every switch: a sleeper wakes on real time even while another thread keeps the
@@ -4175,6 +4195,26 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
         if (t.state == X64Thread::State::Blocked && t.suspend_count == 0 && !t.wait_infinite &&
             (!best || t.wait_deadline < best->wait_deadline))
             best = &t;
+    }
+    // A thread waiting for a host event (AddHostWakeSource): real time decides, not a jump of the clock. An infinite wait
+    // sleeps until the event; a timed one, at most its own duration, then the clock jumps as below.
+    if (!host_wake_.empty() && !WallSync()) {
+        bool host = false;
+        if (best) host = HostWakeable(*best);
+        else
+            for (const auto& t : threads_) host |= t->state == X64Thread::State::Blocked && t->suspend_count == 0 && HostWakeable(*t);
+        if (host) {
+            const uint64_t now = VirtualNow();
+            const uint64_t span = best ? (best->wait_deadline > now ? best->wait_deadline - now : 0) * 1000 : ~0ull;
+            const uint64_t from = HostNs();
+            while (!StopRequested() && HostNs() - from < span) {
+                usleep(kHostWakeSliceUs);
+                for (size_t k = 1; k <= n; ++k) {
+                    X64Thread& t = *threads_[(cur.index + k) % n];
+                    if (Eligible(t)) return &t;
+                }
+            }
+        }
     }
     if (!best) return nullptr;
     if (WallSync()) {
@@ -4212,6 +4252,13 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     // waiter would sit the lead out on top of what it asked.
     if (WallSync()) HoldLeadToWall(WallVirtualMicros());
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
+        if (!WallSync() && !host_wake_.empty() && HostWakeable(t)) {
+            const uint64_t from = HostNs();
+            while (!StopRequested() && (infinite || HostNs() - from < micros * 1000)) {
+                usleep(kHostWakeSliceUs);
+                if (ready()) return WaitResult::Ready;
+            }
+        }
         if (infinite) return WaitResult::Deadlock;
         if (!WallSync()) {
             AdvanceVirtualClock(micros);

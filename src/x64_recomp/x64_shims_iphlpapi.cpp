@@ -271,6 +271,12 @@ std::array<uint8_t, 16> LoadOrCreateSalt(const std::string& path) {
     return salt;
 }
 
+} // namespace
+
+std::array<uint8_t, 16> X64IdentitySalt(const std::string& path) { return LoadOrCreateSalt(SaltPath(path)); }
+
+namespace {
+
 // GUID = SHA-256(salt || MAC)[0..16], RFC 4122 version / variant bits set, formatted {8-4-4-4-12} upper case.
 std::string AdapterGuid(const std::array<uint8_t, 16>& salt, const X64NetAdapter& a) {
     uint8_t in[16 + 6];

@@ -428,6 +428,14 @@ public:
     // micros == 0 with !infinite polls once without giving up the token.
     enum class WaitResult { Ready, Timeout, Deadlock };
     WaitResult BlockCurrentThread(const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
+    // Waits a host thread can end (an audio device's callback): `wakeable(tid)` says whether guest thread `tid` is waiting for
+    // one now. When nobody can run and the nearest deadline (or an infinite wait) is such a thread's, the host sleeps in short
+    // slices and re-checks the waits, up to the wait's real duration, instead of jumping the clock or reporting a deadlock.
+    // Token held; set at registration time.
+    void AddHostWakeSource(std::function<bool(uint32_t tid)> wakeable) { host_wake_.push_back(std::move(wakeable)); }
+    // Token accounting of the calling guest thread: instructions it ran and host time it spent waiting for its turn.
+    uint64_t CurrentThreadSteps() const;
+    uint64_t CurrentThreadTokenWaitNs() const;
     // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none.
     bool YieldCurrentThread();
     // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
@@ -697,6 +705,8 @@ private:
     void WaitForToken(X64Thread& t);
     void ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal); // a secondary thread's stop ends the run
     void QuantumYield(X64Thread& cur);
+    bool HostWakeable(const X64Thread& t) const;
+    std::vector<std::function<bool(uint32_t)>> host_wake_;
     void StopThreads();                              // Kill every secondary thread and join it
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
     void UpdateQuantum();
@@ -851,6 +861,8 @@ struct X64Thread {
     X64CpuState cpu{};
     uint64_t steps = 0;               // steps this thread ran (accounted at every token handoff)
     uint64_t steps_in = 0;            // global steps when it last got the token
+    uint64_t token_wait_ns = 0;       // host time spent runnable without the token (approximate: from the wake-up to the token)
+    uint64_t runnable_since_ns = 0;   // host time when it last became runnable without the token
 
     // CallGuest nesting.
     int call_depth = 0;
