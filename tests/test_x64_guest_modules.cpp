@@ -3,6 +3,8 @@
 //  - export resolution by name and ordinal, DllMain(DLL_PROCESS_ATTACH) execution,
 //  - lazy loading via DispatchImport from SetGuestDllDirectory.
 
+#include "macky/prepare.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
@@ -11,6 +13,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -100,6 +103,14 @@ std::vector<uint8_t> BuildSyntheticDll(const char* dll_name, uint32_t init_value
         std::memcpy(&img[0x1040], code, sizeof(code));
     }
 
+    // .text @ 0x1080 (address in the relocated pointer at 0x2208): CallThenAdd(rcx=fn, rdx=x): AddBonus(fn(x)), the second a direct call
+    //   push rbx; sub rsp, 20h; mov rax, rcx; mov rcx, rdx; call rax; mov rcx, rax; call 0x1040; add rsp, 20h; pop rbx; ret
+    {
+        const uint8_t code[] = {0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1, 0xFF, 0xD0,
+                                0x48, 0x89, 0xC1, 0xE8, 0xAB, 0xFF, 0xFF, 0xFF, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
+        std::memcpy(&img[0x1080], code, sizeof(code));
+    }
+
     // .rdata @ 0x2000: IMAGE_EXPORT_DIRECTORY
     Put32(img, 0x2000 + 12, 0x2060); // Name RVA
     Put32(img, 0x2000 + 16, 1);      // OrdinalBase
@@ -117,18 +128,20 @@ std::vector<uint8_t> BuildSyntheticDll(const char* dll_name, uint32_t init_value
     // Relocated pointer at RVA 0x2200 -> VA 0x180002300 (preferred base + 0x2300)
     Put64(img, 0x2200, 0x180002300ull);
 
-    // .reloc @ 0x3000: page RVA 0x2000, block size 12, entry (DIR64=10 << 12) | 0x200, pad 0
+    Put64(img, 0x2208, 0x180001080ull);
+
+    // .reloc @ 0x3000: page RVA 0x2000, block size 12, entries (DIR64=10 << 12) | 0x200 and | 0x208
     Put32(img, 0x3000, 0x2000);
     Put32(img, 0x3004, 12);
     Put16(img, 0x3008, static_cast<uint16_t>((10u << 12) | 0x200u));
-    Put16(img, 0x300A, 0);
+    Put16(img, 0x300A, static_cast<uint16_t>((10u << 12) | 0x208u));
 
     return img;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     char tmpl[] = "/tmp/macky_x64_guest_dll_XXXXXX";
     const char* dir_c = ::mkdtemp(tmpl);
     assert(dir_c != nullptr);
@@ -250,6 +263,49 @@ int main() {
         const X64Thread* t = tx.CreateGuestThread(a + 0x1040, 0, suspended);
         assert(t && block(t->teb, ia) != block(main_teb, ia) && value(block(t->teb, ia)) == 111 && value(block(t->teb, ib)) == 222);
         assert(value(block(t->teb, ib) + 8) == 0); // the zero fill
+    }
+
+    // 5) Native modules of guest DLLs: macky_recomp builds each for a base of its own (both prefer 0x180000000), the loader
+    //    maps the DLL there, and calls between two modules and back into the first stay native.
+    if (argc < 2 || std::system("xcrun --find clang++ > /dev/null 2>&1") != 0) {
+        std::puts("[test_x64_guest_modules] no macky_recomp or no clang++: native modules skipped");
+    } else {
+        const std::string cache = (dir / "cache").string();
+        auto build = [&](const fs::path& dll) {
+            return std::system(("'" + std::string(argv[1]) + "' '" + dll.string() + "' --dll-cache '" + cache + "' --jobs 2 > /dev/null").c_str());
+        };
+        assert(build(p1) == 0 && build(p2) == 0);
+        const std::string sha1 = prepare::Sha256FileHex(p1.string()), sha2 = prepare::Sha256FileHex(p2.string());
+        assert(fs::exists(X64GuestDllModulePath(cache, p1.string(), sha1)) && X64GuestDllModuleBase(sha1) != X64GuestDllModuleBase(sha2));
+        auto calls = [&](X64HybridExecutor& nx, uint64_t& a, uint64_t& b) {
+            std::string e;
+            assert((a = nx.LoadGuestDll(p1.string(), &e, true)) && (b = nx.LoadGuestDll(p2.string(), &e, true)));
+            assert(nx.CallGuest(a + 0x1080, {b + 0x1040, 7}) == 7 + 250 + 100 && !nx.GuestCallFailed());
+            assert(nx.CallGuest(b + 0x1080, {a + 0x1040, 1}) == 1 + 100 + 250 && !nx.GuestCallFailed());
+        };
+        uint64_t a = 0, b = 0;
+        X64HybridExecutor slow, fast, taken;
+        assert(slow.Reset() && fast.Reset() && taken.Reset());
+        slow.SetGuestDllModuleDirectory("");
+        calls(slow, a, b);
+        assert(!slow.HasNativeModule());
+        fast.SetGuestDllModuleDirectory(cache);
+        calls(fast, a, b);
+        assert(a == X64GuestDllModuleBase(sha1) && b == X64GuestDllModuleBase(sha2));
+        const auto ns = fast.GetNativeStats();
+        assert(ns.disabled == 0 && ns.verified == 6 && ns.native_steps == slow.StepsExecuted() && fast.StepsExecuted() == slow.StepsExecuted());
+        // Its range is taken: the DLL loads elsewhere, interpreted.
+        taken.SetGuestDllModuleDirectory(cache);
+        assert(taken.MapRegion(X64GuestDllModuleBase(sha1) + 0x1000, 0x1000, "taken"));
+        calls(taken, a, b);
+        assert(a != X64GuestDllModuleBase(sha1) && b == X64GuestDllModuleBase(sha2) && taken.GetNativeStats().native_steps > 0);
+        // Another DLL under the name of a cached one (a game update) has no module.
+        std::ofstream(p1, std::ios::binary | std::ios::app) << 'x';
+        X64HybridExecutor other;
+        assert(other.Reset());
+        other.SetGuestDllModuleDirectory(cache);
+        std::string e;
+        assert(other.LoadGuestDll(p1.string(), &e, true) == 0x180000000ull && !other.HasNativeModule());
     }
 
     fs::remove_all(dir);

@@ -2,6 +2,7 @@
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/image_snapshot.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
 #include <dlfcn.h>
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <map>
 #include <unordered_map>
 
 namespace macky {
@@ -27,7 +30,7 @@ struct X64HybridExecutor::NativeModule {
     size_t nfns = 0;
     std::vector<uint8_t> state;              // per function: 0 unchecked, 1 same bytes as the exe, 2 changed
     std::vector<uint64_t> entry_bits;        // one bit per image byte
-    uint64_t base = 0, size = 0;
+    uint64_t base = 0, size = 0, code_hash = 0;
     std::vector<std::vector<uint32_t>> page_fns; // image page -> functions with bytes in it
     std::vector<uint8_t> page_writable;
     // Writable image pages take no cached window (every access comes back to NativeTranslate); chunk_nocache
@@ -66,26 +69,12 @@ struct X64HybridExecutor::NativeModule {
         return false;
     }
     static constexpr uint64_t kChunk = 1ull << 20; // the size of a cached window (kWindow)
-    std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
-    std::vector<uint32_t> running_fns;                  // ... and their indices (hash re-checked after every hook)
-    // Bumped when a verified function (one translated code may be running through a direct call) loses its
-    // verification because its page became writable: native frames below a hook must not resume after that.
-    uint64_t code_epoch = 0;
-    // A C++ exception (GuestResume, ThreadUnwind, ...) thrown under a hook. It never unwinds through the module's
-    // frames: the hook stores it and returns kX64Exit, every native frame returns, and EnterNative rethrows it.
-    // So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
-    std::exception_ptr pending;
     bool AnyWritable(uint64_t first, uint64_t last) const { // pages of [first, last) inside the image
         if (last <= base || first >= base + size) return false;
         const uint64_t a = (std::max(first, base) - base) / 4096, b = (std::min(last, base + size) - 1 - base) / 4096;
         for (uint64_t p = a; p <= b && p < page_writable.size(); ++p) if (page_writable[static_cast<size_t>(p)]) return true;
         return false;
     }
-    NativeStats stats;
-    bool profile = false;
-    uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
-    std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
-
     ~NativeModule() {
         if (handle) dlclose(handle);
     }
@@ -97,6 +86,45 @@ struct X64HybridExecutor::NativeModule {
             else hi = mid;
         }
         return lo < nentries && entries[lo].va == va ? static_cast<int>(entries[lo].fn) : -1;
+    }
+};
+
+// The modules of a process: the exe's and one per guest DLL that has one. A call from one to another leaves through the
+// call hook, like any call out of a module, so each only knows its own functions (X64State::fn_ok is set at every entry).
+struct X64HybridExecutor::NativeModules {
+    std::vector<std::shared_ptr<NativeModule>> mods; // stable addresses: a DLL can load with native frames below
+    std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
+    std::vector<const X64ModuleFunction*> running_fns;  // ... and what they were lifted from (hash re-checked after every hook)
+    // Bumped when a verified function (one translated code may be running through a direct call) loses its
+    // verification because its page became writable: native frames below a hook must not resume after that.
+    uint64_t code_epoch = 0;
+    // A C++ exception (GuestResume, ThreadUnwind, ...) thrown under a hook. It never unwinds through the module's
+    // frames: the hook stores it and returns kX64Exit, every native frame returns, and EnterNative rethrows it.
+    // So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
+    std::exception_ptr pending;
+    NativeStats stats;
+    bool profile = false;
+    uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
+    std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
+
+    NativeModule* At(uint64_t va) const {
+        for (const auto& m : mods)
+            if (va - m->base < m->size) return m.get();
+        return nullptr;
+    }
+    bool NoCache(uint64_t page_va) const {
+        const NativeModule* m = At(page_va);
+        return m && m->NoCache(page_va);
+    }
+    bool AnyNoCache(uint64_t first, uint64_t last) const {
+        for (const auto& m : mods)
+            if (m->AnyNoCache(first, last)) return true;
+        return false;
+    }
+    bool AnyWritable(uint64_t first, uint64_t last) const {
+        for (const auto& m : mods)
+            if (m->AnyWritable(first, last)) return true;
+        return false;
     }
 };
 
@@ -144,11 +172,16 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
         error_out = "LoadNativeModule: load the PE first";
         return false;
     }
+    auto m = OpenNativeModule(path, error_out);
+    return m && AttachNativeModule(std::move(m), image_base_, image_size_, image_sections_, error_out);
+}
+
+std::shared_ptr<X64HybridExecutor::NativeModule> X64HybridExecutor::OpenNativeModule(const std::string& path, std::string& error_out) const {
     auto m = std::make_shared<NativeModule>();
     m->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!m->handle) {
         error_out = std::string("dlopen: ") + dlerror();
-        return false;
+        return nullptr;
     }
     auto sym = [&](const char* n) { return dlsym(m->handle, n); };
     auto abi = reinterpret_cast<uint32_t (*)()>(sym("macky_x64_abi_version"));
@@ -160,24 +193,35 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
     auto fns = reinterpret_cast<const X64ModuleFunction* (*)()>(sym("macky_x64_functions"));
     if (!abi || !base || !hash || !ecount || !ents || !fcount || !fns) {
         error_out = "not an x64 native module (missing macky_x64_* symbols)";
-        return false;
+        return nullptr;
     }
     if (abi() != X64Lifter::ModuleAbiVersion()) {
         error_out = "module ABI differs from this build (rebuild it with macky_recomp)";
-        return false;
+        return nullptr;
     }
-    if (base() != image_base_) {
+    m->base = base();
+    m->code_hash = hash();
+    m->entries = ents();
+    m->nentries = ecount();
+    m->fns = fns();
+    m->nfns = fcount();
+    return m;
+}
+
+bool X64HybridExecutor::AttachNativeModule(std::shared_ptr<NativeModule> m, uint64_t image_base, uint64_t image_size,
+                                           const std::vector<Pe64Section>& sections, std::string& error_out) {
+    if (m->base != image_base) {
         error_out = "module was built for another image base";
         return false;
     }
     // Same rule as X64Lifter::ImageCodeHash, over the image as loaded (before anything ran).
-    uint64_t h = X64Lifter::HashBytes(nullptr, 0, image_base_);
-    for (const auto& s : image_sections_) {
+    uint64_t h = X64Lifter::HashBytes(nullptr, 0, image_base);
+    for (const auto& s : sections) {
         if (!s.IsExecutable() && !s.ContainsCode()) continue;
         if (s.raw_size == 0) continue;
         uint64_t n = s.raw_size;
         if (s.virtual_size) n = std::min<uint64_t>(n, s.virtual_size);
-        const uint64_t va = image_base_ + s.virtual_address;
+        const uint64_t va = image_base + s.virtual_address;
         const uint8_t* p = mem_.Translate(va, static_cast<size_t>(n));
         if (!p) {
             error_out = "image section not mapped";
@@ -185,16 +229,11 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
         }
         h = X64Lifter::HashBytes(p, static_cast<size_t>(n), h ^ va);
     }
-    if (h != hash()) {
+    if (h != m->code_hash) {
         error_out = "module was built from another exe (code hash differs)";
         return false;
     }
-    m->entries = ents();
-    m->nentries = ecount();
-    m->fns = fns();
-    m->nfns = fcount();
-    m->base = image_base_;
-    m->size = image_size_;
+    m->size = image_size;
     m->state.assign(m->nfns, 0);
     m->entry_bits.assign((m->size + 63) / 64, 0);
     for (size_t i = 0; i < m->nentries; ++i) {
@@ -213,13 +252,33 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
             m->page_fns[static_cast<size_t>(p)].push_back(static_cast<uint32_t>(i));
         }
     }
-    m->stats.functions = m->nfns;
-    m->profile = std::getenv("MACKY_X64_NATIVE_PROFILE") != nullptr;
-    if (const char* from = std::getenv("MACKY_X64_NATIVE_PROFILE_FROM")) m->profile_from = std::strtoull(from, nullptr, 0);
-    m->stats.entries = m->nentries;
-    native_ = std::move(m);
-    for (auto& t : threads_) t->native.reset(); // fn_ok points at the new table
+    if (!native_) {
+        native_ = std::make_shared<NativeModules>();
+        native_->profile = std::getenv("MACKY_X64_NATIVE_PROFILE") != nullptr;
+        if (const char* from = std::getenv("MACKY_X64_NATIVE_PROFILE_FROM")) native_->profile_from = std::strtoull(from, nullptr, 0);
+    }
+    native_->stats.functions += m->nfns;
+    native_->stats.entries += m->nentries;
+    auto& mods = native_->mods; // loaded again: the new one counts
+    mods.erase(std::remove_if(mods.begin(), mods.end(), [&](const auto& old) { return old->base == m->base; }), mods.end());
+    mods.push_back(std::move(m));
     return true;
+}
+
+uint64_t X64HybridExecutor::NativeModuleBase(const NativeModule& m) { return m.base; }
+
+uint64_t X64GuestDllModuleBase(const std::string& dll_sha256) {
+    // Below the CRT's fixed regions, far from the heap: 1024 slots of 16 MiB.
+    const uint64_t slot = std::strtoull(dll_sha256.substr(0, 8).c_str(), nullptr, 16) % 1024;
+    return 0x00007FF8'00000000ull + slot * 0x01000000ull;
+}
+
+std::string X64GuestDllModulePath(const std::string& dir, const std::string& dll_path, const std::string& dll_sha256) {
+    char abi[16];
+    std::snprintf(abi, sizeof abi, "%08x", X64Lifter::ModuleAbiVersion());
+    std::string stem = std::filesystem::path(dll_path).stem().string();
+    for (char& c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return (std::filesystem::path(dir) / (stem + "-" + dll_sha256.substr(0, 32) + "-" + abi + ".dylib")).string();
 }
 
 X64HybridExecutor::NativeStats X64HybridExecutor::GetNativeStats() const {
@@ -229,8 +288,11 @@ X64HybridExecutor::NativeStats X64HybridExecutor::GetNativeStats() const {
 }
 
 bool X64HybridExecutor::NativeEntryBit(uint64_t rip) const {
-    const uint64_t off = rip - native_->base;
-    return off < native_->size && ((native_->entry_bits[off / 64] >> (off % 64)) & 1);
+    for (const auto& m : native_->mods) {
+        const uint64_t off = rip - m->base;
+        if (off < m->size) return (m->entry_bits[off / 64] >> (off % 64)) & 1;
+    }
+    return false;
 }
 
 X64State& X64HybridExecutor::NativeState(X64Thread& t) {
@@ -242,7 +304,6 @@ X64State& X64HybridExecutor::NativeState(X64Thread& t) {
         s.step = &NativeHooks::Step;
         s.call = &NativeHooks::Call;
         s.host = this;
-        s.fn_ok = native_->state.data();
         s.host_stack_guard = HostStackGuard();
     }
     return *t.native;
@@ -279,15 +340,16 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
             std::fprintf(out, "  %#llx %12llu  %s", static_cast<unsigned long long>(v[i].first),
                          static_cast<unsigned long long>(v[i].second), ok ? "" : "?");
             if (ok) for (uint8_t x : b) std::fprintf(out, "%02x ", x);
-            std::fprintf(out, "%s\n", native_->Lookup(v[i].first) >= 0 ? " [entry]" : "");
+            std::fprintf(out, "%s\n", (native_->At(v[i].first) && native_->At(v[i].first)->Lookup(v[i].first) >= 0) ? " [entry]" : "");
         }
     };
     dump("step hooks", native_->step_rips);
     dump("interpreted", native_->interp_rips);
     // Why each interpreted step was not native: where its address falls in the module.
-    const NativeModule& m = *native_;
+    using Fn = std::pair<const NativeModule*, int>;
     auto fn_of = [&](uint64_t va) -> int {
-        if (va < m.base || va >= m.base + m.size) return -2;
+        if (!native_->At(va)) return -2;
+        const NativeModule& m = *native_->At(va);
         const size_t p = static_cast<size_t>((va - m.base) / kPageSize);
         if (p >= m.page_fns.size()) return -2;
         for (uint32_t fi : m.page_fns[p])
@@ -295,15 +357,16 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
         return -1;
     };
     uint64_t outside = 0, no_fn = 0, by_state[3] = {}, writable = 0;
-    std::unordered_map<int, uint64_t> per_fn;
-    for (const auto& [rip, c] : m.interp_rips) {
+    std::map<Fn, uint64_t> per_fn;
+    for (const auto& [rip, c] : native_->interp_rips) {
         const int fi = fn_of(rip);
         if (fi == -2) outside += c;
         else if (fi == -1) no_fn += c;
         else {
+            const NativeModule& m = *native_->At(rip);
             by_state[std::min<uint8_t>(m.state[static_cast<size_t>(fi)], 2)] += c;
             if (m.AnyWritable(m.fns[fi].begin, m.fns[fi].end)) writable += c;
-            per_fn[fi] += c;
+            per_fn[{&m, fi}] += c;
         }
     }
     std::fprintf(out, "[x64_native] interpreted by cause: outside image %llu, in image but in no module function %llu, "
@@ -312,13 +375,14 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
                  static_cast<unsigned long long>(outside), static_cast<unsigned long long>(no_fn),
                  static_cast<unsigned long long>(by_state[0]), static_cast<unsigned long long>(writable),
                  static_cast<unsigned long long>(by_state[1]), static_cast<unsigned long long>(by_state[2]));
-    std::vector<std::pair<int, uint64_t>> fv(per_fn.begin(), per_fn.end());
+    std::vector<std::pair<Fn, uint64_t>> fv(per_fn.begin(), per_fn.end());
     std::sort(fv.begin(), fv.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     for (size_t i = 0; i < fv.size() && i < n; ++i) {
-        const X64ModuleFunction& f = m.fns[static_cast<size_t>(fv[i].first)];
+        const NativeModule& m = *fv[i].first.first;
+        const X64ModuleFunction& f = m.fns[static_cast<size_t>(fv[i].first.second)];
         std::fprintf(out, "  fn %#llx..%#llx %12llu interpreted, state %u%s\n", static_cast<unsigned long long>(f.begin),
                      static_cast<unsigned long long>(f.end), static_cast<unsigned long long>(fv[i].second),
-                     static_cast<unsigned>(m.state[static_cast<size_t>(fv[i].first)]),
+                     static_cast<unsigned>(m.state[static_cast<size_t>(fv[i].first.second)]),
                      m.AnyWritable(f.begin, f.end) ? ", writable page" : "");
     }
 }
@@ -326,8 +390,9 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
 std::vector<std::pair<uint64_t, uint64_t>> X64HybridExecutor::NativeDisabledFunctions() const {
     std::vector<std::pair<uint64_t, uint64_t>> out;
     if (!native_) return out;
-    for (size_t i = 0; i < native_->nfns; ++i) {
-        if (native_->state[i] == 2) out.emplace_back(native_->fns[i].begin, native_->fns[i].end);
+    for (const auto& m : native_->mods) {
+        for (size_t i = 0; i < m->nfns; ++i)
+            if (m->state[i] == 2) out.emplace_back(m->fns[i].begin, m->fns[i].end);
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -378,16 +443,18 @@ bool X64HybridExecutor::ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot
 }
 
 void X64HybridExecutor::InvalidateNativeCode(uint64_t first, uint64_t last) {
-    if (!native_) return;
-    NativeModule& m = *native_;
-    if (last <= m.base || first >= m.base + m.size || last <= first) return;
-    const uint64_t a = (std::max(first, m.base) - m.base) / kPageSize, b = (std::min(last, m.base + m.size) - 1 - m.base) / kPageSize;
-    for (uint64_t p = a; p <= b && p < m.page_fns.size(); ++p) {
-        for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
-            const X64ModuleFunction& f = m.fns[fi];
-            if (f.end <= first || f.begin >= last) continue;
-            if (m.state[fi] == 1) ++m.code_epoch;
-            m.state[fi] = 0;
+    if (!native_ || last <= first) return;
+    for (const auto& mod : native_->mods) {
+        NativeModule& m = *mod;
+        if (last <= m.base || first >= m.base + m.size) continue;
+        const uint64_t a = (std::max(first, m.base) - m.base) / kPageSize, b = (std::min(last, m.base + m.size) - 1 - m.base) / kPageSize;
+        for (uint64_t p = a; p <= b && p < m.page_fns.size(); ++p) {
+            for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
+                const X64ModuleFunction& f = m.fns[fi];
+                if (f.end <= first || f.begin >= last) continue;
+                if (m.state[fi] == 1) ++native_->code_epoch;
+                m.state[fi] = 0;
+            }
         }
     }
 }
@@ -396,10 +463,9 @@ uint64_t X64HybridExecutor::NativeCodeEpoch() const { return native_->code_epoch
 void X64HybridExecutor::NoteStaleNativeExit() { ++native_->stats.stale_exits; }
 
 bool X64HybridExecutor::NativeFramesStale(uint64_t epoch_before) const {
-    const NativeModule& m = *native_;
-    if (m.code_epoch != epoch_before) return true;
-    for (uint32_t fi : m.running_fns) {
-        const X64ModuleFunction& f = m.fns[fi];
+    if (native_->code_epoch != epoch_before) return true;
+    for (const X64ModuleFunction* fn : native_->running_fns) {
+        const X64ModuleFunction& f = *fn;
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (!bytes || X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) != f.hash) return true;
     }
@@ -427,8 +493,11 @@ void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
 }
 
 int X64HybridExecutor::EnterNative(X64Thread& t) {
-    NativeModule& m = *native_;
+    NativeModules& all = *native_;
     X64CpuState& cpu = t.cpu;
+    NativeModule* const mod = all.At(cpu.rip);
+    if (!mod) return -1;
+    NativeModule& m = *mod;
     const int fi = m.Lookup(cpu.rip);
     if (fi < 0) return -1;
     uint8_t& st = m.state[static_cast<size_t>(fi)];
@@ -442,41 +511,44 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (bytes && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) {
             if (writable) {
-                ++m.stats.writable_enters;
+                ++all.stats.writable_enters;
             } else {
                 st = 1;
-                ++m.stats.verified;
+                ++all.stats.verified;
             }
         } else if (writable) {
             // Code on a writable page that does not match yet (still encrypted, about to be decrypted in place):
             // interpreted this time, checked again on the next entry. A module lifted from a decrypted snapshot
             // (macky_recomp --image-snapshot) matches once the protection has decrypted it.
-            ++m.stats.writable_mismatches;
+            ++all.stats.writable_mismatches;
             return -1;
         } else {
             st = 2;
-            ++m.stats.disabled;
+            ++all.stats.disabled;
             return -1;
         }
     }
     X64State& s = NativeState(t);
     s.host_stack_guard = HostStackGuard(); // Run may be called from another host thread
     NativeResume(s, cpu);
-    ++m.stats.enters;
+    ++all.stats.enters;
     if (writable) {
-        m.running.emplace_back(f.begin, f.end);
-        m.running_fns.push_back(static_cast<uint32_t>(fi));
+        all.running.emplace_back(f.begin, f.end);
+        all.running_fns.push_back(&f);
     }
-    const int code = m.fns[fi].code(&s);
+    const uint8_t* const caller_ok = s.fn_ok; // the native frame below may be another module's
+    s.fn_ok = m.state.data();
+    const int code = f.code(&s);
+    s.fn_ok = caller_ok;
     if (writable) {
-        m.running.pop_back();
-        m.running_fns.pop_back();
+        all.running.pop_back();
+        all.running_fns.pop_back();
     }
-    if (m.pending) {
+    if (all.pending) {
         // Thrown under a hook (the guest CPU state is whatever the thrower left in cpu): every native frame has
         // returned, so it continues from here as it would from the interpreter.
-        std::exception_ptr e = m.pending;
-        m.pending = nullptr;
+        std::exception_ptr e = all.pending;
+        all.pending = nullptr;
         std::rethrow_exception(e);
     }
     NativeFlush(s);
@@ -552,7 +624,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     // into the bytes of a function that is running natively. When the 1 MiB window holds a writable page, the
     // window shrinks to the run of non-writable pages around va (before, it was dropped, and every access to
     // the read-only pages next to .data came back here); the page of va itself, if writable, takes none.
-    NativeModule& m = *native_;
+    NativeModules& m = *native_;
     if (cache && m.AnyNoCache(wb & ~(kPageSize - 1), (we + kPageSize - 1) & ~(kPageSize - 1))) {
         const uint64_t page = va & ~(kPageSize - 1);
         const uint64_t last_page = (va + size - 1) & ~(kPageSize - 1);
@@ -581,19 +653,21 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
 }
 
 void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect) {
-    NativeModule& m = *native_;
-    if (last <= m.base || first >= m.base + m.size) return;
     const bool w = Writable(protect);
-    for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
-                                                                     p < m.page_writable.size();
-         ++p) {
-        m.SetPageWritable(static_cast<size_t>(p), w);
-        if (!w) continue;
-        for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
-            // Check its bytes again before the next native entry: a verified function may be rewritten, and a
-            // disabled one may be about to be decrypted into the bytes it was lifted from (a snapshot module).
-            if (m.state[fi] == 1) ++m.code_epoch; // native frames of it may be live under a hook
-            if (m.state[fi] == 1 || m.state[fi] == 2) m.state[fi] = 0;
+    for (const auto& mod : native_->mods) {
+        NativeModule& m = *mod;
+        if (last <= m.base || first >= m.base + m.size) continue;
+        for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
+                                                                         p < m.page_writable.size();
+             ++p) {
+            m.SetPageWritable(static_cast<size_t>(p), w);
+            if (!w) continue;
+            for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
+                // Check its bytes again before the next native entry: a verified function may be rewritten, and a
+                // disabled one may be about to be decrypted into the bytes it was lifted from (a snapshot module).
+                if (m.state[fi] == 1) ++native_->code_epoch; // native frames of it may be live under a hook
+                if (m.state[fi] == 1 || m.state[fi] == 2) m.state[fi] = 0;
+            }
         }
     }
 }

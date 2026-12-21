@@ -3,8 +3,9 @@
 // and reports the mixer's health. Development tool: nothing of the game is copied or written.
 //
 //   x64_fmod_probe <dir with fmodstudio.dll> <bank> [<bank>...] [--event <event:/path>] [--instances N] [--seconds N]
-//                  [--busy N] [--spu N] [--native <module.dylib>]... [--list]
+//                  [--busy N] [--spu N] [--list]
 //   MACKY_AUDIO_STATS=2 MACKY_AUDIO_WAV=out.wav: see x64_shims_wasapi.hpp. Sound plays on the default output.
+//   MACKY_X64_DLL_MODULES=<dir>: run the DLLs' native modules (macky_recomp <dll> --dll-cache <dir>).
 //
 // --busy N adds N guest threads that never wait (what a loading game does to the mixer). --list prints the event paths.
 
@@ -29,7 +30,7 @@ constexpr uint64_t kCode = 0x10000, kData = 0x20000;
 
 struct Options {
     std::string dir, event;
-    std::vector<std::string> banks, native;
+    std::vector<std::string> banks;
     int seconds = 10, busy = 0, instances = 1;
     uint64_t spu = 3000; // the rate the AoM harness uses
     bool list = false;
@@ -139,13 +140,12 @@ int main(int argc, char** argv) {
         else if (a == "--busy") o.busy = std::atoi(next().c_str());
         else if (a == "--instances") o.instances = std::atoi(next().c_str());
         else if (a == "--spu") o.spu = std::strtoull(next().c_str(), nullptr, 10);
-        else if (a == "--native") o.native.push_back(next());
         else if (a == "--list") o.list = true;
         else if (o.dir.empty()) o.dir = a;
         else o.banks.push_back(a);
     }
     if (o.dir.empty() || o.banks.empty()) {
-        std::fprintf(stderr, "usage: x64_fmod_probe <dir with fmodstudio.dll> <bank>... [--event P] [--instances N] [--seconds N] [--busy N] [--spu N] [--native M]... [--list]\n");
+        std::fprintf(stderr, "usage: x64_fmod_probe <dir with fmodstudio.dll> <bank>... [--event P] [--instances N] [--seconds N] [--busy N] [--spu N] [--list]\n");
         return 2;
     }
     Probe p{o};
@@ -177,10 +177,6 @@ int main(int argc, char** argv) {
     ex.WriteMem(kCode, code, sizeof code);
     const uint8_t spin[] = {0x48, 0xFF, 0xC0, 0xEB, 0xFB}; // inc rax; jmp $-3
     ex.WriteMem(kCode + 0x100, spin, sizeof spin);
-    for (const auto& m : o.native) {
-        std::string err;
-        if (!ex.LoadNativeModule(m, err)) { std::fprintf(stderr, "%s: %s\n", m.c_str(), err.c_str()); return 1; }
-    }
     const auto r = ex.Run(kCode, ~0ull);
     std::fflush(stdout);
     if (!ok) std::fprintf(stderr, "stopped: reason %d at 0x%llx %s!%s %s\n", static_cast<int>(r.reason), static_cast<unsigned long long>(r.rip),

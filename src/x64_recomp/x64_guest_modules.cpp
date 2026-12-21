@@ -6,6 +6,8 @@
 // (forwarding host data-import patches and shims), runs TLS callbacks and
 // DllMain(DLL_PROCESS_ATTACH), and patches matching main-image IAT slots.
 
+#include "macky/prepare.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <algorithm>
@@ -180,7 +182,27 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
         }
         return true;
     };
-    uint64_t base = (pe.ImageBase() && (pe.ImageBase() & 0xFFFFull) == 0 && range_free(pe.ImageBase()))
+    // A native module of this DLL decides the base: it was built for one (x64_guest_dll_cache.hpp).
+    if (!guest_dll_module_dir_) {
+        const char* env = std::getenv("MACKY_X64_DLL_MODULES");
+        guest_dll_module_dir_ = env ? env : "";
+    }
+    std::shared_ptr<NativeModule> native;
+    if (!guest_dll_module_dir_->empty()) {
+        const std::string path = X64GuestDllModulePath(*guest_dll_module_dir_, host_path, prepare::Sha256FileHex(host_path));
+        std::error_code ec;
+        std::string why = "none in the cache";
+        if (std::filesystem::is_regular_file(path, ec)) {
+            native = OpenNativeModule(path, why);
+            if (native && !range_free(NativeModuleBase(*native))) {
+                native.reset();
+                why = "its address range is taken";
+            }
+        }
+        if (!native) std::fprintf(stderr, "[x64 guest_dll] %s runs interpreted, no native module: %s\n", dll_name.c_str(), why.c_str());
+    }
+    uint64_t base = native ? NativeModuleBase(*native)
+                    : (pe.ImageBase() && (pe.ImageBase() & 0xFFFFull) == 0 && range_free(pe.ImageBase()))
                         ? pe.ImageBase()
                         : 0;
     if (base == 0) {
@@ -188,7 +210,7 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
         while (!range_free(cand)) cand += 0x10000ull;
         base = cand;
     }
-    next_guest_dll_base_ = std::max(next_guest_dll_base_, base + reserve_size);
+    if (!native) next_guest_dll_base_ = std::max(next_guest_dll_base_, base + reserve_size);
 
     if (!mem_.Map(base, image_size, dll_name)) return fail("LoadGuestDll(" + dll_name + "): map failed");
 
@@ -209,6 +231,14 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
     std::string reloc_err;
     if (!ApplyBaseRelocations(mem_, pe, base, reloc_err))
         return fail("LoadGuestDll(" + dll_name + "): " + reloc_err);
+
+    if (native) {
+        std::string why;
+        if (AttachNativeModule(std::move(native), base, image_size, pe.Sections(), why))
+            std::fprintf(stderr, "[x64 guest_dll] %s runs its native module\n", dll_name.c_str());
+        else
+            std::fprintf(stderr, "[x64 guest_dll] %s runs interpreted: %s\n", dll_name.c_str(), why.c_str());
+    }
 
     if (!SetUpGuestDllTls(pe.Tls(), static_cast<int64_t>(base - pe.ImageBase()))) return fail("LoadGuestDll(" + dll_name + "): static TLS");
 

@@ -149,6 +149,10 @@ public:
     // The headers and tables parsed at load are not re-read. False if the range leaves the section's raw data.
     bool OverlayRva(uint32_t rva, const uint8_t* data, size_t size);
 
+    // The image as the Windows loader leaves it at `new_base`: relocations applied to the file bytes, ImageBase changed and
+    // everything parsed again. False (Error()) without relocations, or on a type x64 does not use.
+    bool Rebase(uint64_t new_base);
+
 private:
     bool Fail(const char* msg);
     // RVA -> file offset plus the bytes left in that section's raw data.

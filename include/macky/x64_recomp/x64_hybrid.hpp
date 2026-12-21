@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <set>
 #include <string>
@@ -283,6 +284,9 @@ public:
     // Directory on the host where the game's own PE32+ DLLs live (e.g. PlayFab*.dll). When set, an
     // unshimmed import from a non-system DLL found there is loaded lazily on first call.
     void SetGuestDllDirectory(const std::string& host_dir);
+    // Where `macky_recomp <dll> --dll-cache <dir>` left the native modules of guest DLLs (x64_guest_dll_cache.hpp). A DLL
+    // that has one there is mapped at the base it was built for and runs natively. Default: MACKY_X64_DLL_MODULES, or none.
+    void SetGuestDllModuleDirectory(const std::string& host_dir) { guest_dll_module_dir_ = host_dir; }
     // Maps a PE32+ DLL from disk, relocates it if its preferred ImageBase is taken, recursively loads
     // dependent game DLLs, binds its IAT (forwarding data imports and shims), runs TLS callbacks and
     // DllMain(DLL_PROCESS_ATTACH), and patches matching main-image IAT slots. Returns base or 0.
@@ -650,9 +654,15 @@ private:
     };
     class Interp; // decoder + interpreter (x64_hybrid.cpp)
     friend class Interp;
-    struct NativeModule; // x64_native.cpp
+    struct NativeModule;  // x64_native.cpp: one image's
+    struct NativeModules; // ... and all of them
     friend struct NativeHooks;
-    std::shared_ptr<NativeModule> native_;
+    std::shared_ptr<NativeModules> native_;
+    std::shared_ptr<NativeModule> OpenNativeModule(const std::string& path, std::string& error_out) const; // checks the ABI
+    static uint64_t NativeModuleBase(const NativeModule& m);
+    // Checks the base and the code as loaded, and takes the module.
+    bool AttachNativeModule(std::shared_ptr<NativeModule> m, uint64_t image_base, uint64_t image_size,
+                            const std::vector<Pe64Section>& sections, std::string& error_out);
     X64RunResult native_stop_{};          // a stop inside a hook, reported by the RunLoop that entered native code
     bool nested_abandoned_ = false;       // RunLoop with stop_rsp: the guest left that frame without returning
     uint64_t interp_steps_ = 0;
@@ -776,6 +786,7 @@ private:
         std::unordered_map<uint32_t, uint64_t> exports_by_ordinal;
     };
     std::string guest_dll_dir_;
+    std::optional<std::string> guest_dll_module_dir_; // unset: the environment
     std::vector<GuestDll> guest_dlls_;
     // Static TLS of the guest DLLs: `index` (never 0, the main image's) selects the slot of
     // TEB.ThreadLocalStoragePointer; every thread, present or future, has its own copy of `bytes`.
