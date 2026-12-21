@@ -1021,11 +1021,9 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
 
         MTL4RenderPipelineDescriptor* pd = [MTL4RenderPipelineDescriptor new];
         pd.vertexFunctionDescriptor = impl_->FunctionDesc(vs, desc.specialization);
-        if (fs) {
-            pd.fragmentFunctionDescriptor = impl_->FunctionDesc(fs, desc.specialization);
-        } else {
-            pd.rasterizationEnabled = NO;
-        }
+        // Without a fragment shader the primitives still rasterize: that is how a depth prepass or a shadow map
+        // writes depth and stencil (rasterizationEnabled = NO would discard them before the depth test).
+        if (fs) pd.fragmentFunctionDescriptor = impl_->FunctionDesc(fs, desc.specialization);
 
         const GpuVertexLayout& L = desc.layout;
         if (L.attr_count > 0) {
@@ -1192,11 +1190,7 @@ GpuPipeline* GpuCompiler::GetEmulationPipeline(const GpuEmulationPipelineDesc& d
             object_link.functionDescriptors = @[ stage_in_fn ];
         }
         pd.objectStaticLinkingDescriptor = object_link;
-        if (fs) {
-            pd.fragmentFunctionDescriptor = fn(fs->library, fs->entry, nil);
-        } else {
-            pd.rasterizationEnabled = NO;
-        }
+        if (fs) pd.fragmentFunctionDescriptor = fn(fs->library, fs->entry, nil);   // none: depth / stencil only
         const GpuPipelineDesc& b = desc.base;
         for (uint32_t i = 0; i < b.color_count && i < 8; ++i) {
             const GpuColorAttachmentDesc& c = b.color[i];
