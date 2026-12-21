@@ -1859,6 +1859,39 @@ void TestFileOps() {
             assert(call(dll, "DeleteFileW", {p1}) == 0 && last_error() == 3);
             assert(call(dll, "DeleteFileW", {0}) == 0 && last_error() == 3);
         }
+        // CreateFileMapping over a file, as SQLite maps the WAL index (name.db-shm): grown by the mapping, a view at an
+        // offset, the bytes in the file after UnmapViewOfFile. AoMRT_s.exe does it on a launch with an existing profile.
+        auto call64 = [&](const char* fn, std::initializer_list<uint64_t> args) {
+            const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+            assert(!ex.GuestCallFailed());
+            return r;
+        };
+        put_w(p1, "C:\\Scratch\\map.db-shm");
+        const uint64_t f = call64("CreateFileW", {p1, 0xC0000000u, 3, 0, 4 /* OPEN_ALWAYS */, 0, 0});
+        assert(f != 0 && f != ~0ull);
+        assert(call64("CreateFileMappingW", {f, 0, 0x04, 0, 0, 0}) == 0 && last_error() == 1006); // empty file, no size
+        const uint64_t fm = call64("CreateFileMappingW", {f, 0, 0x04, 0, 0x20000, 0});
+        assert(fm != 0 && last_error() == 0 && fs::file_size(root / "Scratch" / "map.db-shm") == 0x20000);
+        assert(call64("MapViewOfFile", {fm, 6, 0, 0x8000, 0x8000}) == 0 && last_error() == 1132); // 64 KiB granularity
+        const uint64_t v0 = call64("MapViewOfFile", {fm, 6, 0, 0, 0x10000}), v1 = call64("MapViewOfFile", {fm, 6, 0, 0x10000, 0});
+        assert(v0 && v1 && v0 != v1);
+        uint32_t word = 1;
+        assert(ex.ReadU32(v1, word) && word == 0);
+        assert(ex.WriteU32(v0 + 8, 0x11223344u) && ex.WriteU32(v1 + 0xFFFC, 0x55667788u));
+        assert(call64("UnmapViewOfFile", {v0}) == 1 && call64("UnmapViewOfFile", {v1}) == 1);
+        assert(call64("UnmapViewOfFile", {v0}) == 0 && last_error() == 487);
+        const std::string bytes = slurp(root / "Scratch" / "map.db-shm");
+        assert(bytes.size() == 0x20000 && bytes.substr(8, 4) == "\x44\x33\x22\x11" && bytes.substr(0x1FFFC, 4) == "\x88\x77\x66\x55");
+        assert(call64("CloseHandle", {fm}) == 1 && call64("CloseHandle", {f}) == 1);
+        // The install directory: readable through a mapping, never writable.
+        put_w(p1, "C:\\Game\\data\\f.bin");
+        const uint64_t g = call64("CreateFileW", {p1, 0x80000000u, 1, 0, 3 /* OPEN_EXISTING */, 0, 0});
+        assert(g != ~0ull && call64("CreateFileMappingW", {g, 0, 0x04, 0, 0, 0}) == 0 && last_error() == 5);
+        assert(call64("CreateFileMappingW", {g, 0, 0x02, 0, 4096, 0}) == 0 && last_error() == 8); // cannot grow it
+        const uint64_t gm = call64("CreateFileMappingW", {g, 0, 0x02, 0, 0, 0});
+        const uint64_t gv = call64("MapViewOfFile", {gm, 4, 0, 0, 0});
+        assert(gm && gv && ex.ReadU32(gv, word) && word == 0x74736E69u); // "inst"
+        assert(call64("UnmapViewOfFile", {gv}) == 1 && call64("CloseHandle", {gm}) == 1 && call64("CloseHandle", {g}) == 1);
     }
     assert(slurp(root / "Game" / "data" / "f.bin") == "install-data" && slurp(root / "Outside" / "o.txt") == "outside");
     fs::remove_all(root);

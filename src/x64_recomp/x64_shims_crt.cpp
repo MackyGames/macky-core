@@ -156,6 +156,10 @@ struct State {
         uint32_t section_protect = 0;
         uint64_t section_view = 0;         // base of the mapped view, 0 when unmapped
         uint64_t section_view_size = 0;    // bytes of the section that view shows
+        // Section over a file (CreateFileMapping with a file handle): the contents stay in the file, each view reads its
+        // range when it is mapped and writes it back when it is unmapped (file_views).
+        std::shared_ptr<HostFile> section_file;
+        uint64_t section_file_size = 0;
         // File object (NtCreateFile / NtOpenFile).
         std::shared_ptr<HostFile> file;
         GuestFileLookup file_info;         // what was opened (host path, stat at open time)
@@ -234,6 +238,13 @@ struct State {
     std::unordered_map<uint64_t, CondVar> condvars;
     std::unordered_map<uint32_t, std::vector<std::pair<uint64_t, uint64_t>>> cnd_at_exit; // thread id -> (cnd, mtx) to notify at exit
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> section_views; // view base -> section
+    struct FileView {
+        std::shared_ptr<HostFile> file;
+        uint64_t dev = 0, inode = 0;      // identity of the file, whichever handle or mapping it came from
+        uint64_t offset = 0, size = 0;
+        bool writable = false;            // FILE_MAP_WRITE: written back; read-only and copy-on-write views are not
+    };
+    std::unordered_map<uint64_t, FileView> file_views;                    // view base -> range of a file
     uint64_t NewHandle(std::shared_ptr<KObject> obj) {
         const uint64_t h = next_handle;
         next_handle += 4;
@@ -933,6 +944,7 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
             e.StopSyscall("views at a fixed address, with ZeroBits or at an offset are not modelled");
             return 0;
         }
+        if (sec->section_file) { e.StopSyscall("a view of a CreateFileMapping file section is not modelled here"); return 0; }
         if (sec->section_view != 0) { e.StopSyscall("a second simultaneous view of one section is not modelled"); return 0; }
         const uint64_t total = sec->section_bytes.size();
         if (view == 0) view = total;
@@ -4838,13 +4850,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // 0x48211b58d6e84138) of the 4 KiB OutputDebugString buffer, then MapViewOfFile: it becomes the debug monitor.
     constexpr uint64_t kInvalidHandleValue = ~0ull;
     constexpr uint32_t kFileMapCopy = 1, kFileMapWrite = 2, kFileMapRead = 4;
-    // File-backed mappings (hFile is a file handle) are not modelled: the shim stops the run, naming the import.
+    // A file handle maps the file itself (SQLite's WAL index, name.db-shm, is one): PAGE_READWRITE needs a handle with
+    // read and write access to a writable path, a size past the end grows the file, size 0 is the whole file.
     auto create_mapping = [st, new_handle](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
         const uint64_t file = e.Arg(0), name_p = e.Arg(5);
         const uint32_t protect = static_cast<uint32_t>(e.Arg(2));
         const uint64_t size = (e.Arg(3) & 0xFFFFFFFFull) << 32 | (e.Arg(4) & 0xFFFFFFFFull);
-        if (file != kInvalidHandleValue) return false;
         const uint32_t page = protect & 0xFF, attrs = protect & ~0xFFu;
+        if (file != kInvalidHandleValue) {
+            auto fail = [&](uint32_t error) { SetLastError(e, error); Ret(cpu, 0); return true; };
+            auto it = st->handles.find(file);
+            if (it == st->handles.end() || it->second->kind != State::KObject::File || !it->second->file) return fail(kErrorInvalidHandle);
+            const auto& f = it->second;
+            if (name_p != 0 || (attrs & ~0x8000000u) != 0 || size > (1ull << 32)) return false; // named, SEC_IMAGE...: not modelled
+            if (page != 0x02 && page != 0x04 && page != 0x08) return fail(kErrorInvalidParameter);
+            const uint32_t need = page == 0x04 ? 0x3u : 0x1u; // FILE_READ_DATA, and FILE_WRITE_DATA for PAGE_READWRITE
+            if ((f->file_access & need) != need || f->file_info.IsDirectory() || (page == 0x04 && !f->host_writable))
+                return fail(kErrorAccessDenied);
+            struct stat sb {};
+            if (::fstat(f->file->fd, &sb) != 0) return fail(kErrorAccessDenied);
+            const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
+            if (size == 0 && file_size == 0) return fail(1006); // ERROR_FILE_INVALID
+            if (size > file_size) {
+                if (page != 0x04) return fail(kErrorNotEnoughMemory);
+                if (::ftruncate(f->file->fd, static_cast<off_t>(size)) != 0) return fail(112); // ERROR_DISK_FULL
+            }
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Section;
+            o->section_protect = page;
+            o->section_file = f->file; // the mapping keeps the file open after CloseHandle(hFile)
+            o->section_file_size = size ? size : file_size;
+            Ret(cpu, new_handle(o));
+            SetLastError(e, kErrorSuccess);
+            return true;
+        }
         // PAGE_READONLY / PAGE_READWRITE / PAGE_WRITECOPY, with SEC_COMMIT (the default) and nothing else a paging-file
         // mapping of plain data uses; the rest (SEC_IMAGE, SEC_LARGE_PAGES, ...) is ERROR_INVALID_PARAMETER.
         if ((page != 0x02 && page != 0x04 && page != 0x08) || (attrs & ~0x8000000u) != 0 || size == 0 || size > (1ull << 32)) {
@@ -4897,8 +4936,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("OpenFileMappingW", [open_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return open_mapping(cpu, e, true); });
     reg("OpenFileMappingA", [open_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return open_mapping(cpu, e, false); });
     // LPVOID MapViewOfFile(HANDLE, DWORD DesiredAccess, DWORD OffsetHigh, DWORD OffsetLow, SIZE_T Bytes)
-    // MapViewOfFileEx adds a base address (a NULL one is the same call). A view at an offset or a fixed address, and a
-    // second simultaneous view of one mapping, are not modelled (the shim stops the run).
+    // MapViewOfFileEx adds a base address (a NULL one is the same call). Not modelled (the shim stops the run): a fixed
+    // address; for a paging-file mapping, an offset or a second simultaneous view; for a file, a view that overlaps
+    // another one of the same file when either can write (they would not see each other's bytes).
     auto map_view = [st](X64CpuState& cpu, X64HybridExecutor& e, uint64_t base_hint) {
         auto it = st->handles.find(e.Arg(0));
         if (it == st->handles.end() || it->second->kind != State::KObject::Section) {
@@ -4910,12 +4950,47 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const uint32_t access = static_cast<uint32_t>(e.Arg(1));
         const uint64_t offset = (e.Arg(2) & 0xFFFFFFFFull) << 32 | (e.Arg(3) & 0xFFFFFFFFull);
         uint64_t bytes = e.Arg(4);
-        if (offset != 0 || base_hint != 0 || sec->section_view != 0) return false;
+        if (base_hint != 0) return false;
+        if (!sec->section_file && (offset != 0 || sec->section_view != 0)) return false;
         const bool section_ro = (sec->section_protect & 0xFF) == 0x02;
         uint32_t protect = 0x02; // PAGE_READONLY
         if (access & kFileMapWrite) protect = 0x04;           // FILE_MAP_WRITE / FILE_MAP_ALL_ACCESS
         else if (access & kFileMapCopy) protect = 0x08;       // FILE_MAP_COPY
         if (section_ro && protect != 0x02) { SetLastError(e, kErrorAccessDenied); Ret(cpu, 0); return true; }
+        if (sec->section_file) {
+            const uint64_t total = sec->section_file_size;
+            if (offset & 0xFFFF) { SetLastError(e, 1132); Ret(cpu, 0); return true; } // ERROR_MAPPED_ALIGNMENT (64 KiB)
+            if (bytes == 0 && offset < total) bytes = total - offset;
+            if (offset >= total || bytes > total - offset) { SetLastError(e, kErrorAccessDenied); Ret(cpu, 0); return true; }
+            struct stat sb {};
+            if (::fstat(sec->section_file->fd, &sb) != 0) { SetLastError(e, kErrorAccessDenied); Ret(cpu, 0); return true; }
+            State::FileView v;
+            v.file = sec->section_file;
+            v.dev = static_cast<uint64_t>(sb.st_dev);
+            v.inode = static_cast<uint64_t>(sb.st_ino);
+            v.offset = offset;
+            v.size = bytes;
+            v.writable = protect == 0x04;
+            for (const auto& [other_base, o] : st->file_views) {
+                (void)other_base;
+                if (o.dev == v.dev && o.inode == v.inode && (o.writable || v.writable) && o.offset < v.offset + v.size &&
+                    v.offset < o.offset + o.size) return false;
+            }
+            std::vector<uint8_t> data(static_cast<size_t>(bytes), 0);
+            for (size_t done = 0; done < data.size();) {
+                const ssize_t n = ::pread(v.file->fd, data.data() + done, data.size() - done, static_cast<off_t>(offset + done));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+            }
+            const uint64_t base = e.VirtualAlloc(0, bytes, X64HybridExecutor::kMemCommit | X64HybridExecutor::kMemReserve, protect);
+            if (base == 0) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+            e.WriteMem(base, data.data(), data.size());
+            st->file_views[base] = std::move(v);
+            Ret(cpu, base);
+            SetLastError(e, kErrorSuccess);
+            return true;
+        }
         const uint64_t total = sec->section_bytes.size();
         if (bytes == 0) bytes = total;
         if (bytes > total) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
@@ -4934,6 +5009,24 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // BOOL UnmapViewOfFile(LPCVOID BaseAddress): the base a MapViewOfFile returned; anything else is
     // ERROR_INVALID_ADDRESS. The view's bytes go back to the mapping (the next view shows them).
     reg("UnmapViewOfFile", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (auto fv = st->file_views.find(e.Arg(0)); fv != st->file_views.end()) {
+            const State::FileView& v = fv->second;
+            if (v.writable) {
+                std::vector<uint8_t> data(static_cast<size_t>(v.size));
+                e.ReadMem(fv->first, data.data(), data.size());
+                for (size_t done = 0; done < data.size();) {
+                    const ssize_t n = ::pwrite(v.file->fd, data.data() + done, data.size() - done, static_cast<off_t>(v.offset + done));
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) break;
+                    done += static_cast<size_t>(n);
+                }
+            }
+            e.VirtualFree(fv->first, 0, X64HybridExecutor::kMemRelease);
+            st->file_views.erase(fv);
+            Ret(cpu, 1);
+            SetLastError(e, kErrorSuccess);
+            return true;
+        }
         auto it = st->section_views.find(e.Arg(0));
         if (it == st->section_views.end()) { SetLastError(e, kErrorInvalidAddress); Ret(cpu, 0); return true; }
         auto sec = it->second;
