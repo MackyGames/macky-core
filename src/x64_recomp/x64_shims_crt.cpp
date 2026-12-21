@@ -38,6 +38,7 @@
 #include "macky/x64_recomp/x64_shims_shell32.hpp"
 #include "macky/x64_recomp/x64_shims_osversion.hpp"
 #include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
+#include "macky/x64_recomp/x64_shims_wic.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
 #include "macky/x64_recomp/x64_shims_xinput.hpp"
@@ -7577,3 +7578,4 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 }
 
 } // namespace macky
+        RegisterX64WicShims(*com_registry); // WICImagingFactory 1 / 2: PNG, JPEG, BMP... decoding

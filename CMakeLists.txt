@@ -138,6 +138,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_com.cpp
     src/x64_recomp/x64_shims_winrt.cpp
     src/x64_recomp/x64_shims_msxml_sax.cpp
+    src/x64_recomp/x64_shims_wic.cpp
     src/x64_recomp/x64_shims_oleaut32.cpp
     src/x64_recomp/x64_shims_bugsplat.cpp
     src/x64_recomp/x64_shims_steam_api.cpp
@@ -492,7 +493,7 @@ target_sources(macky_core PRIVATE
     src/boot_screen/boot_screen.mm
 )
 set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" "-framework IOKit" icucore)
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" "-framework IOKit" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # Debug CLI: bar list|extract, dxbc info, dbpf list, shaders d3d9|dxil.
@@ -1126,6 +1127,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_msxml_sax PRIVATE macky_core)
     target_compile_options(test_x64_msxml_sax PRIVATE -UNDEBUG)
     add_test(NAME x64_msxml_sax COMMAND test_x64_msxml_sax)
+
+    add_executable(test_x64_wic tests/test_x64_wic.cpp)
+    target_link_libraries(test_x64_wic PRIVATE macky_core)
+    target_compile_options(test_x64_wic PRIVATE -UNDEBUG)
+    add_test(NAME x64_wic COMMAND test_x64_wic)
 
     add_executable(test_x64_oleaut32 tests/test_x64_oleaut32.cpp)
     target_link_libraries(test_x64_oleaut32 PRIVATE macky_core)
