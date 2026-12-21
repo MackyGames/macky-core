@@ -9,13 +9,17 @@
 //  - The device's callback consumes the endpoint buffer and raises the client's event, so padding and pacing follow the real
 //    device; with no data the device plays silence (counted as an underrun). The callback never touches guest memory or the
 //    execution token: the event reaches the guest at the next wait check (X64AddWaitPoller, AddHostWakeSource).
+//  - Layout: the endpoint's mix format is the device's 5.1 or 7.1, and 7.1 on a stereo device too, rendered by the shared
+//    spatial stage (macky/audio/host_output.hpp, OpenBed), as Windows does with spatial sound for headphones. With
+//    MACKY_AUDIO_ESPACIAL=0 a stereo device is offered as stereo. A stereo stream always keeps its samples.
 //  - Documented deviation: no capture endpoint is ever reported (GetDefaultAudioEndpoint(eCapture) = E_NOTFOUND, as a PC with
 //    no microphone), so nothing opens an input or asks for the microphone permission.
 //  - An interface not listed above answers E_NOINTERFACE and is logged once.
 //  - Privacy: endpoint ids are GUIDs salted per user (X64IdentitySalt); device names and UIDs are never logged.
 //
 // Diagnostics (off by default): MACKY_AUDIO_STATS=<seconds> prints mixer health every that many seconds;
-// MACKY_AUDIO_WAV=<path> writes what the device callback received (float32 WAV, first stream) to <path>.
+// MACKY_AUDIO_WAV=<path> writes what the device received (float32 WAV, first stream) to <path>, and the guest's channels to
+// <path>.bed.wav when they are more than two.
 
 #include "macky/audio/host_output.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
@@ -51,6 +55,8 @@ struct Stats {
     uint64_t missing_frames = 0;  // silence they played instead
     uint64_t blocks = 0;          // ReleaseBuffer calls with frames
     double peak = 0, rms = 0;     // of the samples the device callback received
+    uint64_t spatial_frames = 0;  // frames rendered by AUSpatialMixer
+    double convert_max_us = 0;    // worst conversion from the guest's channels to the device's, on the device's thread
     // Per block, in microseconds (median, 99th percentile, worst):
     struct Dist { double p50 = 0, p99 = 0, max = 0; };
     Dist wake;                    // device callback -> the guest's mixer looks at the padding

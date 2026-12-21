@@ -4,6 +4,9 @@
 // pull stream per client. Output only: nothing here opens an input or needs the microphone permission, and nothing changes
 // the user's volume, default device or device settings. Tests inject their own Output.
 
+#include "macky/audio/spatial.hpp"
+
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -46,5 +49,22 @@ public:
 };
 
 std::shared_ptr<Output> CreateCoreAudioOutput();
+
+// Channels a stream has on `dev`: 8 (7.1), 6 (5.1), 1, or 2 for anything else. 6 and 8 in the order of the bed (spatial.hpp).
+uint32_t StreamChannels(const Device& dev);
+// Channels a game is offered: the device's, or 7.1 on a one- or two-channel device unless spatial audio is off.
+uint32_t OfferedChannels(const Device& dev, SpatialMode mode);
+// Device channel n plays stream channel map[n] (-1: silence), from the labels (AudioChannelLabel) of the device's speakers;
+// without a place for each stream channel, one to one.
+std::vector<int32_t> SpeakerMap(const std::vector<uint32_t>& device_labels, uint32_t device_channels, uint32_t stream_channels);
+
+struct BedStats { std::atomic<uint64_t> spatial_frames{0}, max_us{0}; }; // of the conversion, on the device's thread
+
+// Opens `dev` for a client that renders `channels` in the speakers of the Windows `mask` (0: the usual ones): straight to a
+// device with those channels, through the bed otherwise (AUSpatialMixer on a stereo device while there is surround content;
+// a stereo client keeps its samples). `heard` sees what the device gets, in StreamChannels(dev) channels; `stats` outlives it.
+std::unique_ptr<Stream> OpenBed(Output& output, const Device& dev, uint32_t rate, uint32_t channels, uint32_t mask, SpatialMode mode,
+                                RenderFn render, std::function<void(const float*, uint32_t)> heard, std::shared_ptr<BedStats> stats,
+                                std::string* error);
 
 } // namespace macky::host_audio

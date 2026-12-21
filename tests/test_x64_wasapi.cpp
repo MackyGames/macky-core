@@ -196,7 +196,9 @@ void TestDevices() {
     assert(g.M(en, 2) == 0);
 }
 
+// A stereo device offered as it is (MACKY_AUDIO_ESPACIAL=0).
 void TestStream() {
+    setenv("MACKY_AUDIO_ESPACIAL", "0", 1);
     Guest g;
     const uint64_t en = g.Enumerator(), cl = g.DefaultClient(en);
     // Mix format: the device's rate and channels, float32 extensible.
@@ -258,6 +260,120 @@ void TestStream() {
     assert(g.M(cl, 11) == 0 && g.M(cl, 11) == macky::com::kSFalse && g.M(cl, 12) == 0 && g.M(cl, 6, kOut) == 0 && g.R32(kOut) == 0);
     // Four references: the client and its three services; the stream closes with the last.
     assert(g.M(vol, 2) == 3 && g.M(clock, 2) == 2 && g.M(cl, 2) == 1 && g.out->live && g.M(rc, 2) == 0 && !g.out->live);
+    unsetenv("MACKY_AUDIO_ESPACIAL");
+}
+
+// ---- Spatial audio
+
+// A client of `ch` float channels on device `dev`, with a tone in `lit` only; returns 40 device callbacks of 512 frames.
+std::vector<float> PlayTone(Guest& g, uint32_t dev, uint16_t ch, uint16_t lit, bool mix_format, std::vector<float>* sent = nullptr) {
+    g.out->def = dev;
+    const uint64_t cl = g.DefaultClient(g.Enumerator());
+    const uint32_t rate = dev == 7 ? 48000 : 44100;
+    uint64_t f = g.Format(3, ch, rate, 32);
+    if (mix_format) { assert(g.M(cl, 8, kOut) == 0); f = g.R64(kOut); assert(g.R32(f) >> 16 == ch); }
+    assert(g.M(cl, 3, 0, 0, 853333, 0, f) == 0);
+    assert(g.M(cl, 14, g.Guid(u"{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}"), kOut) == 0);
+    const uint64_t rc = g.R64(kOut);
+    assert(g.M(cl, 10) == 0);
+    std::vector<float> got;
+    for (uint32_t b = 0; b < 40; ++b) {
+        std::vector<float> pcm(size_t{512} * ch, 0.0f);
+        for (uint32_t i = 0; i < 512; ++i)
+            pcm[i * ch + lit] = 0.4f * std::sin(static_cast<float>(b * 512 + i) * 2 * 3.14159265f * (lit == 3 && ch > 4 ? 60.0f : 1500.0f) / static_cast<float>(rate));
+        assert(g.M(rc, 3, 512, kOut) == 0);
+        g.ex.WriteMem(g.R64(kOut), pcm.data(), pcm.size() * 4);
+        assert(g.M(rc, 4, 512, 0) == 0);
+        const auto v = g.out->Pump(512);
+        got.insert(got.end(), v.begin(), v.end());
+        if (sent) sent->insert(sent->end(), pcm.begin(), pcm.end());
+    }
+    return got;
+}
+std::vector<double> Energy(const std::vector<float>& v, uint32_t ch) {
+    std::vector<double> e(ch, 0.0);
+    for (size_t i = 0; i < v.size(); ++i) e[i % ch] += double{v[i]} * v[i];
+    return e;
+}
+
+void TestSpatial() {
+    unsetenv("MACKY_AUDIO_ESPACIAL"); // the default
+    setenv("MACKY_AUDIO_ESPACIAL_SALIDA", "headphones", 1);
+    { // Every place a client reads the layout from says 7.1 on a stereo device.
+        Guest g;
+        const uint64_t en = g.Enumerator(), cl = g.DefaultClient(en);
+        assert(g.M(cl, 8, kOut) == 0);
+        const uint64_t mix = g.R64(kOut);
+        assert(g.R32(mix) >> 16 == 8 && g.R32(mix + 8) == 48000 * 32 && (g.R32(mix + 12) & 0xFFFF) == 32 && g.R32(mix + 20) == 0x63F);
+        assert(g.M(en, 4, 0, 0, kOut) == 0 && g.M(g.R64(kOut), 4, 0, kOut) == 0);
+        const uint64_t store = g.R64(kOut), key = kData + 0x600, pv = kData + 0x640;
+        auto value = [&](const char16_t* fmtid, uint32_t pid) {
+            macky::com::Guid k;
+            assert(macky::com::ParseGuid(fmtid, k));
+            g.ex.WriteMem(key, k.data(), 16);
+            g.ex.WriteMem(key + 16, &pid, 4);
+            assert(g.M(store, 5, key, pv) == 0);
+        };
+        value(u"{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}", 3);
+        assert(g.R32(pv) == 19 && g.R32(pv + 8) == 0x63F);
+        value(u"{F19F064D-082C-4E27-BC73-6882A1BB8E4C}", 0);
+        assert(g.R32(pv) == 65 && g.R32(g.R64(pv + 16)) >> 16 == 8);
+    }
+    // One tone per channel, binaural: the ear of its side hears it louder; centre and LFE, both the same.
+    const int side[8] = {-1, 1, 0, 0, -1, 1, -1, 1}; // FL FR FC LFE BL BR SL SR
+    std::vector<double> back_side;
+    for (uint16_t c = 0; c < 8; ++c) {
+        Guest g;
+        const auto e = Energy(PlayTone(g, 7, 8, c, true), 2);
+        const auto s = g.mod->GetStats();
+        std::printf("[test_x64_wasapi] 7.1 channel %u, headphones: energy L/R %.2f / %.2f, spatial frames %llu\n", c, e[0], e[1],
+                    static_cast<unsigned long long>(s.spatial_frames));
+        assert(g.out->channels == 2 && e[0] + e[1] > 1.0);
+        if (side[c] < 0) assert(e[0] > 1.5 * e[1]);
+        else if (side[c] > 0) assert(e[1] > 1.5 * e[0]);
+        else assert(std::abs(e[0] - e[1]) < 0.1 * (e[0] + e[1]));
+        assert((s.spatial_frames != 0) == (c >= 2)); // the fronts alone keep the flat stereo
+        if (c == 4 || c == 6) back_side.push_back(e[0]);
+    }
+    assert(std::abs(back_side[0] - back_side[1]) > 0.01 * back_side[0]); // back and side are different places
+    { // A stereo client is never upmixed: its samples, bit for bit.
+        Guest g;
+        std::vector<float> sent;
+        const auto got = PlayTone(g, 7, 2, 0, false, &sent);
+        assert(got == sent && g.mod->GetStats().spatial_frames == 0);
+    }
+    { // The mixer cannot be made: the flat fold, not silence.
+        ha::FailSpatialForTests(1);
+        Guest g;
+        const auto e = Energy(PlayTone(g, 7, 8, 4, true), 2);
+        assert(e[0] > 1.0 && e[1] == 0.0 && g.mod->GetStats().spatial_frames == 0);
+        ha::FailSpatialForTests(0);
+    }
+    { // A 5.1 device: its own layout, each channel in its place, no spatial mixer.
+        for (uint16_t c = 0; c < 6; ++c) {
+            Guest g;
+            const auto e = Energy(PlayTone(g, 9, 6, c, true), 6);
+            assert(g.out->channels == 6 && g.mod->GetStats().spatial_frames == 0);
+            for (uint16_t k = 0; k < 6; ++k) assert((e[k] > 1.0) == (k == c));
+        }
+    }
+    { // A 7.1 device: Windows' backs are the bed's 6 and 7, its sides the 4 and 5.
+        const uint16_t to[8] = {0, 1, 2, 3, 6, 7, 4, 5};
+        for (uint16_t c = 0; c < 8; ++c) {
+            Guest g;
+            g.out->devs.push_back(Dev(11, "uid-71", "AVR", 44100, 8));
+            const auto e = Energy(PlayTone(g, 11, 8, c, true), 8);
+            for (uint16_t k = 0; k < 8; ++k) assert((e[k] > 1.0) == (k == to[c]));
+        }
+    }
+    // Speaker labels (AudioChannelLabel): L R C LFE Ls Rs Rls Rrs; L C R Ls Rs LFE (film order); 5.1 labelled as rears; none.
+    using V = std::vector<int32_t>;
+    assert((ha::SpeakerMap({1, 2, 3, 4, 5, 6, 33, 34}, 8, 8) == V{0, 1, 2, 3, 4, 5, 6, 7}));
+    assert((ha::SpeakerMap({1, 2, 3, 4, 33, 34, 5, 6}, 8, 8) == V{0, 1, 2, 3, 6, 7, 4, 5}));
+    assert((ha::SpeakerMap({1, 3, 2, 5, 6, 4}, 6, 6) == V{0, 2, 1, 4, 5, 3}));
+    assert((ha::SpeakerMap({1, 2, 3, 4, 33, 34}, 6, 6) == V{0, 1, 2, 3, 4, 5}));
+    assert((ha::SpeakerMap({}, 10, 8) == V{0, 1, 2, 3, 4, 5, 6, 7, -1, -1}));
+    unsetenv("MACKY_AUDIO_ESPACIAL_SALIDA");
 }
 
 // 16-bit stereo to a 5.1 endpoint, and a small request: never less than two device callbacks and a period.
@@ -329,6 +445,7 @@ int main() {
     TestDevices();
     TestStream();
     TestConversion();
+    TestSpatial();
     TestHostWake();
     std::puts("test_x64_wasapi OK");
     return 0;

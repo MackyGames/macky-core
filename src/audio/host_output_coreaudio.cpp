@@ -77,6 +77,29 @@ bool Describe(AudioObjectID id, Device& d) {
     return !d.uid.empty();
 }
 
+// AudioChannelLabel of each output channel, in device order; empty when the device does not say.
+std::vector<uint32_t> SpeakerLabels(AudioObjectID dev) {
+    const auto a = Addr(kAudioDevicePropertyPreferredChannelLayout, kAudioObjectPropertyScopeOutput);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(dev, &a, 0, nullptr, &size) != noErr || size < sizeof(AudioChannelLayout)) return {};
+    std::vector<uint8_t> bytes(size);
+    if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &size, bytes.data()) != noErr) return {};
+    auto* l = reinterpret_cast<AudioChannelLayout*>(bytes.data());
+    if (l->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions) {
+        const bool bitmap = l->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelBitmap;
+        const UInt32 key = bitmap ? static_cast<UInt32>(l->mChannelBitmap) : l->mChannelLayoutTag;
+        const auto prop = bitmap ? kAudioFormatProperty_ChannelLayoutForBitmap : kAudioFormatProperty_ChannelLayoutForTag;
+        if (AudioFormatGetPropertyInfo(prop, sizeof key, &key, &size) != noErr || size < sizeof(AudioChannelLayout)) return {};
+        std::vector<uint8_t> full(size);
+        if (AudioFormatGetProperty(prop, sizeof key, &key, &size, full.data()) != noErr) return {};
+        bytes.swap(full);
+        l = reinterpret_cast<AudioChannelLayout*>(bytes.data());
+    }
+    std::vector<uint32_t> out;
+    for (UInt32 i = 0; i < l->mNumberChannelDescriptions; ++i) out.push_back(l->mChannelDescriptions[i].mChannelLabel);
+    return out;
+}
+
 class HalStream final : public Stream {
 public:
     static std::unique_ptr<Stream> Open(const Device& dev, uint32_t rate, uint32_t channels, RenderFn render, std::string* error) {
@@ -105,6 +128,12 @@ public:
         f.mBytesPerFrame = f.mBytesPerPacket = 4 * channels;
         st = AudioUnitSetProperty(s->au_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
         if (st) return fail("StreamFormat", st);
+        if (channels > 2) {
+            const std::vector<int32_t> map = SpeakerMap(SpeakerLabels(dev.id), dev.channels, channels);
+            st = AudioUnitSetProperty(s->au_, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Input, 0, map.data(),
+                                      static_cast<UInt32>(map.size() * sizeof(SInt32)));
+            if (st) return fail("ChannelMap", st);
+        }
         AURenderCallbackStruct cb{&HalStream::Render, s.get()};
         st = AudioUnitSetProperty(s->au_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
         if (st) return fail("SetRenderCallback", st);

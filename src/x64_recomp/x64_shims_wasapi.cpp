@@ -215,23 +215,6 @@ float Sample(const uint8_t* p, const Format& f) {
     }
 }
 
-// One frame of `in` channels to `out` channels: equal counts pass through, mono goes to both front speakers, stereo to the
-// front pair; anything else folds to the front pair (centre and surrounds at -3 dB) or passes channel by channel.
-void MapFrame(const float* in, uint32_t ci, float* out, uint32_t co) {
-    if (ci == co) { std::memcpy(out, in, 4 * ci); return; }
-    std::fill(out, out + co, 0.0f);
-    if (ci == 1) { out[0] = in[0]; if (co > 1) out[1] = in[0]; return; }
-    if (co == 1) { for (uint32_t c = 0; c < ci; ++c) out[0] += in[c] / static_cast<float>(ci); return; }
-    if (co == 2 && ci >= 6) {
-        constexpr float k = 0.70710678f;
-        out[0] = in[0] + k * in[2]; out[1] = in[1] + k * in[2];
-        for (uint32_t c = 4; c < ci; ++c) out[c & 1] += k * in[c];
-        return;
-    }
-    if (co == 2 && ci == 4) { out[0] = in[0] + 0.70710678f * in[2]; out[1] = in[1] + 0.70710678f * in[3]; return; }
-    std::memcpy(out, in, 4 * std::min(ci, co));
-}
-
 // ---- interfaces ----------------------------------------------------------------------------------------------
 
 enum Iface { IEnumerator, ICollection, IDevice, IEndpoint, IStore, IClient, IRender, IClock, IVolume, kIfaces };
@@ -254,7 +237,7 @@ struct Endpoint {
     host_audio::Device dev;
     std::string guid; // "{8-4-4-4-12}"
     std::string Id() const { return "{0.0.0.00000000}." + guid; }
-    uint32_t MixChannels() const { return DefaultMask(dev.channels) ? dev.channels : 2; } // a layout Windows has no name for: stereo
+    uint32_t channels = 2; // of its mix format (host_audio::OfferedChannels)
 };
 
 struct Com {
@@ -307,6 +290,7 @@ double Pick(std::vector<uint32_t>& v, double q) {
 class ModuleImpl final : public Module, public std::enable_shared_from_this<ModuleImpl> {
 public:
     explicit ModuleImpl(X64WasapiOptions o) : opts_(std::move(o)), meter_(std::make_shared<Meter>()) {
+        spatial_ = host_audio::SpatialModeFromEnv();
         if (const char* s = std::getenv("MACKY_AUDIO_STATS")) stats_every_s_ = std::atof(s);
     }
     ~ModuleImpl() override {
@@ -319,6 +303,7 @@ public:
         Stats s;
         s.callbacks = meter_->callbacks; s.frames_out = meter_->frames_out; s.underruns = meter_->underruns; s.missing_frames = meter_->missing;
         s.peak = meter_->peak;
+        s.spatial_frames = bed_stats_->spatial_frames; s.convert_max_us = static_cast<double>(bed_stats_->max_us);
         const uint64_t n = meter_->samples;
         s.rms = n ? std::sqrt(meter_->sum_sq / static_cast<double>(n)) : 0;
         s.frames_in = frames_in_; s.blocks = blocks_; s.deadline_us = deadline_us_;
@@ -329,6 +314,7 @@ public:
     void ResetStats() override {
         meter_->callbacks = meter_->frames_out = meter_->underruns = meter_->missing = meter_->samples = 0;
         meter_->sum_sq = 0; meter_->peak = 0;
+        bed_stats_->spatial_frames = 0; bed_stats_->max_us = 0;
         frames_in_ = blocks_ = 0;
         for (auto* v : {&wake_us_, &block_us_, &token_us_, &run_us_, &steps_}) v->clear();
     }
@@ -374,6 +360,7 @@ private:
         for (auto& d : Out().Devices()) {
             Endpoint ep;
             ep.guid = GuidOf(d.uid);
+            ep.channels = host_audio::OfferedChannels(d, spatial_);
             ep.dev = std::move(d);
             v.push_back(std::move(ep));
         }
@@ -566,6 +553,7 @@ private:
         {u"{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}", 4},  // PKEY_AudioEndpoint_GUID
         {u"{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}", 0},  // PKEY_AudioEndpoint_FormFactor
         {u"{F19F064D-082C-4E27-BC73-6882A1BB8E4C}", 0},  // PKEY_AudioEngine_DeviceFormat
+        {u"{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}", 3},  // PKEY_AudioEndpoint_PhysicalSpeakers
     };
     uint32_t StoreCount(E& e, X64CpuState&, Com&) { return e.Arg(1) && e.WriteU32(e.Arg(1), std::size(kKeys)) ? kSOk : kEPointer; }
     uint32_t StoreAt(E& e, X64CpuState&, Com&) {
@@ -608,6 +596,10 @@ private:
                 e.WriteU64(pv + 16, p);
                 return kSOk;
             }
+            case 6: // KSAUDIO_CHANNEL_CONFIG
+                e.WriteU32(pv, 19); // VT_UI4
+                e.WriteU32(pv + 8, DefaultMask(ep.channels));
+                return kSOk;
             default: return kSOk; // a property the device does not have: S_OK and VT_EMPTY
         }
     }
@@ -622,7 +614,7 @@ private:
     // Whether the shared engine takes `f` on this endpoint.
     static bool Accepts(const Endpoint& ep, const Format& f, uint32_t flags) {
         if (flags & kFlagAutoConvert) return f.rate >= 8000 && f.rate <= 384000;
-        return f.rate == ep.dev.rate && (f.channels == ep.MixChannels() || f.channels <= 2);
+        return f.rate == ep.dev.rate && (f.channels == ep.channels || f.channels <= 2);
     }
     uint32_t Initialize(E& e, X64CpuState&, Com& com) {
         auto& c = static_cast<Client&>(com);
@@ -648,7 +640,7 @@ private:
         }
         if (!Accepts(c.ep, f, flags)) return kUnsupportedFormat;
         auto pipe = std::make_shared<Pipe>();
-        pipe->channels = c.ep.MixChannels();
+        pipe->channels = f.channels;
         // At least two engine periods, and two device callbacks plus one period: a callback asks for its whole I/O buffer at
         // once (512 frames = 10.7 ms at 48 kHz), which would drain a two-period buffer. The client reads the size back.
         const uint64_t period = uint64_t{f.rate} * kPeriodUs / 1000000;
@@ -659,12 +651,16 @@ private:
         pipe->meter = meter_;
         pipe->any_due = any_due_;
         pipe->gain = c.mute ? 0.0f : c.volume;
+        std::function<void(const float*, uint32_t)> heard;
         if (const char* wav = std::getenv("MACKY_AUDIO_WAV"); wav && *wav && !tapped_) {
             tapped_ = true;
-            pipe->tap = std::make_shared<WavTap>(wav, f.rate, pipe->channels);
+            const uint32_t out = host_audio::StreamChannels(c.ep.dev);
+            heard = [tap = std::make_shared<WavTap>(wav, f.rate, out), out](const float* s, uint32_t n) { tap->Push(s, size_t{n} * out); };
+            if (f.channels > 2) pipe->tap = std::make_shared<WavTap>(std::string(wav) + ".bed.wav", f.rate, f.channels);
         }
         std::string err;
-        auto stream = Out().Open(c.ep.dev, f.rate, pipe->channels, [pipe](float* out, uint32_t n) { pipe->Pull(out, n); }, &err);
+        auto stream = host_audio::OpenBed(Out(), c.ep.dev, f.rate, f.channels, f.mask, spatial_,
+                                          [pipe](float* out, uint32_t n) { pipe->Pull(out, n); }, std::move(heard), bed_stats_, &err);
         if (!stream) {
             std::fprintf(stderr, "[wasapi] the output stream did not open: %s\n", err.c_str());
             return kEndpointCreateFailed;
@@ -674,7 +670,7 @@ private:
         c.fmt = f; c.flags = flags; c.pipe = std::move(pipe); c.stream = std::move(stream); c.block_va = block;
         c.initialized = true;
         std::fprintf(stderr, "[wasapi] stream open: %u Hz, %u channel(s) to %u, %u-bit %s, buffer %u frames (%.1f ms), device I/O %u frames\n",
-                     f.rate, f.channels, c.pipe->channels, f.bits, f.kind == Format::Float ? "float" : "PCM", c.pipe->frames,
+                     f.rate, f.channels, host_audio::StreamChannels(c.ep.dev), f.bits, f.kind == Format::Float ? "float" : "PCM", c.pipe->frames,
                      1000.0 * c.pipe->frames / f.rate, c.ep.dev.io_frames);
         return kSOk;
     }
@@ -833,13 +829,11 @@ private:
             c.bytes.resize(size_t{n} * align);
             if (!e.ReadMem(c.block_va, c.bytes.data(), c.bytes.size())) return kEPointer;
         }
-        float in[32];
         for (uint32_t i = 0; i < n; ++i) {
             float* dst = &p.ring[((w + i) % p.frames) * p.channels];
             if (silent) { std::fill(dst, dst + p.channels, 0.0f); continue; }
             const uint8_t* src = c.bytes.data() + size_t{i} * align;
-            for (uint32_t k = 0; k < ci; ++k) in[k] = Sample(src + k * step, c.fmt);
-            MapFrame(in, ci, dst, p.channels);
+            for (uint32_t k = 0; k < ci; ++k) dst[k] = Sample(src + k * step, c.fmt);
         }
         p.written.store(w + n, std::memory_order_release);
         c.pending = 0;
@@ -936,7 +930,7 @@ private:
         uint8_t b[40] = {};
         auto p16 = [&](int o, uint32_t v) { const uint16_t x = static_cast<uint16_t>(v); std::memcpy(b + o, &x, 2); };
         auto p32 = [&](int o, uint32_t v) { std::memcpy(b + o, &v, 4); };
-        const uint32_t ch = ep.MixChannels();
+        const uint32_t ch = ep.channels;
         p16(0, 0xFFFE); p16(2, ch); p32(4, ep.dev.rate); p32(8, ep.dev.rate * ch * 4); p16(12, ch * 4); p16(14, 32); p16(16, 22);
         p16(18, 32); p32(20, DefaultMask(ch)); p16(24, 3);
         std::memcpy(b + 26, kSubFormatTail, 14);
@@ -958,12 +952,12 @@ private:
         std::fprintf(stderr,
                      "[audio] t=%.1fs callbacks=%llu underruns=%llu missing=%llu/%llu frames blocks=%llu deadline=%.0fus "
                      "wake p50/p99/max=%.0f/%.0f/%.0fus mix=%.0f/%.0f/%.0fus token=%.0f/%.0f/%.0fus run=%.0f/%.0f/%.0fus steps=%.0f/%.0f/%.0f "
-                     "peak=%.4f rms=%.5f\n",
+                     "peak=%.4f rms=%.5f spatial=%llu frames convert max=%.0fus\n",
                      static_cast<double>(now - first_ns_) / 1e9, static_cast<unsigned long long>(s.callbacks),
                      static_cast<unsigned long long>(s.underruns), static_cast<unsigned long long>(s.missing_frames),
                      static_cast<unsigned long long>(s.frames_out), static_cast<unsigned long long>(s.blocks), s.deadline_us, s.wake.p50, s.wake.p99,
                      s.wake.max, s.block.p50, s.block.p99, s.block.max, s.token.p50, s.token.p99, s.token.max, s.run.p50, s.run.p99, s.run.max,
-                     s.steps.p50, s.steps.p99, s.steps.max, s.peak, s.rms);
+                     s.steps.p50, s.steps.p99, s.steps.max, s.peak, s.rms, static_cast<unsigned long long>(s.spatial_frames), s.convert_max_us);
         ResetStats();
     }
 
@@ -1059,6 +1053,8 @@ private:
     uint32_t worker_tid_ = 0;
     // Statistics.
     std::shared_ptr<Meter> meter_;
+    std::shared_ptr<host_audio::BedStats> bed_stats_ = std::make_shared<host_audio::BedStats>();
+    host_audio::SpatialMode spatial_ = host_audio::SpatialMode::kAuto;
     std::shared_ptr<std::atomic<bool>> any_due_ = std::make_shared<std::atomic<bool>>(false);
     bool tapped_ = false;
     double stats_every_s_ = 0;
