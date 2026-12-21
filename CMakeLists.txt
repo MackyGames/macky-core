@@ -466,6 +466,10 @@ if(MACKY_BUILD_TOOLS)
     add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
     add_dependencies(x86_certify x86_certify_native_bin)
     # x64 certifier: x86-64 forms (REX, r8-r15) × states, interpreter and native module against Rosetta.
+    # Drives a game's own FMOD Studio DLLs without the game (sound on the default output, mixer health).
+    add_executable(x64_fmod_probe tools/x64_fmod_probe.cpp)
+    target_link_libraries(x64_fmod_probe PRIVATE macky_core)
+
     add_executable(x64_certify tools/x64_certify.cpp)
     target_link_libraries(x64_certify PRIVATE macky_core)
     target_compile_options(x64_certify PRIVATE -UNDEBUG)

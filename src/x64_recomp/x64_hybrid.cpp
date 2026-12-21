@@ -1539,6 +1539,19 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 commit(r, 16);
                 return;
             }
+            case 0x2C: case 0x2D: case 0x2E: case 0x2F: { // VMASKMOVPS / VMASKMOVPD: load (2C, 2D), store (2E, 2F)
+                // The mask is the sign of each element of VEX.vvvv; an element masked out is not accessed (no fault).
+                if (!vex || pp != 1 || RmIsReg() || RexW()) Unsupported();
+                const int es = (op & 1) ? 8 : 4;
+                const uint64_t ea = Ea();
+                for (int i = 0; i < w / es; ++i) {
+                    if (!(a[es * i + es - 1] & 0x80)) continue;
+                    if (op < 0x2E) LoadBytes(ea + es * i, r + es * i, es);
+                    else StoreBytes(ea + es * i, Xmm(d) + es * i, es);
+                }
+                if (op < 0x2E) commit(r, w);
+                return;
+            }
             case 0x29: case 0x37: { // PCMPEQQ / PCMPGTQ
                 load2(w);
                 for (int i = 0; i < w / 8; ++i) {
@@ -2034,10 +2047,27 @@ void X64HybridExecutor::Interp::TwoByte() {
             WriteRM(size, r);
             break;
         }
-        case 0xAE: { // fences, LDMXCSR / STMXCSR
+        case 0xAE: { // fences, LDMXCSR / STMXCSR, FXSAVE / FXRSTOR
             DecodeModRM();
             if (RmIsReg()) break; // LFENCE / MFENCE / SFENCE
             switch (reg_ & 7) {
+                case 0: { // FXSAVE(64), 512 bytes. x87 is not modelled: its fields hold a fresh thread's state (FCW 0x27F, empty)
+                    uint8_t b[416] = {};
+                    const uint32_t mask = 0xFFFF; // MXCSR_MASK: DAZ is supported (FMOD's mixer sets it from here)
+                    b[0] = 0x7F; b[1] = 0x02;
+                    std::memcpy(b + 24, &cpu_.mxcsr, 4);
+                    std::memcpy(b + 28, &mask, 4);
+                    for (int i = 0; i < 16; ++i) std::memcpy(b + 160 + 16 * i, cpu_.ymm[i], 16);
+                    StoreBytes(Ea(), b, sizeof b); // bytes 416..511 are reserved: left as they are
+                    break;
+                }
+                case 1: { // FXRSTOR(64): MXCSR and XMM; the upper YMM halves stay
+                    uint8_t b[416];
+                    LoadBytes(Ea(), b, sizeof b);
+                    std::memcpy(&cpu_.mxcsr, b + 24, 4);
+                    for (int i = 0; i < 16; ++i) std::memcpy(cpu_.ymm[i], b + 160 + 16 * i, 16);
+                    break;
+                }
                 case 2: cpu_.mxcsr = static_cast<uint32_t>(Load(Ea(), 4)); break;
                 case 3: Store(Ea(), cpu_.mxcsr, 4); break;
                 case 6: case 7: (void)Ea(); break; // CLWB / CLFLUSH / CLFLUSHOPT (no-op on coherent UMA)

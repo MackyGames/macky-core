@@ -626,6 +626,64 @@ void TestCpuidTopology() {
     std::cout << "[x64_hybrid] CPUID: CLFLUSH line " << macky::X64HostCacheLineSize() << " bytes (host), no HTT OK" << std::endl;
 }
 
+// FXSAVE / FXRSTOR: MXCSR (24), MXCSR_MASK (28, DAZ allowed) and XMM0..15 (160), what FMOD's mixer thread reads to turn
+// denormals off; 0F AE /0 stopped the run before.
+void TestFxsave() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00});       // sub rsp, 0x208
+    c.Emit({0xB8, 0x78, 0x56, 0x34, 0x12});                   // mov eax, 0x12345678
+    c.Emit({0x66, 0x44, 0x0F, 0x6E, 0xF8});                   // movd xmm15, eax
+    c.Emit({0x0F, 0xAE, 0x04, 0x24});                         // fxsave [rsp]
+    c.Emit({0x8B, 0x4C, 0x24, 0x18});                         // mov ecx, [rsp+24] (MXCSR)
+    c.Emit({0x8B, 0x54, 0x24, 0x1C});                         // mov edx, [rsp+28] (mask)
+    c.Emit({0x44, 0x8B, 0x84, 0x24, 0x90, 0x01, 0x00, 0x00}); // mov r8d, [rsp+0x190] (XMM15)
+    c.Emit({0x66, 0x45, 0x0F, 0xEF, 0xFF});                   // pxor xmm15, xmm15
+    c.Emit({0xC7, 0x44, 0x24, 0x18, 0xC0, 0x9F, 0x00, 0x00}); // mov dword [rsp+24], 0x9FC0
+    c.Emit({0x0F, 0xAE, 0x0C, 0x24});                         // fxrstor [rsp]
+    c.Emit({0x66, 0x45, 0x0F, 0x7E, 0xF9});                   // movd r9d, xmm15
+    c.Emit({0x48, 0x81, 0xC4, 0x08, 0x02, 0x00, 0x00, 0xC3}); // add rsp, 0x208; ret
+    Setup(ex, c);
+    const X64RunResult r = ex.Run(kCode, 100);
+    assert(r.reason == X64StopReason::Returned);
+    const auto& g = r.final_cpu.gpr;
+    assert(g[X64CpuState::RCX] == 0x1F80 && g[X64CpuState::RDX] == 0xFFFF && g[X64CpuState::R8] == 0x12345678);
+    assert(g[X64CpuState::R9] == 0x12345678 && r.final_cpu.mxcsr == 0x9FC0);
+    std::cout << "[x64_hybrid] FXSAVE / FXRSTOR OK" << std::endl;
+}
+
+// VMASKMOVPS (VEX.66.0F38 2C / 2E): only the elements whose mask is negative are read or written, the rest load as zero
+// and are not touched in memory, even when they lie in an unmapped page (FMOD's mixer ends its blocks with them).
+void TestMaskMov() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC5, 0xFC, 0x10, 0x01});             // vmovups ymm0, [rcx]        (mask)
+    c.Emit({0xC4, 0xE2, 0x7D, 0x2C, 0x0A});       // vmaskmovps ymm1, ymm0, [rdx]
+    c.Emit({0xC4, 0xC2, 0x7D, 0x2E, 0x08});       // vmaskmovps [r8], ymm0, ymm1
+    c.Emit({0xC3});
+    Setup(ex, c);
+    assert(ex.MapRegion(0x500000, 0x1000, "maskmov"));
+    const uint32_t mask[8] = {0x80000000u, 0, 0xFFFFFFFFu, 0x7FFFFFFFu, 0, 0, 0, 0};
+    const float src[4] = {1.0f, 2.0f, 3.0f, 4.0f}, old[4] = {9.0f, 9.0f, 9.0f, 9.0f};
+    ex.WriteMem(0x500000, mask, sizeof mask);
+    ex.WriteMem(0x500FF0, src, sizeof src);       // the upper half of both operands is past the mapped page
+    ex.WriteMem(0x500100, old, sizeof old);
+    auto run = [&](uint64_t load, uint64_t store) {
+        ex.Cpu().gpr[X64CpuState::RCX] = 0x500000;
+        ex.Cpu().gpr[X64CpuState::RDX] = load;
+        ex.Cpu().gpr[X64CpuState::R8] = store;
+        return ex.Run(kCode, 100);
+    };
+    const X64RunResult r = run(0x500FF0, 0x500100);
+    assert(r.reason == X64StopReason::Returned);
+    float got[8], mem[4];
+    std::memcpy(got, r.final_cpu.ymm[1], 32);
+    ex.ReadMem(0x500100, mem, sizeof mem);
+    assert(got[0] == 1.0f && got[1] == 0.0f && got[2] == 3.0f && got[3] == 0.0f && got[4] == 0.0f && got[7] == 0.0f);
+    assert(mem[0] == 1.0f && mem[1] == 9.0f && mem[2] == 3.0f && mem[3] == 9.0f);
+    std::cout << "[x64_hybrid] VMASKMOVPS OK" << std::endl;
+}
+
 // SSE4.1 variable blends without VEX (66 0F 38 10/14/15): the mask is implicit in XMM0 and only the top bit of each
 // element (byte / dword / qword) counts. Register and memory sources, mixed masks, and the high YMM half untouched.
 void TestSse41VariableBlend() {
@@ -9451,6 +9509,8 @@ int main(int argc, char** argv) {
     TestDotProduct();
     TestPcmpStr();
     TestCpuidTopology();
+    TestFxsave();
+    TestMaskMov();
     TestDirectSyscalls();
     TestPrintfFormatter();
     crtstr::TestStrtokFamily();
