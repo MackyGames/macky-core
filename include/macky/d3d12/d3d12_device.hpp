@@ -449,6 +449,7 @@ public:
     float depth_bias = 0.0f;
     float slope_bias = 0.0f;
     bool wireframe = false;
+    std::string label;   // "vs:<key> fs:<key>" / "cs:<key>", as the Metal pipelines are labeled
 
 private:
     friend class D3D12Device;
@@ -635,6 +636,8 @@ private:
     void ApplyPassState();
     bool PrepareDraw();
     bool PrepareDispatch();
+    void TraceDispatchOutputs();   // d3d12_frame_trace.hpp, no-op unless a trace runs
+    uint32_t trace_pass_ = 0;
     struct RootBindings {
         const D3D12RootSignature* sig = nullptr;
         bool dirty = true;

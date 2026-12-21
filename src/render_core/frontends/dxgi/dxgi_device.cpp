@@ -2,6 +2,7 @@
 
 #include "macky/dev_console.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
+#include "../d3d12/d3d12_frame_trace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -518,6 +519,7 @@ HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuC
     ++present_count_;
     devconsole::PublishFrame();   // no per-frame draw count at this level
     PublishGpuCounters(device_);
+    d3d12::trace::OnPresent(device_);   // off: one test (MACKY_D3D12_TRACE)
     device_.BeginFrame();
     return S_OK;
 }

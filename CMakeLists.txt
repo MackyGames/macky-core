@@ -97,6 +97,7 @@ add_library(macky_core STATIC
     src/render_core/frontends/dxgi/present_dump.cpp
     src/render_core/frontends/dxgi/dxgi_metal.mm
     src/render_core/frontends/d3d12/d3d12_device.cpp
+    src/render_core/frontends/d3d12/d3d12_frame_trace.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
     src/render_core/frontends/d3d12/dxil_translator.cpp
     src/render_core/frontends/d3d12/hlsl_compiler_dxc.cpp

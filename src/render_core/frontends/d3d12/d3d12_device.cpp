@@ -1,4 +1,6 @@
 #include "macky/d3d12/d3d12_device.hpp"
+#include "d3d12_frame_trace.hpp"
+#include "macky/shader_prep.hpp"
 
 #include "macky/dxgi/dxgi_device.hpp"
 
@@ -572,6 +574,14 @@ D3D12GraphicsCommandList::D3D12GraphicsCommandList(GpuDevice& device, D3D12_COMM
                                                    D3D12DropCounter* drops)
     : device_(device), type_(type), drops_(drops) {}
 
+namespace {
+std::string TraceList(const gpu::GpuCommandList* l) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "L%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(l) & 0xFFFFFFFull));
+    return b;
+}
+}  // namespace
+
 bool D3D12GraphicsCommandList::Drop(const std::string& reason) {
     ++skipped_draws_;
     if (drops_) drops_->Note(reason);
@@ -717,6 +727,12 @@ void D3D12GraphicsCommandList::ResourceBarrier(uint32_t count, const D3D12_RESOU
 
 void D3D12GraphicsCommandList::FlushBarriers() {
     if (barriers_.empty()) return;
+    if (trace::Active())
+        for (const PendingBarrier& p : barriers_)
+            if (p.resource && p.resource->Texture())
+                trace::Line("    barrier " + TraceList(list_) + " " + device_.LabelOf(p.resource->Texture()) + " type" +
+                            std::to_string(static_cast<int>(p.type)) + " " + prep::Hex64(p.before).substr(10) + ">" +
+                            prep::Hex64(p.after).substr(10));
     // A texture leaving render-target use must see its pending clear first; transitions into
     // RENDER_TARGET keep the clear pending so it folds into the next pass's loadAction.
     constexpr uint32_t kTargetStates = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -758,6 +774,7 @@ void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
         rp.color[0].clear = true;
         std::memcpy(rp.color[0].rgba, c.rgba, sizeof(c.rgba));
         run(rp);
+        if (trace::Active()) trace::Line("    clear " + TraceList(list_) + " " + device_.LabelOf(c.texture));
         color_clears_.erase(color_clears_.begin() + static_cast<std::ptrdiff_t>(i));
     }
     for (size_t i = 0; i < depth_clears_.size();) {
@@ -783,6 +800,10 @@ void D3D12GraphicsCommandList::EndPass() {
     list_->EndRenderPass();
     pass_open_ = false;
     bound_pipeline_ = nullptr;
+    if (trace::Active() && trace::SaveOutputs()) {
+        for (uint32_t i = 0; i < num_rtv_; ++i) trace::SaveTexture(device_, list_, trace_pass_, "rt" + std::to_string(i), rtv_[i]);
+        trace::SaveTexture(device_, list_, trace_pass_, "depth", dsv_);
+    }
 }
 
 bool D3D12GraphicsCommandList::EnsurePass() {
@@ -817,6 +838,20 @@ bool D3D12GraphicsCommandList::EnsurePass() {
     pass_open_ = true;
     bound_pipeline_ = nullptr;
     ++render_passes_;
+    if (trace::Active()) {
+        trace_pass_ = trace::NextSequence();
+        std::string s = std::to_string(trace_pass_) + " pass " + TraceList(list_);
+        auto add = [&](const GpuTexture* t, bool clear) {
+            s += t ? " [" + device_.LabelOf(t) + " id" + prep::Hex64(t->resource_id) + " fmt" +
+                         std::to_string(static_cast<int>(t->desc.format)) + " " + std::to_string(t->desc.width) + "x" +
+                         std::to_string(t->desc.height) + (clear ? " clear]" : "]")
+                   : " [none]";
+        };
+        for (uint32_t i = 0; i < num_rtv_; ++i) add(rtv_[i], rp.color[i].clear);
+        s += " depth";
+        add(dsv_, rp.clear_depth);
+        trace::Line(s);
+    }
     ApplyPassState();
     return true;
 }
@@ -1176,6 +1211,8 @@ void D3D12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR
                                                             D3D12Resource* resource, const uint32_t values[4],
                                                             uint32_t num_rects, const D3D12_RECT* rects) {
     if (!Recording("ClearUnorderedAccessViewUint") || !values) return;
+    if (resource && trace::Watched(device_, resource->Texture()))
+        trace::WatchLine(device_, resource->Texture(), "ClearUnorderedAccessViewUint " + std::to_string(values[0]));
     ClearUav(cpu, resource, values, false, num_rects, rects);
 }
 
@@ -1185,6 +1222,8 @@ void D3D12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTO
     if (!Recording("ClearUnorderedAccessViewFloat") || !values) return;
     uint32_t raw[4];
     std::memcpy(raw, values, sizeof(raw));
+    if (resource && trace::Watched(device_, resource->Texture()))
+        trace::WatchLine(device_, resource->Texture(), "ClearUnorderedAccessViewFloat " + std::to_string(values[0]));
     ClearUav(cpu, resource, raw, true, num_rects, rects);
 }
 
@@ -1487,7 +1526,17 @@ bool D3D12GraphicsCommandList::PrepareDraw() {
         if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
     }
     FlushBarriers();
+    if (trace::Active() && converted) {
+        if (trace::SaveInputsOf(pso_->label)) {
+            EndPass();   // the copies of its inputs cannot be recorded inside a pass
+            const uint32_t seq = trace::NextSequence();
+            trace::Line(std::to_string(seq) + " inputs of " + pso_->label);
+            trace::Bindings(device_, list_, seq, pso_->label, *graphics_.sig, graphics_.args, true);
+        }
+    }
     if (!EnsurePass()) return skip("no render target bound");
+    if (trace::Active())
+        trace::Line("  draw " + pso_->label + " vp " + std::to_string(viewport_.Width) + "x" + std::to_string(viewport_.Height));
     if (scissor_.right <= scissor_.left || scissor_.bottom <= scissor_.top) return skip("empty scissor rect");
     if (p != bound_pipeline_) {
         list_->SetPipeline(p);
@@ -1654,7 +1703,21 @@ bool D3D12GraphicsCommandList::PrepareDispatch() {
     EndPass();
     list_->SetComputePipeline(p);
     if (converted) BindComputeArguments();
+    if (trace::Active() && converted) {
+        trace_pass_ = trace::NextSequence();
+        trace::Line(std::to_string(trace_pass_) + " dispatch " + TraceList(list_) + " " + pso_->label);
+        list_->Barrier(kStageCompute | kStageBlit, kStageBlit);
+        trace::Bindings(device_, list_, trace_pass_, pso_->label, *compute_.sig, compute_.args, true);
+        list_->Barrier(kStageBlit, kStageCompute);
+    }
     return true;
+}
+
+void D3D12GraphicsCommandList::TraceDispatchOutputs() {
+    if (!trace::Active() || !trace::SaveOutputs() || !compute_.sig) return;
+    list_->Barrier(kStageCompute, kStageBlit);
+    trace::SaveUavs(device_, list_, trace_pass_, *compute_.sig, compute_.args);
+    list_->Barrier(kStageBlit, kStageCompute);
 }
 
 void D3D12GraphicsCommandList::BindComputeArguments() {
@@ -1681,7 +1744,9 @@ void D3D12GraphicsCommandList::BindComputeArguments() {
 void D3D12GraphicsCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!Recording("Dispatch") || !x || !y || !z) return;
     if (!PrepareDispatch()) return;
+    if (trace::Active()) trace::Line("    groups " + std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(z));
     list_->Dispatch(x, y, z);
+    TraceDispatchOutputs();
 }
 
 void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count,
@@ -1729,6 +1794,7 @@ void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig
     if (dispatch) {
         if (!PrepareDispatch()) return;
         for (uint32_t i = 0; i < max_count; ++i) list_->DispatchIndirect(base + i * step);
+        TraceDispatchOutputs();
         return;
     }
     if (pso_ && pso_->EmulationPipeline()) {
@@ -1839,6 +1905,8 @@ void D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATI
         region.w = std::min(box.right - box.left, di.w - dst_x);
         region.h = std::min(box.bottom - box.top, di.h - dst_y);
         region.d = std::min(box.back - box.front, di.d - dst_z);
+        if (trace::Watched(device_, d->Texture()))
+            trace::WatchLine(device_, d->Texture(), "CopyTextureRegion from " + device_.LabelOf(s->Texture()));
         list_->CopyTextureToTexture(s->Texture(), region, d->Texture(), di.mip, di.slice, dst_x, dst_y, dst_z);
         return;
     }
@@ -1896,6 +1964,12 @@ void D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATI
                                    static_cast<uint32_t>(image_pitch));
         return;
     }
+    if (trace::Watched(device_, d->Texture()))
+        trace::WatchLine(device_, d->Texture(),
+                         "CopyTextureRegion " + std::to_string(region.x) + "," + std::to_string(region.y) + " " +
+                             std::to_string(region.w) + "x" + std::to_string(region.h) + " pitch " + std::to_string(pitch) +
+                             " fmt " + std::to_string(static_cast<int>(fp.Format)),
+                         b->cpu ? static_cast<const uint8_t*>(b->cpu) + buf_offset : nullptr, row_bytes, rows, pitch);
     if (widen == DepthWidening::kNone) {
         list_->CopyBufferToTexture(b->gpu_address + buf_offset, static_cast<uint32_t>(pitch),
                                    static_cast<uint32_t>(image_pitch), d->Texture(), region);
@@ -1952,6 +2026,7 @@ void D3D12GraphicsCommandList::CopyResource(D3D12Resource* dst, D3D12Resource* s
     MaterializeClears(st);
     MaterializeClears(dt);
     EndPass();
+    if (trace::Watched(device_, dt)) trace::WatchLine(device_, dt, "CopyResource from " + device_.LabelOf(st));
     if (dt->desc.format == st->desc.format) {
         list_->CopyTexture(st, dt);
         return;
@@ -2043,6 +2118,7 @@ bool D3D12CommandQueue::Drain() {
             // D3D12 queue's work in submission order, so this is after everything released so far.
             op.fence->QueueSignal(op.value, device_.SubmittedValue());
         } else {
+            if (trace::Active()) trace::Line("==== submit list " + TraceList(op.list));
             last_submitted_ = device_.Submit(op.list);
             for (gpu::GpuBuffer* b : op.staging) device_.Destroy(b);   // deferred past this Submit
         }
@@ -2658,6 +2734,7 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
         view = ViewOf(resource, desc->Format, type, most, levels, first_slice, slices, "CreateShaderResourceView");
         if (!view) view = t;
     }
+    trace::NoteView(view->resource_id, const_cast<GpuTexture*>(view), t);
     // IRDescriptorTableSetTexture(entry, texture, minLODClamp, 0).
     e->texture_view_id = view->resource_id;
     e->metadata = FloatBits(min_lod);
@@ -2797,6 +2874,7 @@ void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_
         GpuTexture* view = ViewOf(resource, desc->Format, type, desc->MipSlice(), 1, first_slice, slices,
                                   "CreateUnorderedAccessView");
         e->texture_view_id = (view ? view : t)->resource_id;
+        trace::NoteView(e->texture_view_id, view ? view : t, t);
         return;
     }
     e->texture_view_id = t->resource_id;
@@ -3254,6 +3332,7 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
         pso->metallib_ = true;
         pso->topology_type_ = type;
         pso->compute_pipeline_ = cp;
+        pso->label = "cs:" + prep::Hex64(cs->hash);
         if (d.root_signature)
             pso->root_layout_hash_ = D3D12RootSignature::HashLayout(ComputeRootArgumentLayout(*d.root_signature));
         return pso;
@@ -3265,6 +3344,7 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
         return CreateUnusablePipelineState(d.state.compute != 0, type, why);
     std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
     pso->desc_ = d.other_stages ? ed.base : pd;
+    pso->label = "vs:" + prep::Hex64(d.vs ? d.vs->hash : 0) + " fs:" + prep::Hex64(d.ps ? d.ps->hash : 0);
     pso->topology_type_ = type;
     pso->metallib_ = true;
     if (d.root_signature)

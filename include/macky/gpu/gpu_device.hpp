@@ -390,6 +390,10 @@ public:
     // heap's MTLBuffer: the label of the last one named stays.
     void SetLabel(GpuBuffer* buffer, const char* name);
     void SetLabel(GpuTexture* tex, const char* name);
+    std::string LabelOf(const GpuTexture* tex) const;
+    // Bytes from a GPU address to the end of the allocation that holds it (0: none), and its host pointer when the
+    // memory is CPU visible.
+    size_t AddressableBytes(uint64_t gpu_address, void** cpu = nullptr) const;
     // View of `tex` (newTextureViewWithPixelFormat:textureType:levels:slices:), cached on it: the
     // same desc returns the same view, and the views go with the texture (Destroy). The view's desc
     // is the view's (format, type, base level size, level count, slice count in depth); it can be

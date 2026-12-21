@@ -2980,6 +2980,19 @@ void GpuDevice::SetLabel(GpuTexture* t, const char* name) {
     if (t && name) static_cast<TextureImpl*>(t)->tex.label = [NSString stringWithUTF8String:name];
 }
 
+std::string GpuDevice::LabelOf(const GpuTexture* t) const {
+    NSString* s = t ? static_cast<const TextureImpl*>(t)->tex.label : nil;
+    return s ? s.UTF8String : "";
+}
+
+size_t GpuDevice::AddressableBytes(uint64_t va, void** cpu) const {
+    size_t offset = 0;
+    id<MTLBuffer> b = impl_->Resolve(va, &offset);
+    if (!b || offset >= b.length) return 0;
+    if (cpu && b.storageMode != MTLStorageModePrivate) *cpu = static_cast<uint8_t*>(b.contents) + offset;
+    return b.length - offset;
+}
+
 GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewDesc& in) {
     auto* t = static_cast<TextureImpl*>(texture);
     if (!t) return nullptr;
