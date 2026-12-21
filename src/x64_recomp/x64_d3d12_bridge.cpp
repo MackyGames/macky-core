@@ -992,6 +992,13 @@ void Bridge::BaseD3D12Object(Impl& m) {
             w.push_back(static_cast<uint8_t>(c >> 8));
             if (!c) break;
         }
+        if (Obj* d = o->res ? Get(o->device, Kind::Device) : nullptr) {   // named in Metal captures too
+            std::string label;
+            for (size_t i = 0; i + 1 < w.size() && (w[i] || w[i + 1]); i += 2)
+                label.push_back(w[i + 1] == 0 && w[i] >= 0x20 && w[i] < 0x7F ? static_cast<char>(w[i]) : '?');
+            if (gpu::GpuTexture* t = o->res->Texture()) d->dev->Gpu().SetLabel(t, label.c_str());
+            else if (gpu::GpuBuffer* b = o->res->Buffer()) d->dev->Gpu().SetLabel(b, label.c_str());
+        }
         o->priv[kNameW].bytes = std::move(w);
         return kOk;
     };
@@ -2592,6 +2599,20 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
             reason = std::string(ShaderStageName(stages[i].stage)) + " shader rejected: " +
                      (t[i].reason.empty() ? t[i].error : t[i].reason);
         ++translated;
+        // MACKY_D3D12_DXIL_DIR=<dir>: each shader as <translation key>.dxil, the key the pipeline
+        // labels carry ("vs:<key> fs:<key>" / "cs:<key>"), to read a Metal capture.
+        static const char* const dxil_dir = std::getenv("MACKY_D3D12_DXIL_DIR");
+        if (dxil_dir && *dxil_dir) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "/%016llx.dxil", static_cast<unsigned long long>(t[i].hash));
+            struct stat st{};
+            const std::string path = std::string(dxil_dir) + name;
+            if (::stat(path.c_str(), &st) != 0)
+                if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(code[i].data(), 1, code[i].size(), f);
+                    std::fclose(f);
+                }
+        }
     }
     if (!translated) return kInvalidArg;
     pso_list_.Add(key);   // recorded even when rejected: a later converter may accept it

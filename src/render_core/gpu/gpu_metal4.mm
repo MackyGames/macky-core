@@ -1020,6 +1020,7 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         }
 
         MTL4RenderPipelineDescriptor* pd = [MTL4RenderPipelineDescriptor new];
+        pd.label = [NSString stringWithFormat:@"vs:%016llx fs:%016llx", desc.vertex_shader, desc.fragment_shader];
         pd.vertexFunctionDescriptor = impl_->FunctionDesc(vs, desc.specialization);
         // Without a fragment shader the primitives still rasterize: that is how a depth prepass or a shadow map
         // writes depth and stencil (rasterizationEnabled = NO would discard them before the depth test).
@@ -1272,6 +1273,7 @@ GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint3
             cs = s->second.get();
         }
         MTL4ComputePipelineDescriptor* pd = [MTL4ComputePipelineDescriptor new];
+        pd.label = [NSString stringWithFormat:@"cs:%016llx", shader];
         pd.computeFunctionDescriptor = impl_->FunctionDesc(cs, 0);
         // The size is fixed by the shader ([numthreads]); telling Metal lets it check and optimize.
         pd.requiredThreadsPerThreadgroup = MTLSizeMake(t[0], t[1], t[2]);
@@ -2904,6 +2906,14 @@ uint32_t SliceCount(const GpuTextureDesc& d) {
 }
 
 } // namespace
+
+void GpuDevice::SetLabel(GpuBuffer* b, const char* name) {
+    if (b && name) static_cast<BufferImpl*>(b)->buf.label = [NSString stringWithUTF8String:name];
+}
+
+void GpuDevice::SetLabel(GpuTexture* t, const char* name) {
+    if (t && name) static_cast<TextureImpl*>(t)->tex.label = [NSString stringWithUTF8String:name];
+}
 
 GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewDesc& in) {
     auto* t = static_cast<TextureImpl*>(texture);

@@ -385,6 +385,10 @@ public:
     GpuHeap* CreateHeapNoCopy(void* host, size_t bytes);
     GpuBuffer* CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes);
     GpuTexture* CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& desc);
+    // Names a resource in Metal captures (gpucapture / gpudebug, Xcode). A placed buffer shares its
+    // heap's MTLBuffer: the label of the last one named stays.
+    void SetLabel(GpuBuffer* buffer, const char* name);
+    void SetLabel(GpuTexture* tex, const char* name);
     // View of `tex` (newTextureViewWithPixelFormat:textureType:levels:slices:), cached on it: the
     // same desc returns the same view, and the views go with the texture (Destroy). The view's desc
     // is the view's (format, type, base level size, level count, slice count in depth); it can be
