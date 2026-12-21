@@ -4166,6 +4166,11 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, VirtualMicros(*st, e) / 1000);
         return true;
     });
+    // BOOL QueryUnbiasedInterruptTime(PULONGLONG): 100 ns units, the same clock (the guest never sleeps).
+    reg("QueryUnbiasedInterruptTime", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.Arg(0) && e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10) ? 1 : 0);
+        return true;
+    });
 
     // ---- system info ----
     // SYSTEM_INFO (x64, 48 bytes). CPU identity matches the interpreter's CPUID (family 6,
@@ -7574,8 +7579,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         auto com_registry = RegisterX64ComShims(ex, st->random_fill); // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
         RegisterX64WinrtShims(ex); // HSTRING + RoGetActivationFactory / RoActivateInstance (class registry is empty: honest REGDB_E_CLASSNOTREG)
         RegisterX64MsxmlSaxShims(ex, *com_registry, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // SAXXMLReader60 / 40 / 30
+        RegisterX64WicShims(*com_registry); // WICImagingFactory 1 / 2: PNG, JPEG, BMP... decoding
     }
 }
 
 } // namespace macky
-        RegisterX64WicShims(*com_registry); // WICImagingFactory 1 / 2: PNG, JPEG, BMP... decoding

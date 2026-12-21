@@ -74,6 +74,14 @@ int main() {
     Guest g1;
     auto& G = g1;
 
+    // ---- UuidFromStringA (rpcrt4) ----
+    G.ex.WriteMem(kBuf, "00112233-4455-6677-8899-aabbccddeeff", 37);
+    assert(G.Call("rpcrt4.dll", "UuidFromStringA", {kBuf, kOut}) == 0);
+    { uint8_t b[16] = {}; G.ex.ReadMem(kOut, b, 16); assert(std::equal(b, b + 16, expect)); }
+    G.ex.WriteMem(kBuf, "nope", 5);
+    assert(G.Call("rpcrt4.dll", "UuidFromStringA", {kBuf, kOut}) == 1705);
+    assert(G.Call("rpcrt4.dll", "UuidFromStringA", {0, kOut}) == 0 && G.R64(kOut) == 0 && G.R64(kOut + 8) == 0);
+
     // ---- not initialized yet ----------------------------------------------------------------------------------------
     com::Guid clsid{}, iid{};
     assert(com::ParseGuid(u"{DEADBEEF-1111-2222-3333-444455556666}", clsid)); // unregistered test CLSID

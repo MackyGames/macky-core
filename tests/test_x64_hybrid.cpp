@@ -7456,6 +7456,16 @@ void TestLocale() {
     assert(k32("GetLocaleInfoA", {0x0C0A, 0x14, kBuf, 85}) == 2 && cstr(kBuf) == "\x80"); // es-ES euro in ANSI 1252
     assert(k32("GetLocaleInfoW", {0x1234, 0x0E, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 87);
     assert(k32("LCIDToLocaleName", {0x0409, kBuf, 85, 0}) == 6 && wstr(kBuf) == "en-US");
+    // GetUserPreferredUILanguages: size query, short buffer, double-null list, identifier form
+    ex.WriteU32(kBuf + 200, 0);
+    assert(k32("GetUserPreferredUILanguages", {8, kBuf + 204, 0, kBuf + 200}) == 1 && u32(kBuf + 200) == 7 && u32(kBuf + 204) == 1);
+    ex.WriteU32(kBuf + 200, 6);
+    assert(k32("GetUserPreferredUILanguages", {8, kBuf + 204, kBuf, kBuf + 200}) == 0 && u32(E::kTebVa + 0x68) == 122 && u32(kBuf + 200) == 7);
+    ex.WriteU32(kBuf + 8, 0xFFFFFFFF); ex.WriteU32(kBuf + 12, 0xFFFFFFFF);
+    assert(k32("GetUserPreferredUILanguages", {0, kBuf + 204, kBuf, kBuf + 200}) == 1 && wstr(kBuf) == "es-CO" && (u32(kBuf + 10) == 0));
+    assert(k32("GetUserPreferredUILanguages", {4, kBuf + 204, kBuf, kBuf + 200}) == 1 && wstr(kBuf) == "240A");
+    assert(k32("GetUserPreferredUILanguages", {12, kBuf + 204, kBuf, kBuf + 200}) == 0 && u32(E::kTebVa + 0x68) == 87);
+    assert(k32("QueryUnbiasedInterruptTime", {kBuf}) == 1 && k32("QueryUnbiasedInterruptTime", {0}) == 0);
     assert(k32("LocaleNameToLCID", {putw(u"es-CO"), 0}) == 0x240A && k32("LocaleNameToLCID", {putw(u"es-xx"), 0}) == 0);
     assert(k32("IsValidLocaleName", {putw(u"de-DE")}) == 1 && k32("IsValidLocaleName", {putw(u"zz")}) == 0);
     assert(k32("IsValidCodePage", {1252}) == 1 && k32("IsValidCodePage", {65001}) == 1 &&

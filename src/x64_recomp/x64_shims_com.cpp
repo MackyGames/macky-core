@@ -272,6 +272,19 @@ void RegisterX64ComShimsImpl(X64HybridExecutor& ex, const std::shared_ptr<Regist
         return true;
     });
 
+    // RPC_STATUS UuidFromStringA(RPC_CSTR, UUID*): no braces; NULL gives the nil UUID (rpcrt4, PlayFab Party).
+    reg("UuidFromStringA", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        constexpr uint32_t kRpcSInvalidStringUuid = 1705;
+        Guid g{};
+        if (e.Arg(0)) {
+            const std::string s = e.ReadCString(e.Arg(0));
+            if (!ParseGuid(u"{" + std::u16string(s.begin(), s.end()) + u"}", g)) { Ret(cpu, kRpcSInvalidStringUuid); return true; }
+        }
+        e.WriteMem(e.Arg(1), g.data(), g.size());
+        Ret(cpu, 0);
+        return true;
+    });
+
     // Built-in CLSID_NetworkListManager ({DCB00C01-570F-4A9B-8D69-199FDBA5723B}):
     // Windows games (including AoM Retold's RelicLink) query INetworkListManager + IConnectionPointContainer
     // unconditionally and dereference the returned interface pointer. Report live IPv4/Internet connectivity and

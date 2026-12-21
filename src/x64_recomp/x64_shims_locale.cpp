@@ -2140,13 +2140,14 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
     struct F1 { const char* name; float (*f)(float); };
     static const F1 kF1[] = {{"sinf", ::sinf}, {"cosf", ::cosf}, {"tanf", ::tanf}, {"asinf", ::asinf}, {"acosf", ::acosf},
                              {"atanf", ::atanf}, {"expf", ::expf}, {"exp2f", ::exp2f}, {"logf", ::logf}, {"log2f", ::log2f},
-                             {"sqrtf", ::sqrtf}, {"ceilf", ::ceilf}, {"floorf", ::floorf}, {"roundf", ::roundf}};
+                             {"sqrtf", ::sqrtf}, {"ceilf", ::ceilf}, {"floorf", ::floorf}, {"roundf", ::roundf},
+                             {"tanhf", ::tanhf}, {"expm1f", ::expm1f}};
     for (const F1& m : kF1) {
         auto f = m.f;
         reg(m.name, [f, get_f, set_f](X64CpuState& cpu, E&) { set_f(cpu, f(get_f(cpu, 0))); return true; });
     }
     struct D2 { const char* name; double (*f)(double, double); };
-    static const D2 kD2[] = {{"atan2", ::atan2}, {"pow", ::pow}, {"fmod", ::fmod}};
+    static const D2 kD2[] = {{"atan2", ::atan2}, {"pow", ::pow}, {"fmod", ::fmod}, {"fmax", ::fmax}};
     for (const D2& m : kD2) {
         auto f = m.f;
         reg(m.name, [f, get_d, set_d](X64CpuState& cpu, E&) { set_d(cpu, f(get_d(cpu, 0), get_d(cpu, 1))); return true; });
@@ -2456,6 +2457,34 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
     reg("GetSystemDefaultLangID", user_langid);
     reg("GetUserDefaultUILanguage", user_langid);
     reg("GetSystemDefaultUILanguage", user_langid);
+    // BOOL GetUserPreferredUILanguages(DWORD flags, PULONG count, PZZWSTR buf, PULONG cch): the display languages, a
+    // double-null-terminated list. One entry, the language GetUserDefaultUILanguage reports. PlayFab Party asks for it.
+    reg("GetUserPreferredUILanguages", [st](X64CpuState& cpu, E& e) {
+        constexpr uint32_t kMuiLanguageId = 0x4, kMuiLanguageName = 0x8;
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t count_va = e.Arg(1), buf = e.Arg(2), cch_va = e.Arg(3);
+        uint32_t cch = 0;
+        if ((flags & ~(kMuiLanguageId | kMuiLanguageName)) || flags == (kMuiLanguageId | kMuiLanguageName) || !count_va || !cch_va ||
+            !e.ReadU32(cch_va, cch) || (!buf && cch)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0);
+            return true;
+        }
+        std::u16string list;
+        if (flags & kMuiLanguageId) {
+            char id[8];
+            std::snprintf(id, sizeof id, "%04X", static_cast<unsigned>(st->user_row->lcid & 0xFFFF));
+            list = Utf8ToU16(id);
+        } else list = Utf8ToU16(st->user_row->name);
+        list.append(2, u'\0');
+        const uint32_t need = static_cast<uint32_t>(list.size());
+        e.WriteU32(cch_va, need);
+        if (buf && cch < need) { SetLastError(e, kErrorInsufficientBuffer); Ret(cpu, 0); return true; }
+        if (buf) e.WriteMem(buf, list.data(), 2 * list.size());
+        e.WriteU32(count_va, 1);
+        Ret(cpu, 1);
+        return true;
+    });
     reg("GetACP", [st](X64CpuState& cpu, E&) { Ret(cpu, st->user_row->acp); return true; });
     reg("GetOEMCP", [st](X64CpuState& cpu, E&) { Ret(cpu, st->user_row->oemcp); return true; });
 
