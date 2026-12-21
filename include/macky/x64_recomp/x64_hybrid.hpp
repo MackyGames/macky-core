@@ -770,6 +770,13 @@ private:
     };
     std::string guest_dll_dir_;
     std::vector<GuestDll> guest_dlls_;
+    // Static TLS of the guest DLLs: `index` (never 0, the main image's) selects the slot of
+    // TEB.ThreadLocalStoragePointer; every thread, present or future, has its own copy of `bytes`.
+    struct GuestDllTls { uint32_t index = 0; std::vector<uint8_t> bytes; };
+    static constexpr uint32_t kMaxStaticTls = 64;
+    std::vector<GuestDllTls> guest_dll_tls_;
+    bool SetUpGuestDllTls(const Pe64Tls& tls, int64_t delta);
+    bool AddThreadTlsBlock(uint64_t teb, const GuestDllTls& tls);
     uint64_t next_guest_dll_base_ = 0x180000000ull;
     uint64_t ResolveGuestDllExport(const std::string& dll, const std::string& function);
     bool imports_reported_ = false;

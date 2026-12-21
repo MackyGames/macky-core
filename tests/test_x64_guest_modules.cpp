@@ -214,6 +214,44 @@ int main() {
         assert(call("kernel32.dll", "LoadLibraryA", {put(kData + 0x80, "Absent.dll")}) == 0 && last_error() == 126);
     }
 
+    // 4) Static TLS: each DLL gets a slot of its own (never slot 0, the main image's) and every thread its own copy.
+    {
+        auto with_tls = [&](const char* name, uint32_t value) {
+            auto d = BuildSyntheticDll(name, 1);
+            Put32(d, 0x98 + 0x70 + 9 * 8, 0x2400); // DataDirectory[9]: IMAGE_TLS_DIRECTORY64
+            Put32(d, 0x98 + 0x70 + 9 * 8 + 4, 40);
+            Put64(d, 0x2400, 0x180002480ull);      // StartAddressOfRawData
+            Put64(d, 0x2408, 0x180002488ull);      // EndAddressOfRawData
+            Put64(d, 0x2410, 0x180002490ull);      // AddressOfIndex
+            Put32(d, 0x2420, 8);                   // SizeOfZeroFill
+            Put32(d, 0x2480, value);
+            const fs::path p = dir / name;
+            std::ofstream f(p, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+            return p.string();
+        };
+        X64HybridExecutor tx;
+        assert(tx.Reset());
+        std::string e2;
+        const uint64_t a = tx.LoadGuestDll(with_tls("TlsA.dll", 111), &e2, false), b = tx.LoadGuestDll(with_tls("TlsB.dll", 222), &e2, false);
+        assert(a && b);
+        uint32_t ia = 0, ib = 0;
+        assert(tx.ReadU32(a + 0x2490, ia) && tx.ReadU32(b + 0x2490, ib) && ia == 1 && ib == 2);
+        auto block = [&](uint64_t teb, uint32_t i) {
+            uint64_t arr = 0, v = 0;
+            assert(tx.ReadU64(teb + 0x58, arr) && tx.ReadU64(arr + 8ull * i, v));
+            return v;
+        };
+        auto value = [&](uint64_t va) { uint32_t v = 0; assert(tx.ReadU32(va, v)); return v; };
+        const uint64_t main_teb = X64HybridExecutor::kTebVa;
+        assert(block(main_teb, 0) == 0 && value(block(main_teb, ia)) == 111 && value(block(main_teb, ib)) == 222);
+        X64HybridExecutor::ThreadOptions suspended;
+        suspended.suspended = true;
+        const X64Thread* t = tx.CreateGuestThread(a + 0x1040, 0, suspended);
+        assert(t && block(t->teb, ia) != block(main_teb, ia) && value(block(t->teb, ia)) == 111 && value(block(t->teb, ib)) == 222);
+        assert(value(block(t->teb, ib) + 8) == 0); // the zero fill
+    }
+
     fs::remove_all(dir);
     std::puts("[test_x64_guest_modules] PE32+ LoadGuestDll, DIR64 relocation, DllMain, and lazy DispatchImport OK");
     return 0;

@@ -135,6 +135,29 @@ uint64_t X64HybridExecutor::FindGuestDllExport(const std::string& dll, const std
     return 0;
 }
 
+bool X64HybridExecutor::AddThreadTlsBlock(uint64_t teb, const GuestDllTls& tls) {
+    const uint64_t block = HeapAlloc(std::max<size_t>(tls.bytes.size(), 1), true);
+    return block && WriteMem(block, tls.bytes.data(), tls.bytes.size()) && WriteU64(teb + 0x1000 + 8ull * tls.index, block);
+}
+
+// What the Windows loader does for a DLL with an IMAGE_TLS_DIRECTORY (LdrpAllocateTls): a slot of its own, written to the
+// DLL's _tls_index, and one block per thread. Without it the DLL would use slot 0, the game's own thread-local variables.
+bool X64HybridExecutor::SetUpGuestDllTls(const Pe64Tls& tls, int64_t delta) {
+    if (!tls.present || tls.end_raw_data_va < tls.start_raw_data_va || !tls.index_va) return true;
+    if (guest_dll_tls_.size() + 1 >= kMaxStaticTls) return false;
+    GuestDllTls t;
+    t.index = static_cast<uint32_t>(guest_dll_tls_.size()) + 1;
+    const size_t raw = static_cast<size_t>(tls.end_raw_data_va - tls.start_raw_data_va);
+    t.bytes.resize(raw + tls.size_of_zero_fill, 0);
+    const uint64_t d = static_cast<uint64_t>(delta);
+    if (raw && !ReadMem(tls.start_raw_data_va + d, t.bytes.data(), raw)) return false; // relocated already
+    if (!WriteU32(tls.index_va + d, t.index)) return false;
+    for (const auto& th : threads_)
+        if (th->state != X64Thread::State::Finished && th->teb && !AddThreadTlsBlock(th->teb, t)) return false;
+    guest_dll_tls_.push_back(std::move(t));
+    return true;
+}
+
 uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::string* error, bool run_init) {
     auto fail = [&](const std::string& msg) -> uint64_t {
         if (error) *error = msg;
@@ -186,6 +209,8 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
     std::string reloc_err;
     if (!ApplyBaseRelocations(mem_, pe, base, reloc_err))
         return fail("LoadGuestDll(" + dll_name + "): " + reloc_err);
+
+    if (!SetUpGuestDllTls(pe.Tls(), static_cast<int64_t>(base - pe.ImageBase()))) return fail("LoadGuestDll(" + dll_name + "): static TLS");
 
     // Record the module BEFORE binding imports so circular dependencies won't infinite-loop.
     GuestDll mod;

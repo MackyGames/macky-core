@@ -2692,6 +2692,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     data_import_patches_.clear();
     guest_dll_dir_.clear();
     guest_dlls_.clear();
+    guest_dll_tls_.clear();
     next_guest_dll_base_ = 0x180000000ull;
     import_log_.clear();
     imports_dispatched_ = 0;
@@ -4084,6 +4085,8 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
             WriteU64(teb + 0x1000, t.tls_block);
         }
     }
+    for (const GuestDllTls& tls : guest_dll_tls_)
+        if (!AddThreadTlsBlock(teb, tls)) return nullptr;
     // RtlUserThreadStart(start, param) calls start(param) with RSP % 16 == 8 and returns into RtlExitUserThread.
     uint64_t rsp = ((base + size - 0x100) & ~0xFull) - 8;
     WriteU64(rsp, kThreadExitSentinel);
