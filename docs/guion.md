@@ -62,6 +62,8 @@ Pending: capture only exists in the x86 D3D9 bridge. DirectDraw (`x86_ddraw.cpp`
 
 AoM's harness also takes `orden <file>`: the step waits until `<file>` exists, runs its single line (`clic X Y`, `clic_derecho X Y`, `tecla NAME` or `nada`) through the same hooks and deletes it. A long run can then be driven screen by screen: look at the latest present dump, write the next input, without restarting a game that takes ~14 minutes to reach its menus.
 
+AoM's harness signs in with the real Steam account, so account writes are isolated (always on, `x64_steam_isolation.hpp`): Steam Cloud files, stats and achievements stay in `<profile>/steam_isolated`, and Workshop, inventory, leaderboard, screenshot and favorites writes are refused with a `[steam isolated]` line. This is test isolation, not product behavior. It covers Steam only: what the game sends to its own servers (PlayFab, RelicLink) still goes out.
+
 ## Template for another game
 
 What a new game (AoM, NFSU2…) does to get scripts. Everything generic is already in macky-core; the game only wires hooks into its host loop. Full reference: `sims2-mac/src/main.cpp` (search for `MACKY_GUION`) and `sims2-mac/guiones/`.

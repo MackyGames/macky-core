@@ -5298,6 +5298,9 @@ void TestAomRetoldPrologue() {
         }
         ~ScratchProfile() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     } profile;
+    // The run signs in with the developer's own Steam account: whatever the game writes to it (Steam Cloud saves, stats,
+    // achievements, Workshop) stays in this folder. Always on here, no switch; login and license are still the real ones.
+    cfg.steam_isolation_dir = profile.dir + "/steam_isolated";
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);

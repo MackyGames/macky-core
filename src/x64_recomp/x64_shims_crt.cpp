@@ -7460,6 +7460,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         // past the program name goes into steam://run/<id>//<args>.
         SteamApiOptions so;
         if (config.steam_config) so.config = *config.steam_config;
+        so.isolation_dir = config.steam_isolation_dir;
         if (so.config.app_dir.empty()) so.config.app_dir = st->paths.FromWin32(st->current_dir, st->current_dir).host;
         if (so.config.command_line_args.empty()) {
             const std::string& cl = st->command_line;

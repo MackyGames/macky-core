@@ -62,6 +62,9 @@ namespace macky {
 struct SteamApiOptions {
     // steam_bridge::Configure(config) is called at registration. app_dir is where steam_appid.txt is looked up.
     steam_bridge::Config config;
+    // TEST ISOLATION, off when empty (product behavior). A folder: account writes (Steam Cloud, stats, achievements, Workshop,
+    // inventory...) stay in it instead of reaching the signed-in user's Steam; see x64_steam_isolation.hpp.
+    std::string isolation_dir;
 };
 
 class SteamApiAdapter;  // keeps the guest-side state (callback objects, proxies, context mirrors)

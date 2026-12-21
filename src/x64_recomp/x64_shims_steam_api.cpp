@@ -1,6 +1,7 @@
 // steam_api64.dll adapter for PE32+ guests over macky::steam_bridge (see the header).
 
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
+#include "macky/x64_recomp/x64_steam_isolation.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -38,7 +39,9 @@ public:
     std::map<uint64_t, std::unique_ptr<ContextMirror>> contexts;
     struct Proxy { void* native; std::string version; };
     std::map<uint64_t, Proxy> proxy_by_guest;
-    std::map<void*, uint64_t> proxy_by_native;
+    std::map<std::pair<void*, std::string>, uint64_t> proxy_by_native;  // per version: the slots mean different methods
+    std::unique_ptr<SteamIsolation> isolation;               // test isolation (SteamApiOptions::isolation_dir)
+    std::map<uint64_t, GuestCallback*> local_results;        // CCallResults waiting for a call the isolation answered
     uint64_t vtable = 0;
     uint64_t warning_hook = 0;                          // guest SteamAPIWarningMessageHook_t, forwarded by a host thunk
     std::map<const void*, std::pair<uint64_t, size_t>> cstr_cache;  // native const char* -> guest copy {va, capacity}
@@ -137,12 +140,12 @@ GuestCallback* SteamApiAdapter::Callback(uint64_t guest) {
 uint64_t SteamApiProxyFor(SteamApiAdapter& a, X64HybridExecutor& ex, void* native, const std::string& version) {
     if (!native) return 0;
     std::lock_guard<std::mutex> lk(a.mu);
-    if (auto it = a.proxy_by_native.find(native); it != a.proxy_by_native.end()) return it->second;
+    if (auto it = a.proxy_by_native.find({native, version}); it != a.proxy_by_native.end()) return it->second;
     const uint64_t vt = a.Vtable();
     const uint64_t obj = vt ? ex.HeapAlloc(16, true) : 0;
     if (!obj) return 0;
     ex.WriteU64(obj, vt);
-    a.proxy_by_native[native] = obj;
+    a.proxy_by_native[{native, version}] = obj;
     a.proxy_by_guest[obj] = {native, version};
     return obj;
 }
@@ -324,6 +327,64 @@ bool CallTyped(SteamApiAdapter& a, X64CpuState& cpu, X64HybridExecutor& e, void*
     return true;
 }
 
+// Test isolation: true when the call was answered here and must not reach the native client.
+bool AnswerIsolated(SteamApiAdapter& a, X64CpuState& cpu, X64HybridExecutor& e, void* native, const std::string& version,
+                    const SteamMethodSig* m) {
+    if (!a.isolation) return false;
+    const SteamIsolation::Result r = a.isolation->Call(version, m ? m->name : nullptr, m ? m->native : -1, cpu, e, native);
+    if (r.forward) return false;
+    const char ret = m ? m->sig[0] : 'q';
+    uint64_t v = r.text ? GuestCopyOfCString(a, e, r.text) : r.value;
+    if (ret == 'f' || ret == 'd') std::memset(&cpu.ymm[0], 0, sizeof(cpu.ymm[0]));
+    if (ret == 'C' || ret == 'Y') {  // returned through the hidden pointer
+        const uint64_t sret = e.Arg(1);
+        e.WriteU64(sret, 0);
+        if (ret == 'Y') e.WriteU64(sret + 8, 0);
+        v = sret;
+    }
+    cpu.gpr[X64CpuState::RAX] = v;
+    return true;
+}
+
+// Delivers what the isolation produced, as SteamAPI_RunCallbacks does with Steam's own messages.
+void DeliverIsolated(SteamApiAdapter& a) {
+    if (!a.isolation) return;
+    auto fit = [](SteamIsolation::Message& msg, GuestCallback* c) {
+        msg.data.resize(std::max<size_t>(msg.data.size(), static_cast<size_t>(std::max(GuestGetSize(c), 0))));
+        return msg.data.data();
+    };
+    std::vector<uint64_t> waiting;
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        for (const auto& r : a.local_results) waiting.push_back(r.first);
+    }
+    for (uint64_t call : waiting) {
+        GuestCallback* c = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(a.mu);
+            const auto it = a.local_results.find(call);  // an earlier callback may have cancelled it
+            if (it == a.local_results.end()) continue;
+            c = it->second;
+            a.local_results.erase(it);
+        }
+        if (auto msg = a.isolation->TakeCallResult(call)) GuestRunResult(c, fit(*msg, c), false, call);
+        if (a.failed) return;
+    }
+    for (SteamIsolation::Message& msg : a.isolation->TakeBroadcasts()) {
+        std::vector<GuestCallback*> listeners;
+        {
+            std::lock_guard<std::mutex> lk(a.mu);
+            for (const auto& c : a.callbacks)
+                if ((c.second->target.flags & sb::kCallbackFlagRegistered) && c.second->target.callback_id == msg.callback_id)
+                    listeners.push_back(c.second.get());
+        }
+        for (GuestCallback* c : listeners) {
+            if (c->target.flags & sb::kCallbackFlagRegistered) GuestRun(c, fit(msg, c));
+            if (a.failed) return;
+        }
+    }
+}
+
 // Forwards proxy slot `slot` of an interface version with no typed table: integer arguments only, guest pointers bounced.
 uint64_t CallNative(SteamApiAdapter& a, X64HybridExecutor& e, int slot, bool& ok) {
     ok = false;
@@ -368,6 +429,7 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
     auto A = std::make_shared<SteamApiAdapter>();
     A->ex = &ex;
     sb::Configure(options.config);
+    if (!options.isolation_dir.empty()) A->isolation = std::make_unique<SteamIsolation>(options.isolation_dir);
     auto reg = [&](const char* name, H h) { ex.RegisterImport(name, std::move(h)); };
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[X64CpuState::RAX] = v; };
     auto finish = [A](bool ok) { const bool f = A->failed; A->failed = false; return ok && !f; };
@@ -450,6 +512,7 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
         static const bool trace = std::getenv("MACKY_STEAM_TRACE") != nullptr;
         if (trace) { std::fprintf(stderr, "[steam_trace] tid=0x%x SteamAPI_RunCallbacks enter\n", e.CurrentThreadId()); std::fflush(stderr); }
         sb::SteamAPI_RunCallbacks();
+        if (!A->failed) DeliverIsolated(*A);
         if (trace) { std::fprintf(stderr, "[steam_trace] tid=0x%x SteamAPI_RunCallbacks exit\n", e.CurrentThreadId()); std::fflush(stderr); }
         return finish(true);
     });
@@ -490,12 +553,22 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
         if (!g) return true;
         GuestCallback* c = A->Callback(g);
         load(e, g, c);  // the guest CCallResult sets its own expected id and size
+        if (A->isolation && SteamIsolation::IsLocalCall(e.Arg(1))) {
+            std::lock_guard<std::mutex> lk(A->mu);
+            A->local_results[e.Arg(1)] = c;
+            return true;
+        }
         sb::SteamAPI_RegisterCallResult(&c->target, e.Arg(1));
         return finish(true);
     });
     reg("SteamAPI_UnregisterCallResult", [A, finish](X64CpuState&, X64HybridExecutor& e) {
         const uint64_t g = e.Arg(0);
         if (!g) return true;
+        if (A->isolation && SteamIsolation::IsLocalCall(e.Arg(1))) {
+            std::lock_guard<std::mutex> lk(A->mu);
+            A->local_results.erase(e.Arg(1));
+            return true;
+        }
         sb::SteamAPI_UnregisterCallResult(&A->Callback(g)->target, e.Arg(1));
         return finish(true);
     });
@@ -537,7 +610,11 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
                                  (unsigned long long)e.Arg(3));
                     std::fflush(stderr);
                 }
-                return finish(CallTyped(*A, cpu, e, native, t->methods[slot]));
+                const SteamMethodSig& m = t->methods[slot];
+                if (AnswerIsolated(*A, cpu, e, native, version, &m)) return finish(true);
+                const bool done = CallTyped(*A, cpu, e, native, m);
+                if (A->isolation && std::strcmp(m.name, "GetQuota") == 0) A->isolation->FixQuota(e);
+                return finish(done);
             }
             static const bool trace = std::getenv("MACKY_STEAM_TRACE") != nullptr;
             if (trace) {
@@ -546,6 +623,7 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
                              (unsigned long long)e.Arg(2), (unsigned long long)e.Arg(3));
                 std::fflush(stderr);
             }
+            if (AnswerIsolated(*A, cpu, e, native, version, nullptr)) return finish(true);
             bool ok = false;
             const uint64_t r = CallNative(*A, e, slot, ok);
             ret(cpu, r);

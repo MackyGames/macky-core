@@ -132,6 +132,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_version.cpp
     src/x64_recomp/x64_shims_osversion.cpp
     src/x64_recomp/x64_shims_winmm.cpp
+    src/x64_recomp/x64_steam_isolation.cpp
     src/x64_recomp/x64_shims_com.cpp
     src/x64_recomp/x64_shims_winrt.cpp
     src/x64_recomp/x64_shims_msxml_sax.cpp
@@ -1134,6 +1135,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_steam_api PRIVATE macky_core)
     target_compile_options(test_x64_steam_api PRIVATE -UNDEBUG)
     add_test(NAME x64_steam_api COMMAND test_x64_steam_api)
+    add_executable(test_x64_steam_isolation tests/test_x64_steam_isolation.cpp)
+    target_link_libraries(test_x64_steam_isolation PRIVATE macky_core)
+    target_compile_options(test_x64_steam_isolation PRIVATE -UNDEBUG)
+    add_test(NAME x64_steam_isolation COMMAND test_x64_steam_isolation)
 
     add_executable(test_x64_shell32 tests/test_x64_shell32.cpp)
     target_link_libraries(test_x64_shell32 PRIVATE macky_core)

@@ -53,6 +53,7 @@ struct X64CrtShimConfig {
     // steam_api64.dll: steam_bridge settings (url_launcher, injected_library, steamclient path). Unset -> real defaults;
     // app_dir and command_line_args are always filled from the guest's install folder and command line.
     std::optional<steam_bridge::Config> steam_config;
+    std::string steam_isolation_dir; // tests: SteamApiOptions::isolation_dir (empty: the real account, product behavior)
     X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
 };
 
