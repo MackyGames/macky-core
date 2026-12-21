@@ -5286,17 +5286,30 @@ void TestAomRetoldPrologue() {
     cfg.trace_files = std::getenv("MACKY_X64_TRACE_FILES") != nullptr;
     // C:\Users\macky (the profile SHGetKnownFolderPath reports: AoM looks for C:\Users\macky\Games and creates what it needs
     // under it) is an empty scratch folder on the host, the only writable prefix: neither the real home nor the install folder
-    // is ever written. Removed when the test ends.
+    // is ever written. Removed when the test ends. MACKY_X64_AOM_PROFILE=<dir> uses that folder instead and never removes
+    // it, so preferences and the first-run flow carry over between live runs.
     struct ScratchProfile {
         std::string dir;
+        bool keep = false;
         ScratchProfile() {
+            if (const char* p = std::getenv("MACKY_X64_AOM_PROFILE"); p && *p) {
+                keep = true;
+                dir = std::filesystem::absolute(p).string();
+                std::filesystem::create_directories(std::filesystem::path(dir) / "Users" / "macky");
+                std::printf("[x64_hybrid]   persistent profile %s\n", dir.c_str());
+                return;
+            }
             std::string tmpl = (std::filesystem::temp_directory_path() / "macky_aom_profile_XXXXXX").string();
             const char* made = ::mkdtemp(tmpl.data());
             assert(made != nullptr);
             dir = made;
             std::filesystem::create_directories(std::filesystem::path(dir) / "Users" / "macky");
         }
-        ~ScratchProfile() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+        ~ScratchProfile() {
+            if (keep) return;
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
     } profile;
     // The run signs in with the developer's own Steam account: whatever the game writes to it (Steam Cloud saves, stats,
     // achievements, Workshop) stays in this folder. Always on here, no switch; login and license are still the real ones.
