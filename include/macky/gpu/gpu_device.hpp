@@ -336,7 +336,8 @@ public:
     void CopyTextureToBuffer(GpuTexture* src, const GpuTextureRegion& region, uint64_t dst, uint32_t pitch,
                              uint32_t image_pitch);
     // `src_region` of `src` into `dst` at (dst_level, dst_slice, dst_x, dst_y, dst_z). Same pixel
-    // format, or the sRGB / linear pair of a texture with srgb_view (its view is used).
+    // format, the sRGB / linear pair of a texture with srgb_view (its view is used), or two
+    // uncompressed formats of one texel size, whose bits are copied (D32Float -> R32Float).
     void CopyTextureToTexture(GpuTexture* src, const GpuTextureRegion& src_region, GpuTexture* dst,
                               uint32_t dst_level, uint32_t dst_slice, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z);
     // Every level and slice; same type, size, sample count and format.

@@ -478,6 +478,23 @@ struct GpuDevice::Impl {
     std::vector<std::unique_ptr<TextureImpl>> textures;
     std::vector<std::unique_ptr<HeapImpl>> heaps;
     std::deque<Deferred> deferred;
+    // Intermediate of texture copies between pixel formats, reused by every list (encoders are ordered by queue
+    // barriers). One it outgrows stays alive until the device goes: a list still open may use it.
+    NSMutableArray<id<MTLBuffer>>* copy_scratch = nil;
+    id<MTLBuffer> CopyScratch(size_t bytes) {
+        if (copy_scratch.lastObject && copy_scratch.lastObject.length >= bytes) return copy_scratch.lastObject;
+        size_t size = 1u << 20;
+        while (size < bytes) size *= 2;
+        id<MTLBuffer> b = [device newBufferWithLength:size
+                                              options:MTLResourceStorageModePrivate |
+                                                      MTLResourceHazardTrackingModeUntracked];
+        if (!b) return nil;
+        b.label = @"macky.gpu.copy_scratch";
+        AddResident(b);
+        if (!copy_scratch) copy_scratch = [NSMutableArray array];
+        [copy_scratch addObject:b];
+        return b;
+    }
     std::deque<PendingReadback> readbacks;
 
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<SamplerImpl>>> samplers;
@@ -2278,6 +2295,13 @@ MTLBlitOption PlaneOption(const GpuTexture* t, bool stencil) {
     return stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
 }
 
+// Bytes of one texel of the plane a copy moves; 0 for block-compressed formats.
+uint32_t PlaneBytes(const GpuTexture* t, bool stencil) {
+    const GpuFormat f = t->desc.format;
+    if (f == GpuFormat::D32Float || f == GpuFormat::D32Float_S8) return stencil ? 1u : 4u;
+    return IsBlockCompressed(f) ? 0u : BytesPerPixel(f);
+}
+
 bool RegionFits(const GpuTexture* t, const GpuTextureRegion& r) {
     const GpuTextureDesc& d = t->desc;
     if (r.level >= std::max(1u, d.mip_levels) || !r.w || !r.h || !r.d) return false;
@@ -2353,10 +2377,51 @@ void GpuCommandList::CopyTextureToTexture(GpuTexture* src, const GpuTextureRegio
     dr.x = dst_x;
     dr.y = dst_y;
     dr.z = dst_z;
-    const bool fits = RegionFits(src, r) && RegionFits(dst, dr) && from.pixelFormat == to.pixelFormat;
-    assert(fits && "CopyTextureToTexture: region outside a subresource or formats differ");
+    const bool fits = RegionFits(src, r) && RegionFits(dst, dr);
+    assert(fits && "CopyTextureToTexture: region outside a subresource");
     if (!fits) return;
     const bool src3d = src->desc.type == GpuTextureType::Tex3D, dst3d = dst->desc.type == GpuTextureType::Tex3D;
+    if (from.pixelFormat != to.pixelFormat) {
+        // Metal copies texture to texture only within one pixel format. Formats of one size are the same bits
+        // (D3D12: the formats of a typeless family, such as D32_FLOAT -> R32_FLOAT): through a buffer.
+        const uint32_t texel = PlaneBytes(src, r.stencil);
+        dr.stencil = HasStencil(dst->desc.format) && texel == 1;
+        if (!texel || texel != PlaneBytes(dst, dr.stencil)) {
+            static bool logged = false;
+            if (!logged) std::fprintf(stderr, "[gpu] CopyTextureToTexture between formats %d and %d: not supported, skipped\n",
+                                      static_cast<int>(src->desc.format), static_cast<int>(dst->desc.format));
+            logged = true;
+            return;
+        }
+        const uint32_t depth = src3d || dst3d ? r.d : 1u;
+        const size_t pitch = AlignUp(static_cast<size_t>(r.w) * texel, 256), image = pitch * r.h;
+        id<MTLBuffer> scratch = impl_->dev->CopyScratch(image * depth);
+        if (!scratch) return;
+        impl_->EnsureBlit();
+        impl_->BlitBarrier();   // after earlier transfers of this encoder (they may use the same scratch)
+        [impl_->blit copyFromTexture:s->tex
+                         sourceSlice:(src3d ? 0 : r.slice)
+                         sourceLevel:r.level
+                        sourceOrigin:MTLOriginMake(r.x, r.y, src3d ? r.z : 0)
+                          sourceSize:MTLSizeMake(r.w, r.h, depth)
+                            toBuffer:scratch
+                   destinationOffset:0
+              destinationBytesPerRow:pitch
+            destinationBytesPerImage:image
+                             options:PlaneOption(src, r.stencil)];
+        impl_->BlitBarrier();
+        [impl_->blit copyFromBuffer:scratch
+                       sourceOffset:0
+                  sourceBytesPerRow:pitch
+                sourceBytesPerImage:(dst3d ? image : 0)
+                         sourceSize:MTLSizeMake(r.w, r.h, depth)
+                          toTexture:d->tex
+                   destinationSlice:(dst3d ? 0 : dst_slice)
+                   destinationLevel:dst_level
+                  destinationOrigin:MTLOriginMake(dst_x, dst_y, dst3d ? dst_z : 0)
+                            options:PlaneOption(dst, dr.stencil)];
+        return;
+    }
     impl_->EnsureBlit();
     [impl_->blit copyFromTexture:from
                      sourceSlice:(src3d ? 0 : r.slice)
