@@ -2673,6 +2673,113 @@ void TestLiftedAbandonByReturn() {
     std::cout << "[test_x86_hybrid] LiftedAbandon by plain return through a lifted frame (and by host throw) OK.\n";
 }
 
+// SecuROM-style indirect jump (`jmp [slot]`) from the middle of a lifted function (esp != frame_esp)
+// into another lifted entry: InterpFromLifted dispatches directly to native with the same sentinel
+// (no nested RunLoop), handles nested direct jumps with distinct sentinels, and still falls back to
+// RunNested if the native target returns before reaching frame_esp's sentinel.
+namespace securom_direct {
+constexpr uint32_t kOuter = 0x00401040u;
+constexpr uint32_t kMid = 0x00401060u;
+constexpr uint32_t kInner = 0x00401080u;
+constexpr uint32_t kPartialOuter = 0x004010A0u;
+constexpr uint32_t kPartialTarget = 0x004010C0u;
+constexpr uint32_t kPartialAfter = 0x004010D0u;
+
+void Outer(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp;
+    // Push a saved value (esp != frame_esp), then hand off to kMid via s.interp.
+    s.esp -= 4u;
+    const uint32_t saved = 0x11223344u;
+    std::memcpy(s.guest_mem + s.esp, &saved, 4);
+    s.icount += 1;
+    s.interp(s, kMid, frame_esp);
+}
+
+void Mid(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp + 4u; // caller pushed 1 word above original frame_esp
+    // Push another word and chain directly into kInner (tests nested_depth_ sentinel separation).
+    s.esp -= 4u;
+    const uint32_t saved2 = 0x55667788u;
+    std::memcpy(s.guest_mem + s.esp, &saved2, 4);
+    s.icount += 1;
+    s.interp(s, kInner, frame_esp);
+}
+
+void Inner(macky_lifted::X86State& s) {
+    // Verify the two pushed values are intact, pop both, set eax, and RET through frame_esp's sentinel.
+    uint32_t v2 = 0, v1 = 0;
+    std::memcpy(&v2, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+    std::memcpy(&v1, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+    s.eax = (v1 == 0x11223344u && v2 == 0x55667788u) ? 0x1337CAFEu : 0xBAD00001u;
+    s.icount += 3;
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+void PartialOuter(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp;
+    // Push a local return address pointing to interpreted tail kPartialAfter, then jump to kPartialTarget.
+    s.esp -= 4u;
+    std::memcpy(s.guest_mem + s.esp, &kPartialAfter, 4);
+    s.icount += 1;
+    s.interp(s, kPartialTarget, frame_esp);
+}
+
+void PartialTarget(macky_lifted::X86State& s) {
+    // Returns to kPartialAfter (not frame_esp's sentinel): InterpFromLifted must continue in RunNested.
+    s.eax = 0x40u;
+    s.icount += 2;
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+bool Call(macky_lifted::X86State* s, uint32_t va) {
+    if (va == kOuter) { Outer(*s); return true; }
+    if (va == kMid) { Mid(*s); return true; }
+    if (va == kInner) { Inner(*s); return true; }
+    if (va == kPartialOuter) { PartialOuter(*s); return true; }
+    if (va == kPartialTarget) { PartialTarget(*s); return true; }
+    return false;
+}
+} // namespace securom_direct
+
+void TestInterpFromLiftedDirectNativeJump() {
+    std::vector<uint8_t> code(0xE0, 0xCC);
+    // Entry 0x401000: call kOuter (0x401040); mov [0x402000], eax; call kPartialOuter (0x4010A0); ret
+    const uint8_t main_code[] = {
+        0xE8, 0x3B, 0x00, 0x00, 0x00,       // call 0x401040
+        0xA3, 0x00, 0x20, 0x40, 0x00,       // mov [0x402000], eax
+        0xE8, 0x91, 0x00, 0x00, 0x00,       // call 0x4010A0
+        0xC3};                              // ret
+    // Interpreted tail at 0x4010D0: add eax, 2; ret (pops frame_esp's sentinel)
+    const uint8_t tail_code[] = {0x83, 0xC0, 0x02, 0xC3};
+    std::memcpy(code.data(), main_code, sizeof(main_code));
+    std::memcpy(code.data() + 0xD0, tail_code, sizeof(tail_code));
+    auto bytes = BuildImportPe32(code, {"GetTickCount"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    exec.RegisterLiftedFunctions(
+        &securom_direct::Call,
+        {securom_direct::kOuter, securom_direct::kMid, securom_direct::kInner,
+         securom_direct::kPartialOuter, securom_direct::kPartialTarget});
+    auto res = exec.RunFromEntry(10000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] securom direct jump: " << res.error << "\n";
+    assert(res.halted_cleanly && res.error.empty());
+    uint32_t out1 = 0;
+    assert(exec.ReadGuestU32(0x00402000u, out1));
+    assert(out1 == 0x1337CAFEu);
+    assert(res.exit_eax == 0x42u);
+    const auto& st = exec.GetLiftedStats();
+    // All 5 lifted functions ran natively (kMid, kInner, kPartialTarget via direct dispatch in InterpFromLifted).
+    assert(st.native_calls == 5);
+    assert(st.interp_handoffs == 3);
+    std::cout << "[test_x86_hybrid] InterpFromLifted direct native jump (esp != frame_esp + nested + partial tail) OK.\n";
+}
+
 /**
  * ReadFile on a FILE_FLAG_OVERLAPPED handle leaves OVERLAPPED.hEvent signaled (success and EOF), so
  * WaitForSingleObject(hEvent, INFINITE) does not block; GetOverlappedResult reports the bytes, or
@@ -2836,6 +2943,7 @@ int main() {
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
     TestLiftedAbandonByReturn();
+    TestInterpFromLiftedDirectNativeJump();
     TestSehContinueExecution();
     TestSehUnhandled();
     TestFindAndCopyFiles();
