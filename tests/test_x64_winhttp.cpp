@@ -729,7 +729,8 @@ void TestStatusCallback(Guest& g, uint16_t port) {
         assert(Contains(seen, wh::kCallbackHeadersAvailable));
         assert(Contains(seen, wh::kCallbackDataAvailable));
         assert(Contains(seen, wh::kCallbackReadComplete));
-        assert(Contains(seen, wh::kCallbackCloseComplete));
+        assert(!Contains(seen, wh::kCallbackCloseComplete)); // only WinHttpWebSocketClose completes with it
+        assert(seen.back() == wh::kCallbackHandleClosing);
     }
 
     // ---- async, callback-driven (PlayFab Party's pattern): each completion handler issues the next call ----------
@@ -772,6 +773,37 @@ void TestStatusCallback(Guest& g, uint16_t port) {
         assert(max_depth <= 2);
         assert(g.C("WinHttpCloseHandle", {rq}) == 1);
         assert(g.C("WinHttpCloseHandle", {cn}) == 1);
+        assert(g.C("WinHttpCloseHandle", {ses}) == 1);
+    }
+
+    // ---- request closed from its own callback (libHttpClient's pattern) ------------------------------------------
+    // HANDLE_CLOSING waits for the running callback to return and is the last notification; its handler closes the
+    // connect handle, the parent of the request being closed.
+    {
+        bool busy = false, closed = false;
+        uint64_t rq = 0, cn = 0;
+        const uint64_t closer = g.Fn("ClosingCallback", [&](E& e) {
+            assert(!closed); // the context is gone after HANDLE_CLOSING
+            const uint32_t status = static_cast<uint32_t>(e.Arg(2));
+            if (status == wh::kCallbackSendrequestComplete) {
+                assert(g.C("WinHttpReceiveResponse", {rq, 0}) == 1);
+            } else if (status == wh::kCallbackHeadersAvailable) {
+                busy = true;
+                assert(g.C("WinHttpCloseHandle", {rq}) == 1);
+                assert(g.C("WinHttpCloseHandle", {rq}) == 0); // already terminated
+                busy = false;
+            } else if (status == wh::kCallbackHandleClosing) {
+                assert(!busy && g.U64(e.Arg(3)) == rq && e.Arg(1) == 0x77);
+                closed = true;
+                assert(g.C("WinHttpCloseHandle", {cn}) == 1);
+            }
+        });
+        const uint64_t ses = OpenSession(g, wh::kFlagAsync);
+        cn = OpenConnect(g, ses, port);
+        rq = OpenRequest(g, cn, u"GET", u"/hello");
+        assert(g.C("WinHttpSetStatusCallback", {rq, closer, wh::kCallbackAllNotifications}) == 0);
+        assert(g.C("WinHttpSendRequest", {rq, 0, 0, 0, 0, 0, 0x77}) == 1);
+        assert(closed);
         assert(g.C("WinHttpCloseHandle", {ses}) == 1);
     }
 }
@@ -956,7 +988,17 @@ void TestCreateUrl(Guest& g) {
 
 } // namespace
 
+// What a MACKY_X64_HTTP_TRACE line may show of a request target.
+void TestTracePath() {
+    using macky::http_trace::SafePath;
+    assert(SafePath("/Client/LoginWithSteam?sdk=x&ticket=SECRET") == "/Client/LoginWithSteam");
+    assert(SafePath("/u/76561190000000000/items") == "/u/*/items");
+    assert(SafePath("/t/abcdefghijklmnopqrstuvwxyzabcdefghijklmnop") == "/t/*");
+    assert(SafePath("/v2/a.png#SECRET") == "/v2/a.png");
+}
+
 int main() {
+    TestTracePath();
     std::signal(SIGPIPE, SIG_IGN);
     Server srv;
     const int fds_before = [] {
@@ -989,13 +1031,3 @@ int main() {
               "options, timeouts, callbacks, proxy, CrackUrl/CreateUrl OK");
     return 0;
 }
-// What a MACKY_X64_HTTP_TRACE line may show of a request target.
-void TestTracePath() {
-    using macky::http_trace::SafePath;
-    assert(SafePath("/Client/LoginWithSteam?sdk=x&ticket=SECRET") == "/Client/LoginWithSteam");
-    assert(SafePath("/u/76561190000000000/items") == "/u/*/items");
-    assert(SafePath("/t/abcdefghijklmnopqrstuvwxyzabcdefghijklmnop") == "/t/*");
-    assert(SafePath("/v2/a.png#SECRET") == "/v2/a.png");
-}
-
-    TestTracePath();

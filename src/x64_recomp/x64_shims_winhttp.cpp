@@ -410,6 +410,7 @@ struct PendingCompletion {
     uint32_t status = 0, len = 0;
     std::vector<uint8_t> info; // copied into a temporary guest block at delivery
     uint64_t guest_info = 0;   // or a guest pointer passed as is (READ_COMPLETE: the caller's buffer)
+    std::shared_ptr<Obj> closed; // HANDLE_CLOSING: the handle is already out of the table, this keeps the object
 };
 thread_local int tl_callback_depth = 0;
 thread_local bool tl_draining = false;
@@ -437,7 +438,7 @@ bool DrainCompletions(E& e) {
     while (ok && !tl_pending.empty()) {
         PendingCompletion p = std::move(tl_pending.front());
         tl_pending.pop_front();
-        Obj* o = p.st ? p.st->Find(p.handle) : nullptr; // a handle closed meanwhile drops its completion
+        Obj* o = p.closed ? p.closed.get() : p.st ? p.st->Find(p.handle) : nullptr; // a handle closed meanwhile drops its completion
         if (!o || !o->callback || !(o->notify_mask & p.status)) continue;
         ok = Deliver(e, *o, p.status, p.info.data(), p.len, p.guest_info);
     }
@@ -473,6 +474,21 @@ bool NotifyWide(E& e, Obj& o, uint32_t status, const std::string& utf8) {
 
 bool NotifyU32(E& e, Obj& o, uint32_t status, uint32_t v) { return Notify(e, o, status, &v, 4); }
 bool NotifyU64(E& e, Obj& o, uint32_t status, uint64_t v) { return Notify(e, o, status, &v, 8); }
+
+// HANDLE_CLOSING is the last notification of a handle and never arrives while another one of the same request is being
+// handled (WINHTTP_STATUS_CALLBACK remarks): closed from inside a callback, it is delivered once that callback returns.
+// libHttpClient frees the context it registered when it gets it.
+bool NotifyClosing(E& e, std::shared_ptr<Obj> o) {
+    if (!o->callback || !(o->notify_mask & kCallbackHandleClosing)) return true;
+    const uint64_t h = o->handle;
+    if (tl_callback_depth == 0) return Deliver(e, *o, kCallbackHandleClosing, &h, 8, 0);
+    PendingCompletion p;
+    p.handle = h; p.status = kCallbackHandleClosing; p.len = 8;
+    p.info.assign(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + 8);
+    p.closed = std::move(o);
+    tl_pending.push_back(std::move(p));
+    return true;
+}
 
 bool NotifyRequestError(E& e, Obj& o, uint32_t api, uint32_t err) {
     uint8_t buf[kAsyncResultSize] = {};
@@ -921,26 +937,6 @@ uint32_t SetComp(E& e, uint64_t uc, uint64_t ptr_off, uint64_t len_off, uint64_t
     return 0;
 }
 
-} // namespace
-
-// ------------------------------------------------------------------------------------------------------------------
-// Registration
-// ------------------------------------------------------------------------------------------------------------------
-
-void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
-    using H = X64HybridExecutor::ImportHandler;
-    auto st = std::make_shared<State>();
-    const bool trace = http_trace::Enabled();
-    auto reg = [&](const char* name, H h) {
-        if (trace) h = Traced(st, name, std::move(h));
-        ex.RegisterImport(std::string("winhttp.dll!") + name, std::move(h));
-    };
-
-    // ---- WinHttpOpen -----------------------------------------------------------------------------------------------
-    reg("WinHttpOpen", [st](R& cpu, E& e) {
-        const std::string agent = ReadWideZ(e, e.Arg(0));
-        const uint32_t access = static_cast<uint32_t>(e.Arg(1));
-        const std::string proxy = ReadWideZ(e, e.Arg(2));
 // ------------------------------------------------------------------------------------------------------------------
 // MACKY_X64_HTTP_TRACE (x64_http_trace.hpp: what a line may carry)
 // ------------------------------------------------------------------------------------------------------------------
@@ -984,6 +980,26 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
     };
 }
 
+} // namespace
+
+// ------------------------------------------------------------------------------------------------------------------
+// Registration
+// ------------------------------------------------------------------------------------------------------------------
+
+void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
+    using H = X64HybridExecutor::ImportHandler;
+    auto st = std::make_shared<State>();
+    const bool trace = http_trace::Enabled();
+    auto reg = [&](const char* name, H h) {
+        if (trace) h = Traced(st, name, std::move(h));
+        ex.RegisterImport(std::string("winhttp.dll!") + name, std::move(h));
+    };
+
+    // ---- WinHttpOpen -----------------------------------------------------------------------------------------------
+    reg("WinHttpOpen", [st](R& cpu, E& e) {
+        const std::string agent = ReadWideZ(e, e.Arg(0));
+        const uint32_t access = static_cast<uint32_t>(e.Arg(1));
+        const std::string proxy = ReadWideZ(e, e.Arg(2));
         const std::string bypass = ReadWideZ(e, e.Arg(3));
         const uint32_t flags = static_cast<uint32_t>(e.Arg(4));
         if (access != kAccessTypeDefaultProxy && access != kAccessTypeNoProxy &&
@@ -1468,6 +1484,15 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
                 static_cast<Session&>(*o).agent = WideToUtf8(ReadWideN(e, buf_va, buflen / 2));
                 return Ok(cpu, e);
             }
+            case kOptionClientCertContext: {
+                // NULL is WINHTTP_NO_CLIENT_CERT_CONTEXT: "if the server asks for a client certificate, send none", which
+                // is what this TLS path does (a handshake without an identity). Handle checks as Wine request.c.
+                if (o->type != kHandleTypeRequest) return Fail(cpu, e, kErrIncorrectHandleType);
+                if (!(o->flags & kFlagSecure)) return Fail(cpu, e, kErrIncorrectHandleState);
+                if (!buf_va) return Ok(cpu, e);
+                std::fprintf(stderr, "[x64 winhttp] pending: WINHTTP_OPTION_CLIENT_CERT_CONTEXT with a certificate\n");
+                return Fail(cpu, e, kErrInvalidOption);
+            }
             case kOptionProxy: case kOptionCodepage: case kOptionAutologonPolicy:
             case kOptionConnectRetries: case kOptionEnableFeature:
                 return Ok(cpu, e); // accepted, inert on the direct-connection Mac path
@@ -1484,15 +1509,6 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
         const uint64_t buf_va = e.Arg(2);
         const uint64_t buflen_va = e.Arg(3);
         if (!buflen_va) return Fail(cpu, e, kErrInvalidParameter);
-            case kOptionClientCertContext: {
-                // NULL is WINHTTP_NO_CLIENT_CERT_CONTEXT: "if the server asks for a client certificate, send none", which
-                // is what this TLS path does (a handshake without an identity). Handle checks as Wine request.c.
-                if (o->type != kHandleTypeRequest) return Fail(cpu, e, kErrIncorrectHandleType);
-                if (!(o->flags & kFlagSecure)) return Fail(cpu, e, kErrIncorrectHandleState);
-                if (!buf_va) return Ok(cpu, e);
-                std::fprintf(stderr, "[x64 winhttp] pending: WINHTTP_OPTION_CLIENT_CERT_CONTEXT with a certificate\n");
-                return Fail(cpu, e, kErrInvalidOption);
-            }
         uint32_t buflen = 0; e.ReadU32(buflen_va, buflen);
         auto out32 = [&](uint32_t v) {
             if (!buf_va || buflen < 4) { e.WriteU32(buflen_va, 4); return Fail(cpu, e, kErrInsufficientBuffer); }
@@ -1609,12 +1625,11 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
     // ---- WinHttpCloseHandle ----------------------------------------------------------------------------------------
     reg("WinHttpCloseHandle", [st](R& cpu, E& e) {
         const uint64_t h = e.Arg(0);
-        Obj* o = st->Find(h);
-        if (!o) return Fail(cpu, e, kErrInvalidHandle);
-        // A session carries the async flag itself; a connect / request inherits it from its parent chain.
-        Obj* so = o->type == kHandleTypeSession ? o : st->Find(o->parent);
-        const bool async = so && (so->flags & kFlagAsync);
-        NotifyU64(e, *o, kCallbackHandleClosing, h);
+        auto it = st->objs.find(h);
+        if (it == st->objs.end()) return Fail(cpu, e, kErrInvalidHandle);
+        // Out of the table first: the callback may close the parent, which drops every child still listed.
+        std::shared_ptr<Obj> o = std::move(it->second);
+        st->objs.erase(it);
         // Close descendants first (a session closes its connects and their requests).
         std::vector<uint64_t> doomed;
         for (auto& [hh, obj] : st->objs) {
@@ -1628,9 +1643,8 @@ X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, const char* n
             for (uint64_t gh : grand) st->objs.erase(gh);
             st->objs.erase(dh);
         }
-        // CLOSE_COMPLETE goes out while the object is still alive (erasing it would free what Notify reads).
-        if (async) Notify(e, *o, kCallbackCloseComplete, nullptr, 0);
-        st->objs.erase(h);
+        // CLOSE_COMPLETE is not sent here: it belongs to WinHttpWebSocketClose.
+        if (!NotifyClosing(e, std::move(o))) return false;
         return Ok(cpu, e);
     });
 
