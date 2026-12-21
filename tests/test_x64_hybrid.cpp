@@ -3402,6 +3402,49 @@ void PingPongAndSemaphore(Run& run) {
     });
 }
 
+// THREAD_PRIORITY_TIME_CRITICAL: the thread runs to the end of its work (4M steps, 40 quanta) while a normal one spins,
+// and one that never waits still leaves turns for the rest.
+void TestTimeCriticalPriority() {
+    constexpr uint64_t kSpin = 0x500000, kSnap = 0x500008;
+    auto run = [&](uint64_t priority, bool endless) {
+        X64HybridExecutor ex;
+        Code c;
+        c.Emit({0x48, 0x81, 0x39}); c.Imm32(300000);                  // main: cmp qword [rcx], 300000
+        c.Emit({0x72, 0xF7, 0xC3});                                   // jb main; ret
+        Setup(ex, c);
+        assert(ex.MapRegion(kSpin, 0x1000, "slots"));
+        const uint8_t spin[] = {0x48, 0xFF, 0x01, 0xEB, 0xFB};        // inc qword [rcx]; jmp $-3
+        const uint8_t work[] = {0xB8, 0x80, 0x84, 0x1E, 0x00,         // mov eax, 2000000
+                                0xFF, 0xC8, 0x75, 0xFC,               // dec eax; jnz $-2
+                                0x48, 0x8B, 0x01, 0x48, 0xFF, 0xC0,       // mov rax, [rcx]; inc rax (0 = never got here)
+                                0x48, 0x89, 0x41, 0x08, 0xC3};            // mov [rcx+8], rax; ret
+        const uint8_t forever[] = {0xEB, 0xFE};
+        ex.WriteMem(kCode + 0x100, spin, sizeof spin);
+        ex.WriteMem(kCode + 0x200, work, sizeof work);
+        ex.WriteMem(kCode + 0x300, forever, sizeof forever);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        assert(ex.CreateGuestThread(kCode + 0x100, kSpin, {}));
+        assert(ex.CreateGuestThread(endless ? kCode + 0x300 : kCode + 0x200, kSpin, {}));
+        const uint64_t h = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "GetCurrentThread"), {});
+        const uint64_t set = ex.AddImportTrampoline("kernel32.dll", "SetThreadPriority"), get = ex.AddImportTrampoline("kernel32.dll", "GetThreadPriority");
+        assert(ex.CallGuest(set, {h, 7}) == 0 && ex.CallGuest(get, {h}) == 0);           // not a level of a normal process
+        assert(ex.CallGuest(set, {h, 15}) == 1 && ex.CallGuest(get, {h}) == 15 && ex.CallGuest(set, {h, 0}) == 1);
+        assert(ex.CallGuest(set, {0x7770, 15}) == 0 && ex.CallGuest(get, {0x7770}) == 0x7FFFFFFF);
+        ex.Threads()[2]->priority = static_cast<int>(priority);
+        ex.Cpu().gpr[X64CpuState::RCX] = kSpin;
+        const X64RunResult r = ex.Run(kCode, 200000000);
+        assert(r.reason == X64StopReason::Returned);
+        uint64_t snap = 0;
+        ex.ReadU64(kSnap, snap);
+        return snap;
+    };
+    assert(run(0, false) == 0);                           // normal: main sees the spinner finish long before the worker does
+    const uint64_t critical = run(15, false);
+    assert(critical > 0 && critical <= 60000);            // critical: at most the quantum the spinner had already begun
+    run(15, true);                                        // returns: main and the spinner still get turns
+    std::cout << "[x64_hybrid] time-critical thread priority OK" << std::endl;
+}
+
 void TestGuestThreads() {
     // 1. Ping-pong + producer/consumer, run twice: same order, same steps (deterministic in serial mode).
     Run p1, p2;
@@ -9491,6 +9534,7 @@ int main(int argc, char** argv) {
     // `test_x64_hybrid threads` runs only the guest-thread cases (quick, for the ThreadSanitizer build).
     if (argc > 1 && std::string(argv[1]) == "threads") {
         thr::TestGuestThreads();
+        thr::TestTimeCriticalPriority();
         thr::TestTimerQueue();
         return 0;
     }
@@ -9524,6 +9568,7 @@ int main(int argc, char** argv) {
     TestCurrentDirectory();
     TestNtSync();
     thr::TestGuestThreads();
+    thr::TestTimeCriticalPriority();
     thr::TestTimerQueue();
     thr::TestClockPolicy();
     TestNtRegistry();

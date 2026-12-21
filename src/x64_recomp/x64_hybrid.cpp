@@ -4216,8 +4216,21 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
     // virtual CPU busy below 100 steps/us; rule (3) holds back what a faster host ran ahead.
     if (WallSync()) SyncToWall();
     const size_t n = threads_.size();
+    static const bool honor_priority = [] { const char* e = std::getenv("MACKY_X64_PRIORITY"); return !e || std::strcmp(e, "0") != 0; }();
+    if (honor_priority && critical_quanta_ < kMaxCriticalQuanta) {
+        for (size_t k = 1; k <= n; ++k) { // time-critical threads first, round robin among them
+            X64Thread& t = *threads_[(cur.index + k) % n];
+            if (t.priority < kPriorityTimeCritical) continue;
+            if (&t == &cur ? cur_runnable : Eligible(t)) {
+                if (critical_quanta_++ == 0) interrupted_ = cur.index;
+                return &t;
+            }
+        }
+    }
+    const size_t from = critical_quanta_ ? interrupted_ : cur.index;
+    critical_quanta_ = 0;
     for (size_t k = 1; k <= n; ++k) {
-        X64Thread& t = *threads_[(cur.index + k) % n];
+        X64Thread& t = *threads_[(from + k) % n];
         if (&t == &cur && cur_runnable) return &cur;
         if (Eligible(t)) return &t;
     }

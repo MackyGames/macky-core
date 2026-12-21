@@ -224,6 +224,11 @@ public:
     static constexpr size_t kMaxThreads = 256;
     // Serial mode: steps a thread runs before the token moves on (1 ms of virtual time).
     static constexpr uint64_t kThreadQuantum = 100000;
+    // Threads at THREAD_PRIORITY_TIME_CRITICAL (SetThreadPriority: audio mixers) take the token before any other runnable
+    // thread and keep it at the end of a quantum, as Windows schedules them. After this many quanta in a row the others get
+    // one: unlike a PC there is a single virtual CPU, and a critical thread that spins must not stop the one it waits for.
+    static constexpr int kPriorityTimeCritical = 15;
+    static constexpr uint64_t kMaxCriticalQuanta = 50;
 
     X64HybridExecutor();
     ~X64HybridExecutor();
@@ -707,6 +712,8 @@ private:
     void QuantumYield(X64Thread& cur);
     bool HostWakeable(const X64Thread& t) const;
     std::vector<std::function<bool(uint32_t)>> host_wake_;
+    uint64_t critical_quanta_ = 0; // turns in a row that THREAD_PRIORITY_TIME_CRITICAL threads took from the others
+    size_t interrupted_ = 0;       // the thread whose turn they took: round robin goes on after it
     void StopThreads();                              // Kill every secondary thread and join it
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
     void UpdateQuantum();
@@ -890,6 +897,7 @@ struct X64Thread {
     // Scheduling (token holder only, except `cv` / `host`).
     enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
     uint32_t suspend_count = 0;
+    int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
     uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
     std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)
     bool wait_infinite = true;
