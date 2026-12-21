@@ -2837,6 +2837,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         st->current_dir = slash == std::string::npos ? "C:\\" : config.module_path.substr(0, slash);
         if (st->current_dir.size() == 2) st->current_dir += '\\';
     }
+    ex.SetProcessParameters(Widen(config.module_path), Widen(st->command_line), Widen(st->current_dir));
     using H = X64HybridExecutor::ImportHandler;
     auto reg = [&](const char* name, H h) { ex.RegisterImport(name, std::move(h)); };
 

@@ -188,6 +188,10 @@ public:
     static constexpr uint64_t kHeapHeaderVa = 0x00000000'7FD00000ull; // below the 256 thread-TEB slots (down to 0x7FDD0000)
     static constexpr uint64_t kHeapHeaderSlot = 0x1000;
     static constexpr int kHeapHeaderSlots = 16;
+    // PEB.ProcessParameters (RTL_USER_PROCESS_PARAMETERS) and its strings. Every static CRT reads its Flags when a thread or the
+    // process ends (AppPolicy), so it is never NULL. Environment is left NULL: GetEnvironmentStrings is the way in.
+    static constexpr uint64_t kProcessParamsVa = 0x00000000'7FD20000ull;
+    static constexpr uint64_t kProcessParamsSize = 0x10000;
     static constexpr uint64_t kUserSharedData = 0x00000000'7FFE0000ull; // KUSER_SHARED_DATA (fixed by Windows)
     static constexpr uint64_t kTrampolineBase = 0x00007FFE'00000000ull;
     static constexpr uint64_t kTrampolineStride = 16;
@@ -232,6 +236,9 @@ public:
     static constexpr uint64_t kMaxCriticalQuanta = 50;
 
     X64HybridExecutor();
+    // What PEB.ProcessParameters holds: Windows paths and the command line, at most 32 KiB in all (the rest is cut).
+    // The directory is the one the process starts in: SetCurrentDirectory does not write it back.
+    void SetProcessParameters(std::u16string image_path, std::u16string command_line, std::u16string current_directory);
     ~X64HybridExecutor();
     X64HybridExecutor(const X64HybridExecutor&) = delete;
     X64HybridExecutor& operator=(const X64HybridExecutor&) = delete;
@@ -683,6 +690,8 @@ private:
     void NativeResume(macky_x64::X64State& s, const X64CpuState& cpu); // cpu -> s, fresh windows and budget
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
+    void WriteProcessParameters();
+    std::u16string params_image_, params_command_line_, params_directory_;
     bool InitSystemSegments(uint64_t stack_size);
     void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
     // MACKY_PERF_LOG=<seconds>: one [perf] line per window on stderr (steps, virtual/wall rate, share run by

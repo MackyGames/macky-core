@@ -2435,11 +2435,40 @@ void X64HybridExecutor::Interp::Step() {
 // ---------------------------------------------------------------------------------------------
 // X64HybridExecutor
 
+void X64HybridExecutor::SetProcessParameters(std::u16string image_path, std::u16string command_line, std::u16string current_directory) {
+    params_image_ = std::move(image_path);
+    params_command_line_ = std::move(command_line);
+    params_directory_ = std::move(current_directory);
+    WriteProcessParameters();
+}
+
+void X64HybridExecutor::WriteProcessParameters() {
+    constexpr uint64_t p = kProcessParamsVa;
+    if (!WriteU32(p, 0x1000)) return; // not mapped yet: Reset writes it. MaximumLength
+    WriteU32(p + 0x04, 0x440);        // Length
+    WriteU32(p + 0x08, 1);            // Flags: RTL_USER_PROC_PARAMS_NORMALIZED (the strings are pointers)
+    uint64_t at = p + 0x1000;
+    auto text = [&](uint64_t field, const std::u16string& s, size_t max) { // UNICODE_STRING
+        const uint16_t n = static_cast<uint16_t>(std::min(s.size(), max) * 2), room = static_cast<uint16_t>(n + 2), zero = 0;
+        WriteMem(at, s.data(), n);
+        WriteMem(at + n, &zero, 2);
+        WriteMem(field, &n, 2);
+        WriteMem(field + 2, &room, 2);
+        WriteU64(field + 8, at);
+        at += (uint64_t{room} + 15) & ~15ull;
+    };
+    text(p + 0x38, params_directory_, 1024);     // CurrentDirectory.DosPath
+    text(p + 0x60, params_image_, 1024);         // ImagePathName
+    text(p + 0x70, params_command_line_, 16384); // CommandLine
+    WriteU64(kPebVa + 0x20, p);
+}
+
 bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     stack_size = (stack_size + 0xFFFF) & ~0xFFFFull;
     if (stack_size == 0) stack_size = 0x100000;
     if (!mem_.Map(kStackLimit, stack_size, "stack") || !mem_.Map(kTebVa, 0x2000, "teb") ||
-        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots, "heap_headers") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
+        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots, "heap_headers") ||
+        !mem_.Map(kProcessParamsVa, kProcessParamsSize, "process_parameters") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
         error_ = "cannot map system segments";
         return false;
     }
@@ -2459,6 +2488,7 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
         WriteU64(kPebVa + 0xF0, heaps_array);     // PEB.ProcessHeaps
         WriteU64(heaps_array, kHeapHeaderVa);
     }
+    WriteProcessParameters();
     // KUSER_SHARED_DATA static fields (Windows 10 22H2, build 19045, x64). Processor features
     // mirror the interpreter's CPUID; the counts mirror the host.
     {
@@ -4903,6 +4933,7 @@ bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
     }
     struct Fixed { uint64_t base, size; };
     const Fixed fixed[] = {{kStackLimit, stack_top_ - kStackLimit}, {kTebVa, 0x2000}, {kPebVa, 0x1000}, {kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots},
+                           {kProcessParamsVa, kProcessParamsSize},
                            {kHeapBase, heap_mapped_end_ - kHeapBase}};
     for (const Fixed& f : fixed) {
         if (f.size != 0 && addr >= f.base && addr < f.base + f.size) {

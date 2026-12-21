@@ -322,6 +322,19 @@ void TestProcessHeapHeader() {
     assert(p != 0 && ex.HeapSize(p) == 64 && k32("HeapFree", {heap, 0, p}) == 1);
     const uint64_t q = k32("RtlAllocateHeap", {u64(u64(peb + 0xF0)), 0, 32});
     assert(q != 0 && k32("RtlFreeHeap", {heap, 0, q}) == 1);
+    // PEB.ProcessParameters: the static CRT's thread exit reads its Flags (fmod.dll 2.03 RVA 0x13cef6), and the strings say what
+    // GetCommandLineW and GetModuleFileName do. It survives a Reset.
+    for (int round = 0; round < 2; ++round) {
+        const uint64_t pp = u64(peb + 0x20);
+        assert(pp != 0 && u32(pp + 8) == 1);
+        auto text = [&](uint64_t at) {
+            std::u16string s((u32(at) & 0xFFFF) / 2, u'?');
+            assert(ex.ReadMem(u64(at + 8), s.data(), s.size() * 2) && u32(at) >> 16 == s.size() * 2 + 2);
+            return s;
+        };
+        assert(text(pp + 0x60) == u"C:\\Game\\game.exe" && text(pp + 0x70) == u"\"C:\\Game\\game.exe\"" && text(pp + 0x38) == u"C:\\Game");
+        if (round == 0) assert(ex.Reset());
+    }
     // HeapCreate / RtlCreateHeap return mapped headers with HEAP_GROWABLE and ForceFlags 0.
     for (const char* fn : {"HeapCreate", "RtlCreateHeap"}) {
         const uint64_t h = k32(fn, {0, 0, 0, 0, 0, 0});
