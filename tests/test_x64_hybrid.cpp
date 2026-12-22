@@ -20,6 +20,7 @@
 #include "macky/guion.hpp"
 #include "macky/x64_game_host.hpp"
 
+#include <pthread/qos.h>
 #include <SDL.h>
 #include <algorithm>
 #include <atomic>
@@ -3560,6 +3561,7 @@ void TestSlowHostWork() {
     bool working = true;
     int turns = 0;
     ex.RegisterImport("Mixer", [&](X64CpuState&, X64HybridExecutor& e) {
+        assert(qos_class_self() == QOS_CLASS_USER_INTERACTIVE); // the token holder never waits for a core behind other programs
         while (working) {
             e.BlockCurrentThread([] { return false; }, false, 1000, "period");
             usleep(1000);

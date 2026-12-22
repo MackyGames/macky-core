@@ -16,6 +16,7 @@
 #include <ctime>
 #include <iterator>
 
+#include <pthread/qos.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
@@ -3640,7 +3641,10 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     return true;
 }
 
+void RaiseHostPriority();
+
 X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
+    RaiseHostPriority();
     X64RunResult result;
     if (!imports_reported_ && pe_import_end_ > pe_import_first_) { // one line up front, as in the x86 executor
         imports_reported_ = true;
@@ -4634,9 +4638,19 @@ void X64HybridExecutor::ReportThreadStop(X64Thread& t, const X64RunResult& r, bo
     SwitchTo(t, *threads_[0]); // the main thread's Run returns this stop; a halted thread never gets the token again
 }
 
+// Whoever holds the token holds up the whole guest, the audio mixer too, so no host thread that runs guest code may be left
+// waiting for a core behind other programs (default priority: 48 ms held with 4 ms of CPU). Guest priorities decide who gets
+// the token, not the host's.
+void RaiseHostPriority() {
+    thread_local bool raised = false;
+    if (!raised) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    raised = true;
+}
+
 void X64HybridExecutor::ThreadHost(X64Thread* tp) {
     X64Thread& t = *tp;
     t_cur = &t;
+    RaiseHostPriority();
     try {
         WaitForToken(t);
         t.state = X64Thread::State::Runnable;
