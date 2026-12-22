@@ -3458,6 +3458,44 @@ void TestTimeCriticalPriority() {
     std::cout << "[x64_hybrid] time-critical thread priority OK" << std::endl;
 }
 
+// BoostCurrentThread: against eight busy threads, 4M steps of work end after about as many turns of the others together,
+// not eight times as many; the budget is finite and the others keep running.
+void TestIoBoost() {
+    constexpr uint64_t kSlots = 0x500000;
+    constexpr int kSpinners = 8;
+    auto run = [&](uint64_t budget) {
+        X64HybridExecutor ex;
+        Code c;
+        c.Emit({0x48, 0x83, 0x39, 0x00, 0x74, 0xFA, 0xC3});              // main: cmp qword [rcx], 0; je $-4; ret
+        Setup(ex, c);
+        assert(ex.MapRegion(kSlots, 0x1000, "slots"));
+        const uint8_t spin[] = {0x48, 0xFF, 0x01, 0xEB, 0xFB};           // inc qword [rcx]; jmp $-3
+        const uint8_t work[] = {0xB8, 0x80, 0x84, 0x1E, 0x00,            // mov eax, 2000000
+                                0xFF, 0xC8, 0x75, 0xFC,                  // dec eax; jnz $-2
+                                0x48, 0xFF, 0x01, 0xC3};                 // inc qword [rcx]; ret
+        ex.WriteMem(kCode + 0x100, spin, sizeof spin);
+        ex.WriteMem(kCode + 0x200, work, sizeof work);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        for (int i = 1; i <= kSpinners; ++i) assert(ex.CreateGuestThread(kCode + 0x100, kSlots + 8 * i, {}));
+        assert(ex.CreateGuestThread(kCode + 0x200, kSlots, {}));
+        ex.Threads().back()->boost_end = budget;
+        ex.Cpu().gpr[X64CpuState::RCX] = kSlots;
+        assert(ex.Run(kCode, 500000000).reason == X64StopReason::Returned);
+        uint64_t total = 0;
+        for (int i = 1; i <= kSpinners; ++i) {
+            uint64_t v = 0;
+            ex.ReadU64(kSlots + 8 * i, v);
+            assert(v > 0); // nobody starves
+            total += v;
+        }
+        return total;
+    };
+    const uint64_t fair = run(0), boosted = run(X64HybridExecutor::kIoBoostSteps), spent = run(1000000);
+    assert(boosted * 5 < fair);              // every second turn instead of one in ten
+    assert(spent > boosted * 2 && spent < fair); // the boost ends with its budget
+    std::cout << "[x64_hybrid] I/O boost OK (others ran " << fair << " / " << boosted << " / " << spent << ")" << std::endl;
+}
+
 void TestGuestThreads() {
     // 1. Ping-pong + producer/consumer, run twice: same order, same steps (deterministic in serial mode).
     Run p1, p2;
@@ -9558,6 +9596,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "threads") {
         thr::TestGuestThreads();
         thr::TestTimeCriticalPriority();
+        thr::TestIoBoost();
         thr::TestTimerQueue();
         return 0;
     }
@@ -9592,6 +9631,7 @@ int main(int argc, char** argv) {
     TestNtSync();
     thr::TestGuestThreads();
     thr::TestTimeCriticalPriority();
+    thr::TestIoBoost();
     thr::TestTimerQueue();
     thr::TestClockPolicy();
     TestNtRegistry();

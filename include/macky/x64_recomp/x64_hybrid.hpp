@@ -234,6 +234,9 @@ public:
     // one: unlike a PC there is a single virtual CPU, and a critical thread that spins must not stop the one it waits for.
     static constexpr int kPriorityTimeCritical = 15;
     static constexpr uint64_t kMaxCriticalQuanta = 50;
+    // BoostCurrentThread: the instructions a thread may run with every second turn after its I/O completed (1 s of virtual
+    // time; an interpreted TLS 1.2 handshake with its chain check is about 50 million).
+    static constexpr uint64_t kIoBoostSteps = 1000 * kThreadQuantum;
 
     X64HybridExecutor();
     // What PEB.ProcessParameters holds: Windows paths and the command line, at most 32 KiB in all (the rest is cut).
@@ -452,6 +455,10 @@ public:
     // Token accounting of the calling guest thread: instructions it ran and host time it spent waiting for its turn.
     uint64_t CurrentThreadSteps() const;
     uint64_t CurrentThreadTokenWaitNs() const;
+    // The current thread's I/O wait just completed (a socket is ready): until it has run kIoBoostSteps more it gets every
+    // second turn, however many threads are busy. Windows raises such a thread's priority (IO_NETWORK_INCREMENT) and has other
+    // CPUs for the rest; with one virtual CPU, round robin among ten busy threads made it miss the peer's timeout.
+    void BoostCurrentThread();
     // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none.
     bool YieldCurrentThread();
     // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
@@ -733,6 +740,8 @@ private:
     std::vector<std::function<bool(uint32_t)>> host_wake_;
     uint64_t critical_quanta_ = 0; // turns in a row that THREAD_PRIORITY_TIME_CRITICAL threads took from the others
     size_t interrupted_ = 0;       // the thread whose turn they took: round robin goes on after it
+    bool boost_turn_ = false;      // the last turn went to a boosted thread (BoostCurrentThread): the next one is round robin's
+    size_t boost_interrupted_ = 0; // where round robin was before it
     void StopThreads();                              // Kill every secondary thread and join it
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
     void UpdateQuantum();
@@ -918,6 +927,7 @@ struct X64Thread {
     enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
     uint32_t suspend_count = 0;
     int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
+    uint64_t boost_end = 0;           // BoostCurrentThread: the value of its own step count where the boost ends
     uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
     std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)
     bool wait_infinite = true;

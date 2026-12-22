@@ -4239,6 +4239,8 @@ uint64_t X64HybridExecutor::CurrentThreadSteps() const {
     return t.steps + (StepsExecuted() - t.steps_in);
 }
 
+void X64HybridExecutor::BoostCurrentThread() { T().boost_end = CurrentThreadSteps() + kIoBoostSteps; }
+
 uint64_t X64HybridExecutor::CurrentThreadTokenWaitNs() const { return T().token_wait_ns; }
 
 X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
@@ -4257,8 +4259,22 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
             }
         }
     }
-    const size_t from = critical_quanta_ ? interrupted_ : cur.index;
+    size_t from = critical_quanta_ ? interrupted_ : cur.index;
     critical_quanta_ = 0;
+    if (boost_turn_) {
+        boost_turn_ = false;
+        from = boost_interrupted_;
+    } else if (honor_priority) {
+        for (size_t k = 1; k <= n; ++k) {
+            X64Thread& t = *threads_[(from + k) % n];
+            if (t.boost_end <= (&t == &cur ? CurrentThreadSteps() : t.steps)) continue;
+            if (&t == &cur ? cur_runnable : Eligible(t)) {
+                boost_turn_ = true;
+                boost_interrupted_ = from;
+                return &t;
+            }
+        }
+    }
     for (size_t k = 1; k <= n; ++k) {
         X64Thread& t = *threads_[(from + k) % n];
         if (&t == &cur && cur_runnable) return &cur;
