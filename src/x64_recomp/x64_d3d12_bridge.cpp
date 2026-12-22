@@ -594,11 +594,10 @@ private:
     bool FireFenceEvents();   // SetEventOnCompletion events whose value was reached
     // The live heap whose CPU handles cover [handle, handle + count), or nullptr.
     D3D12DescriptorHeap* HeapOf(uint64_t handle, uint32_t count = 1) {
-        for (auto& kv : objs_)
-            if (kv.second->kind == Kind::DescHeap && kv.second->heap &&
-                kv.second->heap->Contains({static_cast<size_t>(handle)}, count))
-                return kv.second->heap.get();
-        return nullptr;
+        auto it = desc_heaps_.upper_bound(static_cast<size_t>(handle));
+        if (it == desc_heaps_.begin()) return nullptr;
+        D3D12DescriptorHeap* h = std::prev(it)->second;
+        return h->Contains({static_cast<size_t>(handle)}, count) ? h : nullptr;
     }
     // A CPU handle of a live CBV_SRV_UAV (sampler: SAMPLER) heap, or 0 (logged as pending).
     size_t ViewHandle(uint64_t handle, bool sampler, const char* method) {
@@ -629,6 +628,9 @@ private:
     // a loop does not walk every bridged object when nothing new completed.
     gpu::GpuTimeline readback_swept_ = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
+    // Live descriptor heaps by first CPU handle (heaps do not overlap): a renderer looks handles up thousands of times
+    // per frame, among as many bridged objects as it has textures and buffers.
+    std::map<size_t, D3D12DescriptorHeap*> desc_heaps_;
     std::map<std::string, uint64_t> pending_;
     std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};
     uint64_t vtbl_check_ = 0;   // trampoline of IUnknown::QueryInterface when the vtables were built
@@ -692,6 +694,7 @@ void Bridge::DropAll() {
     all(&Obj::root_sig_obj);
     all(&Obj::alloc);
     all(&Obj::fence);
+    desc_heaps_.clear();
     all(&Obj::heap);
     all(&Obj::queue);
     all(&Obj::swap);
@@ -719,6 +722,7 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
     o->list.reset();
     o->alloc.reset();
     o->fence.reset();
+    if (o->heap) desc_heaps_.erase(o->heap->GetCPUDescriptorHandleForHeapStart().ptr);
     o->heap.reset();
     o->queue.reset();
     o->swap.reset();
@@ -1791,6 +1795,7 @@ Impl Bridge::DeviceImpl() {
         Obj* o = New(Kind::DescHeap, d->va);
         if (!o) return kOutOfMemory;
         o->heap = std::move(h);
+        desc_heaps_[o->heap->GetCPUDescriptorHandleForHeapStart().ptr] = o->heap.get();
         return Out(o, e.Arg(2), e.Arg(3));
     };
     m["GetDescriptorHandleIncrementSize"] = [this](X64HybridExecutor& e) -> uint64_t {

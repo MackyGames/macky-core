@@ -1830,6 +1830,54 @@ const Iid IID_ID3D12GraphicsCommandList4 = MakeIid(0x8754318e, 0xd3a9, 0x4541, {
 const Iid IID_ID3D12GraphicsCommandList5 = MakeIid(0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea});
 
 // A forced close: the executor goes away with everything the game created still alive. The device must be the last to go.
+// A descriptor call looks its handles up among the live heaps only: with 20,000 more bridged objects alive (a loaded
+// level's textures and buffers) it costs the same, and a released heap's handles are not found any more.
+void TestDescriptorLookupScales() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) return;
+    if (g.Export("d3d12.dll", "#101", {g.R64(out), 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) return;
+    const uint64_t dev = g.R64(out);
+    const uint32_t desc[4] = {0, 8, 0, 0};
+    const uint64_t pdesc = g.Put(desc, 16), h = g.Alloc(8);
+    const uint64_t a = g.Create(dev, slot::CreateDescriptorHeap, {pdesc}, IID_ID3D12DescriptorHeap);
+    const uint64_t b = g.Create(dev, slot::CreateDescriptorHeap, {pdesc}, IID_ID3D12DescriptorHeap);
+    auto cpu = [&](uint64_t heap) { g.Com(heap, slot::GetCPUDescriptorHandleForHeapStart, {h}); return g.R64(h); };
+    const uint64_t dst = cpu(a), src = cpu(b);
+    const uint32_t inc = static_cast<uint32_t>(g.Com(dev, slot::GetDescriptorHandleIncrementSize, {0}));
+    constexpr int kCopySimple = 24;
+    auto best_us = [&] { // the fastest of 5 rounds of 200 calls
+        double best = 1e9;
+        for (int r = 0; r < 5; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i) g.Com(dev, kCopySimple, {1, dst + inc * (i % 8), src + inc * (i % 8), 0});
+            best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+    };
+    const double few = best_us();
+    const uint64_t iid = g.Put(IID_ID3D12Fence);
+    for (int i = 0; i < 20000; ++i) assert(g.Com(dev, slot::CreateFence, {0, 0, iid, out}) == S_OK);
+    const double many = best_us();
+    std::printf("[x64_d3d12_bridge] 200 CopyDescriptorsSimple: %.0f us, with 20000 more objects %.0f us\n", few, many);
+    assert(many < 4 * few);
+    auto missing = [&] {
+        uint64_t n = 0;
+        for (const auto& [name, count] : br.PendingCalls())
+            if (name.find("CopyDescriptorsSimple") != std::string::npos) n += count;
+        return n;
+    };
+    assert(missing() == 0);
+    g.Com(dev, kCopySimple, {1, dst + inc * 8, src, 0}); // one past the end
+    assert(missing() == 1);
+    assert(g.Release(b) == 0);
+    g.Com(dev, kCopySimple, {1, dst, src, 0});
+    assert(missing() == 2);
+}
+
 void TestForcedClose() {
     for (int round = 0; round < 8; ++round) { // the addresses, so the order of the object table, change every round
         Guest g;
@@ -2378,6 +2426,7 @@ int main() {
     TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();
+    TestDescriptorLookupScales();
     TestForcedClose();
     TestDeviceInterfaces();
     TestUavClearBridge();
