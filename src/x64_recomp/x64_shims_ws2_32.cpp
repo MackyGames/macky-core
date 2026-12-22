@@ -2,6 +2,7 @@
 
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
 
+#include "macky/x64_recomp/x64_http_trace.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
 #include <arpa/inet.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -27,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -600,13 +603,60 @@ void FreeAddrInfoEx(X64HybridExecutor& e, uint64_t va) {
     }
 }
 
+// MACKY_X64_HTTP_TRACE: one line per connect / closesocket / name lookup, per failed call (WSAEWOULDBLOCK is normal flow and
+// stays out), per send / recv that moved data and per call that took 5 ms or more. Only the function, socket, host fd,
+// looked-up name, byte counts, error and times (host ms, the thread's own steps, its wait for the execution token, the
+// call's own duration): never an address or data.
+X64HybridExecutor::ImportHandler Traced(std::shared_ptr<State> st, std::string name, X64HybridExecutor::ImportHandler h) {
+    struct Totals {
+        std::mutex mu;
+        std::map<uint64_t, std::pair<uint64_t, uint64_t>> io; // socket -> bytes sent, received
+    };
+    static const auto totals = std::make_shared<Totals>();
+    return [st, name, h](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t a0 = e.Arg(0);
+        const uint32_t tid = e.CurrentThreadId();
+        const bool lookup = name == "getaddrinfo" || name == "GetAddrInfoW", close = name == "closesocket";
+        const std::string host = !lookup || !a0 ? "" : name == "getaddrinfo" ? e.ReadCString(a0, 256) : ReadWString(e, a0, 256);
+        int fd = -1;
+        if (!lookup) st->Fd(a0, fd);
+        const auto now = [] { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); };
+        const uint64_t from = now();
+        const bool r = h(cpu, e);
+        const uint64_t took = (now() - from) / 1000000;
+        const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(cpu.gpr[R::RAX]));
+        uint32_t err = 0;
+        e.ReadU32(e.Teb() + kTebLastError, err);
+        std::lock_guard<std::mutex> lk(totals->mu);
+        const bool io = rc > 0 && (name == "send" || name == "recv");
+        if (io) (name == "send" ? totals->io[a0].first : totals->io[a0].second) += static_cast<uint32_t>(rc);
+        if (!lookup && !close && !io && name != "connect" && took < 5 && (rc != kSocketError || err == ws2::kWsaeWouldBlock)) return r;
+        char extra[320] = "";
+        if (lookup) std::snprintf(extra, sizeof(extra), " %s", host.c_str());
+        if (close) {
+            std::snprintf(extra, sizeof(extra), " sent %llu received %llu", static_cast<unsigned long long>(totals->io[a0].first),
+                          static_cast<unsigned long long>(totals->io[a0].second));
+            totals->io.erase(a0);
+        }
+        std::fprintf(stderr, "[ws2_32] %llu ms t%u %s(0x%llx) fd %d%s -> %d err %u | steps %llu token wait %llu ms, call %llu ms\n",
+                     static_cast<unsigned long long>(from / 1000000), tid, name.c_str(), static_cast<unsigned long long>(lookup ? 0 : a0), fd, extra, rc,
+                     rc == kSocketError ? err : 0, static_cast<unsigned long long>(e.CurrentThreadSteps()),
+                     static_cast<unsigned long long>(e.CurrentThreadTokenWaitNs() / 1000000), static_cast<unsigned long long>(took));
+        return r;
+    };
+}
+
 } // namespace
 
 void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
     using H = X64HybridExecutor::ImportHandler;
     auto st = std::make_shared<State>();
     // "ws2_32.dll!name" and, when the DLL exports it by ordinal, "ws2_32.dll!#n" (same handler).
+    const bool trace = http_trace::Enabled();
+    static constexpr const char* kTraced[] = {"connect", "closesocket", "send", "recv", "select", "WSAPoll", "getsockopt", "setsockopt",
+                                              "ioctlsocket", "WSAIoctl", "getsockname", "getpeername", "getaddrinfo", "GetAddrInfoW"};
     auto reg = [&](const char* name, int ordinal, H h) {
+        if (trace && std::find(std::begin(kTraced), std::end(kTraced), std::string_view(name)) != std::end(kTraced)) h = Traced(st, name, std::move(h));
         if (ordinal > 0) ex.RegisterImport("ws2_32.dll!#" + std::to_string(ordinal), h);
         ex.RegisterImport(std::string("ws2_32.dll!") + name, std::move(h));
     };
