@@ -32,6 +32,7 @@ struct X64HybridExecutor::NativeModule {
     size_t nfns = 0;
     std::vector<uint8_t> state;              // per function: 0 unchecked, 1 same bytes as the exe, 2 changed
     std::vector<uint64_t> entry_bits;        // one bit per image byte
+    std::vector<uint32_t> entry_rank;        // entries before each word of entry_bits: the entry's index without a search
     uint64_t base = 0, size = 0, code_hash = 0;
     std::vector<std::vector<uint32_t>> page_fns; // image page -> functions with bytes in it
     std::vector<uint8_t> page_writable;
@@ -81,13 +82,11 @@ struct X64HybridExecutor::NativeModule {
         if (handle) dlclose(handle);
     }
     int Lookup(uint64_t va) const {
-        size_t lo = 0, hi = nentries;
-        while (lo < hi) {
-            const size_t mid = (lo + hi) / 2;
-            if (entries[mid].va < va) lo = mid + 1;
-            else hi = mid;
-        }
-        return lo < nentries && entries[lo].va == va ? static_cast<int>(entries[lo].fn) : -1;
+        const uint64_t off = va - base;
+        if (off >= size) return -1;
+        const uint64_t word = entry_bits[off / 64], bit = 1ull << (off % 64);
+        if (!(word & bit)) return -1;
+        return static_cast<int>(entries[entry_rank[off / 64] + static_cast<uint32_t>(__builtin_popcountll(word & (bit - 1)))].fn);
     }
 };
 
@@ -243,7 +242,17 @@ bool X64HybridExecutor::AttachNativeModule(std::shared_ptr<NativeModule> m, uint
     m->entry_bits.assign((m->size + 63) / 64, 0);
     for (size_t i = 0; i < m->nentries; ++i) {
         const uint64_t off = m->entries[i].va - m->base;
-        if (off < m->size) m->entry_bits[off / 64] |= 1ull << (off % 64);
+        if (off >= m->size || (i && m->entries[i].va <= m->entries[i - 1].va)) {
+            error_out = "module entries are not sorted addresses of the image";
+            return false;
+        }
+        m->entry_bits[off / 64] |= 1ull << (off % 64);
+    }
+    m->entry_rank.resize(m->entry_bits.size());
+    uint32_t rank = 0;
+    for (size_t w = 0; w < m->entry_bits.size(); ++w) {
+        m->entry_rank[w] = rank;
+        rank += static_cast<uint32_t>(__builtin_popcountll(m->entry_bits[w]));
     }
     const size_t pages = static_cast<size_t>((m->size + kPageSize - 1) / kPageSize);
     m->page_fns.assign(pages, {});
@@ -310,7 +319,10 @@ X64State& X64HybridExecutor::NativeState(X64Thread& t) {
         s.step = &NativeHooks::Step;
         s.call = &NativeHooks::Call;
         s.host = this;
-        s.host_stack_guard = HostStackGuard();
+    }
+    if (const pthread_t self = pthread_self(); t.native_host != self) { // Run may be called from another host thread
+        t.native_host = self;
+        t.native->host_stack_guard = HostStackGuard();
     }
     return *t.native;
 }
@@ -541,7 +553,6 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
         }
     }
     X64State& s = NativeState(t);
-    s.host_stack_guard = HostStackGuard(); // Run may be called from another host thread
     NativeResume(t);
     ++all.stats.enters;
     if (writable) {
@@ -572,16 +583,36 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     X64Thread& t = T();
     X64CpuState& cpu = t.cpu;
     X64State& s = NativeState(t);
+    NativeModules& all = *native_;
+    t.prev_rip = s.rip; // the call/jmp that left native code (the emitter sets s.rip to it): import_caller_rip
+    ++all.stats.call_hooks;
+    const uint64_t epoch = all.code_epoch;
+    s.rip = target;
+    // Straight into verified translated code: its state is already in s and it checks the budget itself, so every
+    // event still happens at the same step. Whatever does not end in a plain return goes on in the executor below.
+    if (NativeModule* const mod = all.At(target); mod && target != return_rip && !(s.rflags & x64flags::TF)) {
+        const int fi = mod->Lookup(target);
+        if (fi >= 0 && mod->state[static_cast<size_t>(fi)] == 1) {
+            ++all.stats.direct_calls;
+            const uint8_t* const caller_ok = s.fn_ok;
+            s.fn_ok = mod->state.data();
+            const int code = mod->fns[fi].code(&s);
+            s.fn_ok = caller_ok;
+            if (code == macky_x64::kX64Stop || all.pending) return code; // native_stop_ / the exception wait for EnterNative
+            if (code == macky_x64::kX64Ret && s.rip == return_rip && s.gpr[X64CpuState::RSP] == frame_rsp) {
+                if (!NativeFramesStale(epoch)) return 0;
+                ++all.stats.stale_exits;
+                return macky_x64::kX64Exit;
+            }
+        }
+    }
     NativeFlush(s);
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
     cpu.rflags = s.rflags;
-    cpu.rip = target;
-    t.prev_rip = s.rip; // the call/jmp that left native code (the emitter sets s.rip to it): import_caller_rip
-    ++native_->stats.call_hooks;
+    cpu.rip = s.rip;
     X64RunResult r;
     const bool saved = nested_abandoned_;
     nested_abandoned_ = false;
-    const uint64_t epoch = native_->code_epoch;
     RunLoop(return_rip, r, frame_rsp);
     const bool abandoned = nested_abandoned_;
     nested_abandoned_ = saved;

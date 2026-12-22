@@ -564,6 +564,22 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         const auto r = g.ex.Run(kBase + kCallHook, 100000);
         assert(r.reason == macky::X64StopReason::Returned && g.Stats().rehashes == before + 1);
     }
+    { // An indirect call into verified code goes straight in: same result and steps as the interpreter, and a callee
+      // whose bytes change afterwards is not called that way again.
+        Guest g(file, mod);
+        macky::X64HybridExecutor plain;
+        assert(plain.LoadPe(file));
+        for (auto* ex : {&g.ex, &plain}) assert(ex->WriteU64(kBase + kHookSlot, kBase + kSelfStore));
+        for (int i = 0; i < 1000; ++i) { // past the 4096-step event several times
+            assert(g.Call(kCallHook) == 7 && plain.CallGuest(kBase + kCallHook, {0}) == 7);
+            assert(g.ex.StepsExecuted() == plain.StepsExecuted());
+        }
+        const uint64_t direct = g.Stats().direct_calls;
+        assert(direct > 900 && g.ex.Cpu().gpr[macky::X64CpuState::RSP] == plain.Cpu().gpr[macky::X64CpuState::RSP]);
+        assert(g.ex.WriteMem(kBase + kSelfStoreImm, &nine, 1));
+        g.ex.InvalidateNativeCode(kBase + kSelfStore, kBase + kSelfStore + 0x15);
+        assert(g.ex.CallGuest(kBase + kSelfStore, {0}) == 9 && g.Call(kCallHook) == 7 && g.Stats().direct_calls == direct);
+    }
     using E = macky::X64HybridExecutor;
     { // Memory windows live across entries and hooks: after the first pass over 32 MiB apart, no more region walks.
         Guest g(file, mod);

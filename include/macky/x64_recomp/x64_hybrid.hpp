@@ -643,6 +643,7 @@ public:
         uint64_t native_steps = 0;               // instructions counted by translated code (step hooks included)
         uint64_t step_hooks = 0;                 // single instructions run by the interpreter for translated code
         uint64_t call_hooks = 0;                 // calls / tail jumps translated code made through the executor
+        uint64_t direct_calls = 0;               // ... that went straight into verified translated code
         uint64_t abandoned = 0;                  // ... whose frame the guest left without returning
         uint64_t interp_steps = 0;               // instructions the interpreter ran outside translated code
         uint64_t writable_enters = 0;            // entries into functions on writable image pages (hash checked each time)
@@ -987,6 +988,7 @@ struct X64Thread {
     std::condition_variable cv;
     std::thread host;
     std::unique_ptr<macky_x64::X64State> native; // translated code's state on this thread (x64_native.cpp)
+    pthread_t native_host = nullptr;             // the host thread its host_stack_guard belongs to
     // Functions its native frames run that were entered while their pages were writable: their bytes are compared again
     // after every hook. Per thread: one parked in such a function costs the others nothing, and each checks its own
     // when it resumes.
