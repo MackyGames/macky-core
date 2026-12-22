@@ -4173,9 +4173,17 @@ void X64HybridExecutor::StopThreads() {
         std::lock_guard<std::mutex> lock(sched_mu_);
         shutdown_ = true;
     }
-    for (auto& t : threads_) t->cv.notify_all();
-    for (auto& t : threads_)
-        if (t->host.joinable()) t->host.join();
+    // One at a time, each with the token: unwinding runs the shims' destructors and the native entry's rethrow, over state
+    // that only the token holder may touch.
+    for (auto& t : threads_) {
+        if (!t->host.joinable()) continue;
+        {
+            std::lock_guard<std::mutex> lock(sched_mu_);
+            running_ = t.get();
+        }
+        t->cv.notify_all();
+        t->host.join();
+    }
     std::lock_guard<std::mutex> lock(sched_mu_);
     shutdown_ = false;
     running_ = threads_[0].get();
@@ -4184,7 +4192,7 @@ void X64HybridExecutor::StopThreads() {
 void X64HybridExecutor::WaitForToken(X64Thread& t) {
     {
         std::unique_lock<std::mutex> lock(sched_mu_);
-        t.cv.wait(lock, [&] { return running_ == &t || shutdown_; });
+        t.cv.wait(lock, [&] { return running_ == &t; });
         if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
     }
     t.steps_in = StepsExecuted();

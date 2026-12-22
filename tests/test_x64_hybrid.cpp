@@ -3458,6 +3458,41 @@ void TestTimeCriticalPriority() {
     std::cout << "[x64_hybrid] time-critical thread priority OK" << std::endl;
 }
 
+// Ending the run with threads blocked in shims: they unwind one at a time. The executor and the shims keep state only the token
+// holder may touch, and unwinding all of them together crashed AoM at every exit (rethrow of another thread's exception).
+void TestShutdownUnwindsOneAtATime() {
+    constexpr int kWaiters = 24;
+    static std::atomic<int> inside, unwound, overlaps;
+    inside = unwound = overlaps = 0;
+    {
+        X64HybridExecutor ex;
+        Code c;
+        c.Emit({0x31, 0xC0, 0xC3}); // xor eax, eax; ret
+        Setup(ex, c);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        ex.RegisterImport("WaitForGood", [](X64CpuState&, X64HybridExecutor& e) {
+            struct Unwinding {
+                ~Unwinding() {
+                    if (inside.fetch_add(1) != 0) ++overlaps;
+                    usleep(1000);
+                    --inside;
+                    ++unwound;
+                }
+            } guard;
+            e.BlockCurrentThread([] { return false; }, true, 0, "test");
+            return true;
+        });
+        const uint64_t wait = ex.AddImportTrampoline("test.dll", "WaitForGood");
+        for (int i = 0; i < kWaiters; ++i) assert(ex.CreateGuestThread(wait, 0, {}));
+        const uint64_t sleep = ex.AddImportTrampoline("kernel32.dll", "Sleep");
+        ex.Cpu().gpr[X64CpuState::RCX] = 5;
+        assert(ex.Run(sleep, 10000000).reason == X64StopReason::Returned); // every thread gets to its wait
+        assert(unwound == 0);
+    }
+    assert(unwound == kWaiters && overlaps == 0);
+    std::cout << "[x64_hybrid] shutdown unwinds the guest threads one at a time OK" << std::endl;
+}
+
 // BoostCurrentThread: against eight busy threads, 4M steps of work end after about as many turns of the others together,
 // not eight times as many; the budget is finite and the others keep running.
 void TestIoBoost() {
@@ -9596,6 +9631,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "threads") {
         thr::TestGuestThreads();
         thr::TestTimeCriticalPriority();
+        thr::TestShutdownUnwindsOneAtATime();
         thr::TestIoBoost();
         thr::TestTimerQueue();
         return 0;
@@ -9631,6 +9667,7 @@ int main(int argc, char** argv) {
     TestNtSync();
     thr::TestGuestThreads();
     thr::TestTimeCriticalPriority();
+    thr::TestShutdownUnwindsOneAtATime();
     thr::TestIoBoost();
     thr::TestTimerQueue();
     thr::TestClockPolicy();
