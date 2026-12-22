@@ -2,6 +2,7 @@
 #include "macky/win32_system.hpp"
 #include "macky/window_layer.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/close_flow.hpp"
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_files.hpp"
@@ -5743,7 +5744,7 @@ void TestAomRetoldPrologue() {
         macky::guion::Hooks guion_hooks = macky::game::X64GuionHooks(
             [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); });
         // Operator step for long runs: `orden <file>` waits until <file> exists, then runs the one line in it
-        // ("clic X Y", "clic_derecho X Y", "tecla NAME" or "nada") through the same hooks and deletes the file, so
+        // ("clic X Y", "clic_derecho X Y", "tecla NAME", "cerrar" or "nada") through the same hooks and deletes the file, so
         // whoever watches the frame dumps decides each input after seeing the screen, without restarting the game.
         guion_hooks.commands["orden"] = [click = guion_hooks.click, key = guion_hooks.key](
                                             const std::vector<std::string>& args, double) -> macky::guion::CommandResult {
@@ -5764,6 +5765,10 @@ void TestAomRetoldPrologue() {
                 in >> name;
                 ok = key && key(name);
                 detail += " " + name;
+            } else if (op == "cerrar") { // what the red button and Cmd+Q queue
+                SDL_Event quit{};
+                quit.type = SDL_QUIT;
+                ok = SDL_PushEvent(&quit) == 1;
             } else if (op == "nada") {
                 ok = true;
             }
@@ -5773,6 +5778,12 @@ void TestAomRetoldPrologue() {
             return macky::guion::CommandResult::Ok(detail);
         };
         auto guion = macky::guion::FromEnv(std::move(guion_hooks));
+        // Closing the window asks the game (WM_CLOSE), which saves and quits as on Windows; SIGTERM / SIGINT stop the run.
+        macky::CloseFlow::Options close_options;
+        close_options.game_title = "Age of Mythology: Retold";
+        close_options.log_tag = "[x64 close]";
+        close_options.flush = [] {}; // the profile is written as the game writes it
+        macky::CloseFlow close_flow(std::move(close_options));
         guest_started.store(true);
         std::atomic<bool> guest_done{false};
         std::thread guest_thread([&]() {
@@ -5785,9 +5796,10 @@ void TestAomRetoldPrologue() {
         });
         while (!guest_done.load(std::memory_order_acquire)) {
             sdl_host.Drain();
+            close_flow.Tick(&guest, guest_done.load(std::memory_order_acquire));
             SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_QUIT) { ex.RequestStop(); continue; }
+            while (!close_flow.DialogOpen() && SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_QUIT) { close_flow.OnQuitEvent(&guest); continue; }
                 uint32_t wid = 0;
                 if (ev.type == SDL_MOUSEMOTION) wid = ev.motion.windowID;
                 else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) wid = ev.button.windowID;
@@ -5814,6 +5826,7 @@ void TestAomRetoldPrologue() {
             sdl_host.cv.wait_for(lk, std::chrono::milliseconds(8),
                                  [&]() { return !sdl_host.queue.empty() || guest_done.load(std::memory_order_acquire); });
         }
+        close_flow.CloseDialog();
         sdl_host.Drain();
         guest_thread.join();
         sdl_host.Cleanup();
