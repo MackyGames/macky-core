@@ -334,6 +334,10 @@ public:
         }
     }
     ~Bridge() override {
+        struct AtEnd { // after the summary, before the members
+            Bridge& b;
+            ~AtEnd() { b.DropAll(); }
+        } at_end{*this};
         // Objects still alive at exit: write this session's pipelines and say what was pending.
         if (Obj* d = Find(live_device_)) {
             if (d->dev) d->dev->Gpu().Compiler().FlushArchiveStore();
@@ -461,6 +465,7 @@ private:
     }
     uint32_t Release(uint64_t va);
     void Destroy(std::unique_ptr<Obj> o, bool guest_alive);
+    void DropAll();   // host side only: the guest never released them (forced close, executor reset)
     bool Supports(Kind k, const Iid& iid) const {
         for (const Iid& x : KindIids(k))
             if (x == iid) return true;
@@ -672,6 +677,28 @@ uint32_t Bridge::Release(uint64_t va) {
     objs_.erase(it);
     Destroy(std::move(owned), true);
     return 0;
+}
+
+// The order Destroy uses inside one object, across all of them: a texture or a list gives its memory back to the device,
+// and in the order of the table the device could go first (SIGSEGV in GpuDevice::Destroy on every forced close).
+void Bridge::DropAll() {
+    auto all = [this](auto member) {
+        for (auto& kv : objs_) ((*kv.second).*member).reset();
+    };
+    all(&Obj::list);
+    all(&Obj::res);
+    all(&Obj::mem_heap);
+    all(&Obj::pso);
+    all(&Obj::root_sig_obj);
+    all(&Obj::alloc);
+    all(&Obj::fence);
+    all(&Obj::heap);
+    all(&Obj::queue);
+    all(&Obj::swap);
+    all(&Obj::dev);
+    all(&Obj::adapter);
+    all(&Obj::factory);
+    objs_.clear();
 }
 
 void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
@@ -893,8 +920,7 @@ void Bridge::EnsureVtables() {
     if (vtbl_check_) {
         // The executor was Reset: guest memory and trampolines are gone, so are the objects.
         std::fprintf(stderr, "[x64 d3d12] executor reset: %zu bridged objects dropped\n", objs_.size());
-        for (auto& kv : objs_) Destroy(std::move(kv.second), false);
-        objs_.clear();
+        DropAll();
         fence_events_.clear();
         live_device_ = 0;
     }

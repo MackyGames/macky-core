@@ -1829,6 +1829,40 @@ const Iid IID_ID3D12DebugCommandList = MakeIid(0x09e0bf36, 0x54ac, 0x484f, {0x88
 const Iid IID_ID3D12GraphicsCommandList4 = MakeIid(0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74});
 const Iid IID_ID3D12GraphicsCommandList5 = MakeIid(0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea});
 
+// A forced close: the executor goes away with everything the game created still alive. The device must be the last to go.
+void TestForcedClose() {
+    for (int round = 0; round < 8; ++round) { // the addresses, so the order of the object table, change every round
+        Guest g;
+        const uint64_t out = g.Alloc(8);
+        assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+        if (g.Hr(g.R64(out), slot::EnumAdapters1, {0, out}) != S_OK ||
+            g.Export("d3d12.dll", "D3D12CreateDevice", {g.R64(out), 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+            std::cout << "[x64_d3d12_bridge] no Metal 4 device: forced close skipped" << std::endl;
+            return;
+        }
+        const uint64_t dev = g.R64(out);
+        const uint32_t heap[5] = {1, 0, 0, 1, 1};   // D3D12_HEAP_TYPE_DEFAULT
+        uint8_t desc[56] = {};                      // D3D12_RESOURCE_DESC: 4 x 4 RGBA8 texture
+        const uint32_t dim = 3, h = 4, fmt = 28, samples = 1;
+        const uint64_t w = 4;
+        const uint16_t one = 1;
+        std::memcpy(desc, &dim, 4);
+        std::memcpy(desc + 16, &w, 8);
+        std::memcpy(desc + 24, &h, 4);
+        std::memcpy(desc + 28, &one, 2);
+        std::memcpy(desc + 30, &one, 2);
+        std::memcpy(desc + 32, &fmt, 4);
+        std::memcpy(desc + 36, &samples, 4);
+        const uint64_t heap_va = g.Put(heap, 20), desc_va = g.Put(desc, 56);
+        for (int i = 0; i < 400; ++i) {
+            g.ex.HeapAlloc(16 * (1 + (i * i * (2 * round + 1)) % 251), false);
+            assert(g.Create(dev, slot::CreateCommittedResource, {heap_va, 0, desc_va, 0, 0}, IID_ID3D12Resource));
+        }
+        assert(g.bridge->LiveObjects() > 400);
+    }
+    std::cout << "[x64_d3d12_bridge] forced close with live objects OK" << std::endl;
+}
+
 void TestDeviceInterfaces() {
     Guest g;
     auto& br = *g.bridge;
@@ -2344,6 +2378,7 @@ int main() {
     TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();
+    TestForcedClose();
     TestDeviceInterfaces();
     TestUavClearBridge();
     TestD3DCompile();
