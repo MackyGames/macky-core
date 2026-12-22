@@ -464,7 +464,9 @@ public:
     // second turn, however many threads are busy. Windows raises such a thread's priority (IO_NETWORK_INCREMENT) and has other
     // CPUs for the rest; with one virtual CPU, round robin among ten busy threads made it miss the peer's timeout.
     void BoostCurrentThread();
-    // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none.
+    // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none, or if one was
+    // woken less than kWakeLatencySteps ago and the caller is not spinning (it yielded kSpinYieldSteps or more before).
+    static constexpr uint64_t kWakeLatencySteps = 10000, kSpinYieldSteps = 256;
     bool YieldCurrentThread();
     // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
     // (unwinds to its host entry). On the main thread it ends the process (RequestExit), a documented deviation.
@@ -941,6 +943,8 @@ struct X64Thread {
     uint32_t suspend_count = 0;
     int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
     bool host_call = false;           // in RunOnHost
+    uint64_t woken_steps = 0;         // StepsExecuted() when its last wait ended
+    uint64_t last_yield = 0;          // its own step count at its last YieldCurrentThread
     uint64_t boost_end = 0;           // BoostCurrentThread: the value of its own step count where the boost ends
     uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
     std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)

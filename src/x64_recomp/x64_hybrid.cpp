@@ -4260,6 +4260,7 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
             }
             t.state = X64Thread::State::Runnable;
             t.runnable_since_ns = HostNs();
+            t.woken_steps = StepsExecuted();
             return true;
         default: return false;
     }
@@ -4476,6 +4477,23 @@ bool X64HybridExecutor::RunOnHost(std::function<void()> work, const std::string&
 bool X64HybridExecutor::YieldCurrentThread() {
     X64Thread& t = T();
     if (!Scheduling(t)) return false;
+    // SwitchToThread only gives way to a thread ready on this processor, and the thread the caller has just woken starts
+    // microseconds later on another one: work that ends in a yield goes on first. With a single token that thread got a whole
+    // turn here instead, and libHttpClient's queue workers (yield, then look at `running`) found the queue closed under them.
+    // A caller that spins (yield after yield) gives way at once.
+    const uint64_t own = CurrentThreadSteps();
+    const bool spinning = own - t.last_yield < kSpinYieldSteps;
+    t.last_yield = own;
+    if (!spinning) {
+        const uint64_t now = StepsExecuted();
+        bool woken = false, critical = false;
+        for (auto& w : threads_) {
+            if (w.get() == &t || !Eligible(*w)) continue;
+            woken |= w->woken_steps && now - w->woken_steps < kWakeLatencySteps;
+            critical |= w->priority >= kPriorityTimeCritical;
+        }
+        if (woken && !critical) return false;
+    }
     X64Thread* next = PickNext(t, true);
     if (next == &t) return false;
     SwitchTo(t, *next);

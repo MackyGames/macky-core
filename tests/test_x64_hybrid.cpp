@@ -3494,6 +3494,62 @@ void TestShutdownUnwindsOneAtATime() {
     std::cout << "[x64_hybrid] shutdown unwinds the guest threads one at a time OK" << std::endl;
 }
 
+// The close of AoM (libHttpClient's XTaskQueue): two workers run items, yield and look at `running`; the last item wakes the
+// main thread, which clears `running`, posts the end of the queue and waits for a worker to take it. The worker that woke it
+// must get back to its wait first, as it does on Windows. A thread that spins on yields still gives way at once.
+void TestYieldAfterWaking() {
+    struct Queue { int items = 0, done = 0; bool running = true, end = false, drained = false; };
+    const auto q = std::make_shared<Queue>();
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xB8, 0xF4, 0x01, 0x00, 0x00, 0xFF, 0xC8, 0x75, 0xFC, 0xC3}); // mov eax, 500; dec eax; jnz $-2; ret
+    Setup(ex, c);
+    macky::RegisterX64CrtAndKernelBaseShims(ex);
+    ex.RegisterImport("Worker", [q](X64CpuState&, X64HybridExecutor& e) {
+        while (q->running) {
+            e.BlockCurrentThread([&] { return q->items > 0 || q->end; }, true, 0, "worker");
+            if (q->items == 0) { q->drained = true; break; }
+            --q->items;
+            e.CallGuest(kCode, {});
+            ++q->done;
+            e.YieldCurrentThread();
+        }
+        return true;
+    });
+    auto result = X64HybridExecutor::WaitResult::Timeout;
+    ex.RegisterImport("Main", [q, &result](X64CpuState&, X64HybridExecutor& e) {
+        e.BlockCurrentThread([] { return false; }, false, 1000, "both workers get to their wait");
+        q->items = 2;
+        e.BlockCurrentThread([&] { return q->done == 2; }, true, 0, "items");
+        q->running = false;
+        q->end = true;
+        result = e.BlockCurrentThread([&] { return q->drained; }, false, 1000000, "end of the queue");
+        return true;
+    });
+    int turns = 0;
+    bool go = false;
+    ex.RegisterImport("Waiter", [&](X64CpuState&, X64HybridExecutor& e) {
+        e.BlockCurrentThread([&] { return go; }, true, 0, "go");
+        ++turns;
+        return true;
+    });
+    int yields = 0;
+    ex.RegisterImport("Spinner", [&](X64CpuState&, X64HybridExecutor& e) {
+        e.BlockCurrentThread([] { return false; }, false, 1000, "the waiter gets to its wait");
+        go = true;
+        while (turns == 0 && yields < 100) { e.YieldCurrentThread(); ++yields; }
+        return true;
+    });
+    const uint64_t worker = ex.AddImportTrampoline("test.dll", "Worker");
+    assert(ex.CreateGuestThread(worker, 0, {}) && ex.CreateGuestThread(worker, 0, {}));
+    assert(ex.Run(ex.AddImportTrampoline("test.dll", "Main"), 10000000).reason == X64StopReason::Returned);
+    assert(result == X64HybridExecutor::WaitResult::Ready);
+    assert(ex.CreateGuestThread(ex.AddImportTrampoline("test.dll", "Waiter"), 0, {}));
+    assert(ex.Run(ex.AddImportTrampoline("test.dll", "Spinner"), 10000000).reason == X64StopReason::Returned);
+    assert(turns == 1 && yields <= 2);
+    std::cout << "[x64_hybrid] a yield lets the caller go on before the thread it woke OK" << std::endl;
+}
+
 // BoostCurrentThread: against eight busy threads, 4M steps of work end after about as many turns of the others together,
 // not eight times as many; the budget is finite and the others keep running.
 void TestIoBoost() {
@@ -9645,6 +9701,7 @@ int main(int argc, char** argv) {
         thr::TestGuestThreads();
         thr::TestTimeCriticalPriority();
         thr::TestShutdownUnwindsOneAtATime();
+    thr::TestYieldAfterWaking();
         thr::TestIoBoost();
         thr::TestTimerQueue();
         return 0;
@@ -9681,6 +9738,7 @@ int main(int argc, char** argv) {
     thr::TestGuestThreads();
     thr::TestTimeCriticalPriority();
     thr::TestShutdownUnwindsOneAtATime();
+    thr::TestYieldAfterWaking();
     thr::TestIoBoost();
     thr::TestTimerQueue();
     thr::TestClockPolicy();
