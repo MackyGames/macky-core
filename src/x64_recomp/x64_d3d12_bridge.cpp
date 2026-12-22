@@ -414,6 +414,28 @@ private:
             devconsole::PublishCounter("cpu.exceptions", static_cast<double>(st.delivered + st.raised));
         }
     }
+    // MACKY_PERF_LOG=<s>: every <s> seconds of host time, the presents since the last line and how long the frames took.
+    void NoteFrameTime() {
+        static const double every_s = [] { const char* e = std::getenv("MACKY_PERF_LOG"); return e ? std::atof(e) : 0.0; }();
+        if (every_s <= 0.0) return;
+        const auto now = std::chrono::steady_clock::now();
+        ++frames_;
+        if (frame_last_.time_since_epoch().count() == 0) {
+            frame_last_ = frame_window_ = now;
+            return;
+        }
+        frame_ms_.push_back(std::chrono::duration<double, std::milli>(now - frame_last_).count());
+        frame_last_ = now;
+        const double dt = std::chrono::duration<double>(now - frame_window_).count();
+        if (dt < every_s) return;
+        std::sort(frame_ms_.begin(), frame_ms_.end());
+        const size_t n = frame_ms_.size();
+        std::fprintf(stderr, "[perf] frames #%llu: %zu in %.2fs = %.2f/s, frame ms p50=%.1f p95=%.1f max=%.1f\n",
+                     static_cast<unsigned long long>(frames_), n, dt, static_cast<double>(n) / dt, frame_ms_[n / 2],
+                     frame_ms_[std::min(n - 1, n * 95 / 100)], frame_ms_.back());
+        frame_ms_.clear();
+        frame_window_ = now;
+    }
     // Frame boundary: submissions handed to Metal that the GPU has not finished yet (the timeline
     // of the last Submit minus the shared event's signaled value, both snapshots, no wait). The
     // first Present that crosses the AGX cliff says so once: that line is the measurement the
@@ -622,6 +644,9 @@ private:
     std::chrono::steady_clock::time_point last_flush_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_counters_{};
+    std::chrono::steady_clock::time_point frame_last_{}, frame_window_{};   // NoteFrameTime
+    std::vector<double> frame_ms_;
+    uint64_t frames_ = 0;
     // Present: the AGX in-flight cliff was already reported (NoteInFlightAtPresent).
     bool inflight_logged_ = false;
     // Last GPU completion a readback sweep ran for (RefreshReadbacks): a GetCompletedValue poll in
@@ -1417,6 +1442,7 @@ Impl Bridge::SwapChainImpl() {
         const auto hr = static_cast<uint32_t>(s->swap->Present(interval, flags));
         static const bool trace = std::getenv("MACKY_AT_TRACE") != nullptr;
         static uint64_t present_n = 0;
+        if (!(flags & dxgi::DXGI_PRESENT_TEST)) NoteFrameTime();
         if (trace && !(flags & dxgi::DXGI_PRESENT_TEST)) {
             ++present_n;
             if (present_n <= 10 || (present_n % 60) == 0) {
