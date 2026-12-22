@@ -7,8 +7,10 @@
 
 #include <fcntl.h>
 #include <arpa/inet.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <unistd.h>
 
 #include <cassert>
 #include <thread>
@@ -65,6 +67,77 @@ struct Guest {
 };
 
 constexpr uint64_t kInvalid = ~0ull;
+
+// A wait on the network leaves the execution token: another guest thread runs during a select that times out (20 ms) and
+// during a name lookup, and a select on a socket with data returns at once although that thread never stops.
+void TestWaitsLetOthersRun() {
+    Guest g;
+    assert(g.I("WSAStartup", {0x0202, kWsaData}) == 0);
+    const uint64_t s = g.C("socket", {2, 2, 17});
+    g.SetIn(kA, 0, "127.0.0.1");
+    assert(g.I("bind", {s, kA, 16}) == 0);
+    g.ex->WriteU32(kLen, 16);
+    assert(g.I("getsockname", {s, kB, kLen}) == 0);
+    // call rax(rcx, rdx, r8, r9, rbx); ret
+    const uint8_t call[] = {0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x5C, 0x24, 0x20, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x38, 0xC3};
+    const uint8_t spin[] = {0x48, 0xFF, 0x01, 0xEB, 0xFB}; // inc qword [rcx]; jmp $-3
+    g.ex->WriteMem(kCode + 0x100, call, sizeof(call));
+    g.ex->WriteMem(kCode + 0x200, spin, sizeof(spin));
+    const uint64_t slot = kBuf + 0x800;
+    g.ex->WriteU64(slot, 0);
+    assert(g.ex->CreateGuestThread(kCode + 0x200, slot, {}));
+    using R = macky::X64CpuState;
+    auto in_run = [&](const char* fn, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t x, uint64_t& others) {
+        uint64_t before = 0, after = 0;
+        g.ex->ReadU64(slot, before);
+        auto& gpr = g.ex->Cpu().gpr;
+        gpr[R::RAX] = g.ex->AddImportTrampoline("ws2_32.dll", fn);
+        gpr[R::RCX] = a; gpr[R::RDX] = b; gpr[R::R8] = c; gpr[R::R9] = d; gpr[R::RBX] = x;
+        assert(g.ex->Run(kCode + 0x100, 2000000000).reason == X64StopReason::Returned);
+        g.ex->ReadU64(slot, after);
+        others = after - before;
+        return static_cast<int32_t>(g.ex->Cpu().gpr[R::RAX]);
+    };
+    uint64_t others = 0;
+    g.ex->WriteU32(kSet, 1); g.ex->WriteU64(kSet + 8, s);
+    g.ex->WriteU32(kTv, 0); g.ex->WriteU32(kTv + 4, 20000);
+    assert(in_run("select", 0, kSet, 0, 0, kTv, others) == 0 && g.R32(kSet) == 0);
+    assert(others > 10000); // 20 ms of real time
+    g.ex->WriteMem(kBuf, "127.0.0.1", 10);
+    assert(in_run("getaddrinfo", kBuf, 0, 0, kLen, 0, others) == 0);
+    assert(others > 0);
+    assert(g.I("sendto", {s, kBuf, 4, 0, kB, 16}) == 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    g.ex->WriteU32(kSet, 1); g.ex->WriteU64(kSet + 8, s);
+    g.ex->WriteU32(kTv, 30);
+    assert(in_run("select", 0, kSet, 0, 0, kTv, others) == 1 && g.R32(kSet) == 1);
+    assert(others <= 100000);
+    // curl's sets: the same socket in readfds and exceptfds, and in all three.
+    const uint64_t kSet2 = kSet + 0x210;
+    for (const uint64_t wr : {uint64_t{0}, kBuf + 0x400}) {
+        for (const uint64_t set : {kSet, kSet2, kBuf + 0x400}) { g.ex->WriteU32(set, 1); g.ex->WriteU64(set + 8, s); }
+        assert(in_run("select", 0, kSet, wr, kSet2, kTv, others) == (wr ? 2 : 1));
+        assert(g.R32(kSet) == 1 && g.R32(kSet2) == 0 && g.R32(kBuf + 0x400) == 1);
+    }
+}
+
+// select on a socket whose host descriptor is above FD_SETSIZE (1024): a game with many open files gets there.
+void TestSelectHighDescriptor() {
+    rlimit rl{};
+    assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+    if (rl.rlim_cur < 2048) { rl.rlim_cur = 2048; if (setrlimit(RLIMIT_NOFILE, &rl) != 0) { std::puts("select above 1024: skipped (descriptor limit)"); return; } }
+    std::vector<int> fill;
+    for (int fd; (fd = ::open("/dev/null", O_RDONLY)) >= 0;) { fill.push_back(fd); if (fd > 1100) break; }
+    {
+        Guest g;
+        assert(g.I("WSAStartup", {0x0202, kWsaData}) == 0);
+        const uint64_t s = g.C("socket", {2, 2, 17});
+        g.ex->WriteU32(kTv, 1); g.ex->WriteU32(kTv + 4, 0);
+        g.ex->WriteU32(kSet, 1); g.ex->WriteU64(kSet + 8, s);
+        assert(g.I("select", {0, 0, kSet, 0, kTv}) == 1 && g.R32(kSet) == 1); // writable
+    }
+    for (int fd : fill) ::close(fd);
+}
 
 int CountFds() {
     int n = 0;
@@ -456,6 +529,8 @@ int main() {
     }
     // Destroying the executor leaves no socket behind.
     assert(CountFds() == fds_before);
+    TestWaitsLetOthersRun();
+    TestSelectHighDescriptor();
     std::puts("test_x64_ws2_32: ok");
     return 0;
 }

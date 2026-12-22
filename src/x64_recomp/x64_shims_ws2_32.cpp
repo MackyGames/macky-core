@@ -14,7 +14,6 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -22,14 +21,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -191,6 +194,7 @@ struct State {
         uint64_t ov = 0, event = 0;
     };
     std::vector<PendingRecv> pending;
+    std::set<uint32_t> host_waits; // guest threads in WaitForHost (AddHostWakeSource); token held
     // Result of each completed OVERLAPPED (Winsock error, flags) for WSAGetOverlappedResult.
     std::map<uint64_t, std::pair<uint32_t, uint32_t>> ov_result;
 
@@ -314,6 +318,57 @@ int HostAiFlags(int w) {
     if (w & 0x400) f |= AI_ADDRCONFIG;
     if (w & 0x800) f |= AI_V4MAPPED;
     return f;
+}
+
+// Blocks the guest thread until ready() (host state only) or `micros` of real time, without the execution token: the other
+// guest threads run meanwhile. Real time, because the peer lives in it and the guest's clock is slower while a game loads.
+// True: ready, and the thread gets the I/O boost (its peer's timeout is running).
+bool WaitForHost(State& st, X64HybridExecutor& e, const std::function<bool()>& ready, bool infinite, uint64_t micros, const char* what) {
+    struct Mark { // also on the unwind of a killed thread
+        State& st;
+        uint32_t tid;
+        Mark(State& s, uint32_t t) : st(s), tid(t) { st.host_waits.insert(tid); }
+        ~Mark() { st.host_waits.erase(tid); }
+    } mark(st, e.CurrentThreadId());
+    const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto left = [&]() -> uint64_t { // microseconds
+        const uint64_t gone = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1000;
+        return infinite ? ~0ull : gone >= micros ? 0 : micros - gone;
+    };
+    bool ok = false;
+    const auto check = [&] { return (ok = ready()) || left() == 0; };
+    // In slices of the guest's clock: the network ends the wait, so it must never count as a deadlock of the guest.
+    while (!check() && !e.StopRequested()) {
+        const uint64_t slice = std::clamp<uint64_t>(left(), 1, 100000);
+        if (e.BlockCurrentThread(check, false, slice, what) == X64HybridExecutor::WaitResult::Ready) break;
+    }
+    if (ok) e.BoostCurrentThread();
+    return ok;
+}
+
+// getaddrinfo on a host thread: a lookup takes tens to hundreds of ms and must not stop the guest's other threads.
+int Lookup(State& st, X64HybridExecutor& e, const std::string& node, const std::string& service, const addrinfo& hints, addrinfo** res) {
+    struct Job { // shared: a guest thread killed in the wait leaves the lookup to finish alone
+        std::string node, service;
+        addrinfo hints;
+        addrinfo* res = nullptr;
+        int rc = EAI_AGAIN, err = 0;
+        std::atomic<bool> done{false};
+        ~Job() { if (res) ::freeaddrinfo(res); }
+    };
+    auto job = std::make_shared<Job>();
+    job->node = node;
+    job->service = service;
+    job->hints = hints;
+    std::thread([job] {
+        job->rc = ::getaddrinfo(job->node.empty() ? nullptr : job->node.c_str(), job->service.empty() ? nullptr : job->service.c_str(), &job->hints, &job->res);
+        job->err = errno;
+        job->done.store(true, std::memory_order_release);
+    }).detach();
+    if (!WaitForHost(st, e, [job] { return job->done.load(std::memory_order_acquire); }, true, 0, "getaddrinfo")) return EAI_AGAIN; // stopping
+    *res = std::exchange(job->res, nullptr);
+    errno = job->err; // EAI_SYSTEM
+    return job->rc;
 }
 
 // Per-thread guest scratch blocks (freed when replaced).
@@ -1028,6 +1083,10 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         RetInt(cpu, 1);
         return true;
     });
+    ex.AddHostWakeSource([weak = std::weak_ptr<State>(st)](uint32_t tid) {
+        const auto sp = weak.lock();
+        return sp && sp->host_waits.count(tid) != 0;
+    });
     // Weak: the hook registry outlives the executor, the sockets must not.
     X64AddWaitPoller(ex, [weak = std::weak_ptr<State>(st)](X64HybridExecutor& e) {
         const auto sp = weak.lock();
@@ -1191,50 +1250,69 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
     // ---- readiness --------------------------------------------------------------------------------------------------
     // Windows fd_set (x64): { u_int fd_count; SOCKET fd_array[64]; } = 8 + 64 * 8 bytes.
     reg("select", 18, [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        struct Slot { uint64_t va; std::vector<uint64_t> handles; fd_set host; bool used = false; };
-        Slot sl[3];
-        int maxfd = -1;
+        // Waited with poll: a host descriptor above FD_SETSIZE is valid, and the guest's sets only hold SOCKET handles. One
+        // pollfd per socket: macOS loses the POLLIN of an fd listed again with POLLPRI, and curl puts its socket in
+        // readfds and exceptfds.
+        struct Entry { int set; uint64_t handle; size_t at; };
+        static constexpr short kEvents[3] = {POLLIN, POLLOUT, POLLPRI};
+        std::vector<Entry> entries;
+        std::vector<pollfd> p;
+        uint64_t va[3] = {};
         for (int i = 0; i < 3; ++i) {
-            sl[i].va = e.Arg(1 + i);
-            FD_ZERO(&sl[i].host);
-            if (!sl[i].va) continue;
+            va[i] = e.Arg(1 + i);
+            if (!va[i]) continue;
             uint32_t cnt = 0;
-            if (!e.ReadU32(sl[i].va, cnt) || cnt > 64) return Fail(cpu, e, ws2::kWsaeFault);
-            sl[i].used = true;
+            if (!e.ReadU32(va[i], cnt) || cnt > 64) return Fail(cpu, e, ws2::kWsaeFault);
             for (uint32_t k = 0; k < cnt; ++k) {
                 uint64_t h = 0;
-                e.ReadU64(sl[i].va + 8 + k * 8, h);
+                e.ReadU64(va[i] + 8 + k * 8, h);
                 int fd;
                 if (!st->Fd(h, fd)) return Fail(cpu, e, ws2::kWsaeNotSock);
-                if (fd >= FD_SETSIZE) return Fail(cpu, e, ws2::kWsaeInval);
-                sl[i].handles.push_back(h);
-                FD_SET(fd, &sl[i].host);
-                maxfd = std::max(maxfd, fd);
+                size_t at = 0;
+                while (at < p.size() && p[at].fd != fd) ++at;
+                if (at == p.size()) p.push_back(pollfd{fd, 0, 0});
+                p[at].events = static_cast<short>(p[at].events | kEvents[i]);
+                entries.push_back({i, h, at});
             }
         }
         const uint64_t tvp = e.Arg(4);
-        timeval tv{};
+        uint64_t micros = 0;
         if (tvp) {
-            int32_t sec = 0, usec = 0;
-            e.ReadU32(tvp, reinterpret_cast<uint32_t&>(sec));
-            e.ReadU32(tvp + 4, reinterpret_cast<uint32_t&>(usec));
-            tv.tv_sec = sec;
-            tv.tv_usec = usec;
+            uint32_t sec = 0, usec = 0;
+            e.ReadU32(tvp, sec);
+            e.ReadU32(tvp + 4, usec);
+            if (static_cast<int32_t>(sec) < 0 || static_cast<int32_t>(usec) < 0) return Fail(cpu, e, ws2::kWsaeInval);
+            micros = uint64_t{sec} * 1000000 + usec;
         }
-        if (!sl[0].used && !sl[1].used && !sl[2].used) {
-            if (!tvp) return Fail(cpu, e, ws2::kWsaeInval); // nothing to wait for and no timeout
-        }
-        const int rc = ::select(maxfd + 1, sl[0].used ? &sl[0].host : nullptr, sl[1].used ? &sl[1].host : nullptr, sl[2].used ? &sl[2].host : nullptr, tvp ? &tv : nullptr);
-        if (rc < 0) return FailErrno(cpu, e);
-        for (int i = 0; i < 3; ++i) {
-            if (!sl[i].used) continue;
-            std::vector<uint64_t> ready;
-            for (uint64_t h : sl[i].handles) {
-                int fd;
-                if (st->Fd(h, fd) && FD_ISSET(fd, &sl[i].host)) ready.push_back(h);
+        if (!va[0] && !va[1] && !va[2] && !tvp) return Fail(cpu, e, ws2::kWsaeInval); // nothing to wait for and no timeout
+        // Which entry is ready: a hang-up or an error is readable and writable (a failed connect too: the guest reads
+        // SO_ERROR). A socket closed by another thread meanwhile ends the wait.
+        auto hit = [&](size_t i) {
+            const short r = p[entries[i].at].revents;
+            switch (entries[i].set) {
+                case 0: return (r & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
+                case 1: return (r & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) != 0;
+                default: return (r & (POLLPRI | POLLNVAL)) != 0;
             }
-            e.WriteU32(sl[i].va, static_cast<uint32_t>(ready.size()));
-            for (size_t k = 0; k < ready.size(); ++k) e.WriteU64(sl[i].va + 8 + k * 8, ready[k]);
+        };
+        const bool ready_now = WaitForHost(*st, e, [&] {
+            for (const Entry& x : entries) {
+                int fd;
+                if (!st->Fd(x.handle, fd) || fd != p[x.at].fd) { p[x.at] = pollfd{-1, 0, POLLNVAL}; return true; }
+            }
+            if (p.empty() || ::poll(p.data(), static_cast<nfds_t>(p.size()), 0) <= 0) return false;
+            for (size_t i = 0; i < entries.size(); ++i) if (hit(i)) return true;
+            return false;
+        }, !tvp, micros, "select");
+        for (const auto& pf : p) if (ready_now && pf.fd < 0) return Fail(cpu, e, ws2::kWsaeNotSock);
+        int rc = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (!va[i]) continue;
+            uint32_t n = 0;
+            for (size_t k = 0; k < entries.size(); ++k)
+                if (ready_now && entries[k].set == i && hit(k)) e.WriteU64(va[i] + 8 + 8 * static_cast<uint64_t>(n++), entries[k].handle);
+            e.WriteU32(va[i], n);
+            rc += static_cast<int>(n);
         }
         return Ok(cpu, e, rc);
     });
@@ -1270,8 +1348,10 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             if (ev & 0x400) he |= POLLPRI;
             p[i] = pollfd{fd, he, 0};
         }
-        const int rc = ::poll(p.data(), n, I32(e.Arg(2)));
-        if (rc < 0) return FailErrno(cpu, e);
+        const int32_t ms = I32(e.Arg(2));
+        const bool invalid = std::any_of(p.begin(), p.end(), [](const pollfd& f) { return f.fd < 0; });
+        WaitForHost(*st, e, [&] { return invalid || ::poll(p.data(), n, 0) > 0; }, ms < 0, ms < 0 ? 0 : uint64_t(ms) * 1000, "WSAPoll");
+        if (invalid) ::poll(p.data(), n, 0);
         for (uint32_t i = 0; i < n; ++i) {
             uint16_t rv = 0;
             if (p[i].fd < 0) rv = 4; // POLLNVAL
@@ -1319,7 +1399,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             hints.ai_protocol = h[3];
         }
         addrinfo* res = nullptr;
-        const int rc = ::getaddrinfo(node.empty() ? nullptr : node.c_str(), service.empty() ? nullptr : service.c_str(), &hints, &res);
+        const int rc = Lookup(*st, e, node, service, hints, &res);
         if (rc != 0) {
             const uint32_t w = EaiToWsa(rc);
             SetErr(e, w);
@@ -1365,7 +1445,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             hints.ai_protocol = h[3];
         }
         addrinfo* res = nullptr;
-        const int rc = ::getaddrinfo(node.empty() ? nullptr : node.c_str(), service.empty() ? nullptr : service.c_str(), &hints, &res);
+        const int rc = Lookup(*st, e, node, service, hints, &res);
         uint32_t status = 0;
         uint64_t list = 0;
         if (rc != 0) status = EaiToWsa(rc);
@@ -1463,7 +1543,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_flags = AI_CANONNAME;
         addrinfo* res = nullptr;
-        const int rc = ::getaddrinfo(name.c_str(), nullptr, &hints, &res);
+        const int rc = Lookup(*st, e, name, "", hints, &res);
         if (rc != 0) { SetErr(e, EaiToWsa(rc)); Ret(cpu, 0); return true; }
         std::vector<uint32_t> ips;
         for (addrinfo* a = res; a; a = a->ai_next)
