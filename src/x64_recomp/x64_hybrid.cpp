@@ -3481,6 +3481,8 @@ bool X64HybridExecutor::Pop64(uint64_t& out) {
     return true;
 }
 
+static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     const uint64_t off = T().cpu.rip - kTrampolineBase;
     const size_t idx = static_cast<size_t>(off / kTrampolineStride);
@@ -3559,7 +3561,17 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
                          static_cast<unsigned long long>(ret), static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RCX]),
                          static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RDX]));
     }
+    const uint64_t import_from = token_trace_ns_ ? HostNs() : 0;
     const bool ok = (*h)(T().cpu, *this);
+    if (token_trace_ns_) {
+        // Its last stretch: a shim that waited or called the guest passed scheduling points on the way.
+        const uint64_t ns = HostNs() - std::max(import_from, token_point_ns_);
+        if (ns > token_import_ns_) {
+            token_import_ns_ = ns;
+            token_import_ = idx;
+            token_import_ret_ = ret;
+        }
+    }
     static const uint64_t ret_trace_from = [] {
         const char* v = std::getenv("MACKY_X64_IMPORT_TRACE_FROM");
         return v && *v ? std::strtoull(v, nullptr, 0) : ~0ull;
@@ -4048,6 +4060,7 @@ X64ThreadMode X64ThreadModeFromEnv() {
 }
 
 X64HybridExecutor::X64HybridExecutor() : thread_mode_(X64ThreadModeFromEnv()) {
+    if (const char* e = std::getenv("MACKY_X64_TOKEN_TRACE")) token_trace_ns_ = std::max<uint64_t>(std::strtoull(e, nullptr, 10), 1) * 1000;
     auto m = std::make_unique<X64Thread>();
     m->owner = this;
     m->id = kGuestThreadId;
@@ -4096,7 +4109,19 @@ std::vector<X64Thread*> X64HybridExecutor::Threads() const {
 }
 
 constexpr useconds_t kHostWakeSliceUs = 500; // AddHostWakeSource: a tenth of the shortest audio period in use
-static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+void X64HybridExecutor::TokenPoint(X64Thread& t) {
+    const uint64_t now = HostNs();
+    if (token_point_ns_ && now - token_point_ns_ >= token_trace_ns_)
+        std::fprintf(stderr, "[token] %llu..%llu held %.1f ms by 0x%x (start 0x%llx), %llu steps; longest import %s!%s %.1f ms, returns to 0x%llx\n",
+                     static_cast<unsigned long long>(token_point_ns_ / 1000), static_cast<unsigned long long>(now / 1000),
+                     static_cast<double>(now - token_point_ns_) / 1e6, t.id, static_cast<unsigned long long>(t.start),
+                     static_cast<unsigned long long>(StepsExecuted() - token_point_steps_), token_import_ < trampolines_.size() ? trampolines_[token_import_].dll.c_str() : "-",
+                     token_import_ < trampolines_.size() ? trampolines_[token_import_].function.c_str() : "-", static_cast<double>(token_import_ns_) / 1e6,
+                     static_cast<unsigned long long>(token_import_ret_));
+    token_import_ = ~size_t{0};
+    token_import_ns_ = 0;
+}
+
 
 bool X64HybridExecutor::Scheduling(const X64Thread& t) const { return threads_.size() > 1 && (t.index != 0 || in_run_); }
 
@@ -4195,6 +4220,10 @@ void X64HybridExecutor::WaitForToken(X64Thread& t) {
         t.cv.wait(lock, [&] { return running_ == &t; });
         if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
     }
+    if (token_trace_ns_) {
+        token_point_ns_ = HostNs();
+        token_point_steps_ = StepsExecuted();
+    }
     t.steps_in = StepsExecuted();
     if (t.runnable_since_ns) t.token_wait_ns += HostNs() - t.runnable_since_ns;
     t.runnable_since_ns = 0;
@@ -4252,6 +4281,15 @@ void X64HybridExecutor::BoostCurrentThread() { T().boost_end = CurrentThreadStep
 uint64_t X64HybridExecutor::CurrentThreadTokenWaitNs() const { return T().token_wait_ns; }
 
 X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
+    if (!token_trace_ns_) return PickNextThread(cur, cur_runnable);
+    TokenPoint(cur);
+    X64Thread* next = PickNextThread(cur, cur_runnable);
+    token_point_ns_ = HostNs();
+    token_point_steps_ = StepsExecuted();
+    return next;
+}
+
+X64Thread* X64HybridExecutor::PickNextThread(X64Thread& cur, bool cur_runnable) {
     // kWallSync rule (1) at every switch: a sleeper wakes on real time even while another thread keeps the
     // virtual CPU busy below 100 steps/us; rule (3) holds back what a faster host ran ahead.
     if (WallSync()) SyncToWall();

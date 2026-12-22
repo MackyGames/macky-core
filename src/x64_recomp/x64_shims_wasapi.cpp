@@ -47,6 +47,7 @@ template <class T> void AddTo(std::atomic<T>& a, T v) { a.store(a.load(std::memo
 
 // Written by one device callback at a time in practice (one stream); relaxed read-modify-write is enough for statistics.
 struct Meter {
+    std::atomic<uint64_t> late_n{0}, late_ns[1024] = {}; // when the last underruns happened
     std::atomic<uint64_t> callbacks{0}, frames_out{0}, underruns{0}, missing{0}, samples{0};
     std::atomic<double> sum_sq{0};
     std::atomic<float> peak{0};
@@ -151,6 +152,9 @@ struct Pipe {
         if (n < want && w != 0) {
             AddTo<uint64_t>(meter->underruns, 1);
             AddTo<uint64_t>(meter->missing, want - n);
+            const uint64_t k = meter->late_n.load(std::memory_order_relaxed);
+            meter->late_ns[k % std::size(meter->late_ns)].store(NowNs(), std::memory_order_relaxed);
+            meter->late_n.store(k + 1, std::memory_order_release);
         }
         if (tap) tap->Push(out, size_t{want} * channels);
         due_ns.store(NowNs(), std::memory_order_relaxed);
@@ -963,6 +967,10 @@ private:
 
     // Token held: hands the callbacks' events to the guest and takes in device changes.
     void Poll() {
+        if (late_trace_) // MACKY_X64_TOKEN_TRACE
+            for (const uint64_t n = meter_->late_n.load(std::memory_order_acquire); late_shown_ < n; ++late_shown_)
+                std::fprintf(stderr, "[audio] underrun at %llu\n",
+                             static_cast<unsigned long long>(meter_->late_ns[late_shown_ % std::size(meter_->late_ns)].load(std::memory_order_relaxed) / 1000));
         if (any_due_->load(std::memory_order_relaxed) && any_due_->exchange(false, std::memory_order_acquire)) {
             for (auto& [va, c] : objs_) {
                 if (c->primary != IClient) continue;
@@ -1057,6 +1065,8 @@ private:
     host_audio::SpatialMode spatial_ = host_audio::SpatialMode::kAuto;
     std::shared_ptr<std::atomic<bool>> any_due_ = std::make_shared<std::atomic<bool>>(false);
     bool tapped_ = false;
+    const bool late_trace_ = std::getenv("MACKY_X64_TOKEN_TRACE") != nullptr;
+    uint64_t late_shown_ = 0;
     double stats_every_s_ = 0;
     uint64_t reported_ns_ = 0, first_ns_ = 0;
     uint64_t frames_in_ = 0, blocks_ = 0;

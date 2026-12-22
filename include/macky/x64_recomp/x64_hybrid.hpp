@@ -732,6 +732,7 @@ private:
     void FinishThread(X64Thread& t);
     bool Eligible(X64Thread& t);                     // token holder only: can t run now (may satisfy its wait)
     X64Thread* PickNext(X64Thread& cur, bool cur_runnable);
+    X64Thread* PickNextThread(X64Thread& cur, bool cur_runnable);
     void SwitchTo(X64Thread& cur, X64Thread& next);  // hands the token over, returns when cur has it again
     void WaitForToken(X64Thread& t);
     void ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal); // a secondary thread's stop ends the run
@@ -743,6 +744,12 @@ private:
     bool boost_turn_ = false;      // the last turn went to a boosted thread (BoostCurrentThread): the next one is round robin's
     size_t boost_interrupted_ = 0; // where round robin was before it
     void StopThreads();                              // Kill every secondary thread and join it
+    // MACKY_X64_TOKEN_TRACE=<us>: a [token] line for every stretch at least that long in which the token holder reached no
+    // scheduling point (nobody else could run), with its longest import. Same clock as the [audio] underrun lines.
+    void TokenPoint(X64Thread& t);
+    uint64_t token_trace_ns_ = 0, token_point_ns_ = 0, token_point_steps_ = 0, token_import_ns_ = 0;
+    size_t token_import_ = ~size_t{0}; // in trampolines_
+    uint64_t token_import_ret_ = 0;
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
     void UpdateQuantum();
     void PublishProgress(const X64Thread& t, uint64_t rip) {
