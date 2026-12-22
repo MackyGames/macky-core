@@ -6020,9 +6020,9 @@ void TestAomRetoldPrologue() {
                     (unsigned long long)ns.step_hooks, (unsigned long long)ns.call_hooks, (unsigned long long)ns.abandoned,
                     (unsigned long long)ns.interp_steps, (unsigned long long)ns.writable_enters,
                     (unsigned long long)ns.writable_mismatches, (unsigned long long)ns.own_writes);
-        std::printf("[x64_hybrid]   native windows: %llu translate hooks, %llu walks (uncached: watched page %llu, writable image page %llu), %llu flushes\n",
+        std::printf("[x64_hybrid]   native windows: %llu translate hooks, %llu walks (uncached: watched page %llu, writable image page %llu), %llu flushes, %llu byte checks after a hook\n",
                     (unsigned long long)ns.translates, (unsigned long long)ns.window_walks, (unsigned long long)ns.uncached_watch,
-                    (unsigned long long)ns.uncached_image, (unsigned long long)ns.window_flushes);
+                    (unsigned long long)ns.uncached_image, (unsigned long long)ns.window_flushes, (unsigned long long)ns.rehashes);
         if (const char* np = std::getenv("MACKY_X64_NATIVE_PROFILE"))
             ex.PrintNativeProfile(stdout, std::max<size_t>(40, std::strtoull(np, nullptr, 10)));
         // MACKY_X64_NATIVE_DISABLED=1 lists (up to 100) functions the entry check disabled; a comma list of VAs

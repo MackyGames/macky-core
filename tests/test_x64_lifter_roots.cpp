@@ -543,6 +543,27 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         assert(g.Call(kCallHook) == 7 && g.Call(kCallHook) == 7);
         assert(g.Stats().stale_exits == 0 && g.Stats().writable_enters == 2);
     }
+    { // A thread parked inside a writable-page function: another thread's hooks compare only their own functions' bytes.
+        Guest g(file, mod);
+        g.Protect(kRwx);
+        bool parked = false;
+        uint64_t before = 0;
+        g.ex.RegisterImport("RewriteCaller", [&](macky::X64CpuState& cpu, macky::X64HybridExecutor& e) {
+            cpu.gpr[macky::X64CpuState::RAX] = 0;
+            if (e.CurrentThread().index != 0) { // the worker never comes back
+                parked = true;
+                e.BlockCurrentThread([] { return false; }, true, 0, "parked");
+                return true;
+            }
+            assert(e.CreateGuestThread(kBase + kCallHook, 0, {}));
+            e.BlockCurrentThread([&] { return parked; }, true, 0, "worker");
+            assert(parked);
+            before = e.GetNativeStats().rehashes;
+            return true;
+        });
+        const auto r = g.ex.Run(kBase + kCallHook, 100000);
+        assert(r.reason == macky::X64StopReason::Returned && g.Stats().rehashes == before + 1);
+    }
     using E = macky::X64HybridExecutor;
     { // Memory windows live across entries and hooks: after the first pass over 32 MiB apart, no more region walks.
         Guest g(file, mod);

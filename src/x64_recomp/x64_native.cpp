@@ -95,8 +95,6 @@ struct X64HybridExecutor::NativeModule {
 // call hook, like any call out of a module, so each only knows its own functions (X64State::fn_ok is set at every entry).
 struct X64HybridExecutor::NativeModules {
     std::vector<std::shared_ptr<NativeModule>> mods; // stable addresses: a DLL can load with native frames below
-    std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
-    std::vector<const X64ModuleFunction*> running_fns;  // ... and what they were lifted from (hash re-checked after every hook)
     // Bumped when a verified function (one translated code may be running through a direct call) loses its
     // verification because its page became writable: native frames below a hook must not resume after that.
     uint64_t code_epoch = 0;
@@ -472,7 +470,8 @@ void X64HybridExecutor::NoteStaleNativeExit() { ++native_->stats.stale_exits; }
 
 bool X64HybridExecutor::NativeFramesStale(uint64_t epoch_before) const {
     if (native_->code_epoch != epoch_before) return true;
-    for (const X64ModuleFunction* fn : native_->running_fns) {
+    for (const X64ModuleFunction* fn : T().native_running) {
+        ++native_->stats.rehashes;
         const X64ModuleFunction& f = *fn;
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (!bytes || X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) != f.hash) return true;
@@ -546,16 +545,14 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     NativeResume(t);
     ++all.stats.enters;
     if (writable) {
-        all.running.emplace_back(f.begin, f.end);
-        all.running_fns.push_back(&f);
+        t.native_running.push_back(&f);
     }
     const uint8_t* const caller_ok = s.fn_ok; // the native frame below may be another module's
     s.fn_ok = m.state.data();
     const int code = f.code(&s);
     s.fn_ok = caller_ok;
     if (writable) {
-        all.running.pop_back();
-        all.running_fns.pop_back();
+        t.native_running.pop_back();
     }
     if (all.pending) {
         // Thrown under a hook (the guest CPU state is whatever the thrower left in cpu): every native frame has
@@ -693,9 +690,9 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
             we = std::min(we, hi);
         }
     }
-    if (write && !m.running.empty() && m.AnyWritable(va, end)) {
-        for (const auto& [b, e] : m.running) {
-            if (va < e && end > b) {
+    if (const auto& running = T().native_running; write && !running.empty() && m.AnyWritable(va, end)) {
+        for (const X64ModuleFunction* f : running) {
+            if (va < f->end && end > f->begin) {
                 ++m.stats.own_writes;
                 return nullptr;
             }

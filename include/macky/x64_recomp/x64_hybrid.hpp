@@ -649,6 +649,7 @@ public:
         uint64_t own_writes = 0;                 // writes into a running function's bytes, left to the interpreter
         uint64_t stale_exits = 0;                // hooks after which native frames were left (their code changed)
         uint64_t writable_mismatches = 0;        // entries into writable-page functions whose bytes did not match (not disabled)
+        uint64_t rehashes = 0;                   // byte checks of a running writable-page function after a hook
         uint64_t translates = 0;                 // accesses outside the 8 windows of the translated code (translate hook)
         uint64_t window_walks = 0;               // ... that the window cache did not have: region, guard and page walks
         uint64_t uncached_watch = 0;             // ... to a page of a write-watch region not written yet
@@ -986,6 +987,10 @@ struct X64Thread {
     std::condition_variable cv;
     std::thread host;
     std::unique_ptr<macky_x64::X64State> native; // translated code's state on this thread (x64_native.cpp)
+    // Functions its native frames run that were entered while their pages were writable: their bytes are compared again
+    // after every hook. Per thread: one parked in such a function costs the others nothing, and each checks its own
+    // when it resumes.
+    std::vector<const macky_x64::X64ModuleFunction*> native_running;
     uint64_t native_window_epoch = 0;            // WindowEpoch() its windows were taken under
 };
 
