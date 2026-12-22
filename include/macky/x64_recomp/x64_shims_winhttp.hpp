@@ -42,7 +42,7 @@ namespace winhttp {
 inline constexpr uint32_t kErrorBase = 12000;
 inline constexpr uint32_t kErrTimeout = 12002, kErrInternalError = 12004, kErrInvalidUrl = 12005,
                           kErrUnrecognizedScheme = 12006, kErrNameNotResolved = 12007, kErrInvalidOption = 12009,
-                          kErrIncorrectHandleType = 12018, kErrIncorrectHandleState = 12019,
+                          kErrOperationCancelled = 12017, kErrIncorrectHandleType = 12018, kErrIncorrectHandleState = 12019,
                           kErrCannotConnect = 12029, kErrConnectionError = 12030,
                           kErrSecureCertDateInvalid = 12037, kErrSecureCertCnInvalid = 12038,
                           kErrSecureInvalidCa = 12045, kErrCannotCallBeforeSend = 12101,

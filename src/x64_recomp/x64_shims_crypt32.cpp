@@ -1851,7 +1851,12 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
             if (n) exts = DerTlv(0x30, body);
         }
         Bytes der, priv;
-        if (!BuildSelfSigned(name, from, to, sig_oid, exts, 2048, der, priv)) {
+        struct Made { bool ok = false; Bytes der, priv; };
+        const auto made = std::make_shared<Made>(); // generating the key takes 100 to 300 ms
+        const bool done = e.RunOnHost([=] { made->ok = BuildSelfSigned(name, from, to, sig_oid, exts, 2048, made->der, made->priv); },
+                                      "CertCreateSelfSignCertificate");
+        if (done) { der = std::move(made->der); priv = std::move(made->priv); }
+        if (!done || !made->ok) {
             std::fprintf(stderr, "[crypt32] CertCreateSelfSignCertificate: key generation or signing failed\n");
             SetErr(e, 0x80090020u); // NTE_FAIL
             ret(cpu, 0);

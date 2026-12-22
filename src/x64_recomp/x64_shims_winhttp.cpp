@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -242,6 +243,8 @@ OSStatus TlsWrite(SSLConnectionRef conn, const void* data, size_t* len) {
 struct Conn {
     int fd = -1;
     SSLContextRef ssl = nullptr;
+    std::mutex fd_mu;                 // fd's changes against Abort, which another guest thread calls during a host operation
+    std::atomic<bool> aborted{false};
 
     ~Conn() { Close(); }
     Conn() = default;
@@ -250,7 +253,18 @@ struct Conn {
 
     void Close() {
         if (ssl) { SSLClose(ssl); CFRelease(ssl); ssl = nullptr; }
+        std::lock_guard<std::mutex> lk(fd_mu);
         if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+    void Open(int f) {
+        std::lock_guard<std::mutex> lk(fd_mu);
+        fd = f;
+    }
+    // Ends the blocking call in progress on it.
+    void Abort() {
+        std::lock_guard<std::mutex> lk(fd_mu);
+        aborted = true;
+        if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
     }
     bool Valid() const { return fd >= 0; }
 
@@ -377,11 +391,14 @@ struct Request : Obj {
     std::vector<uint8_t> body; size_t body_pos = 0; // decoded bytes ready for ReadData
     ChunkState chunk_state = ChunkState::kSizeLine;
     uint64_t chunk_remaining = 0;
+
+    // A call is in HostIo: the request belongs to its host thread, other guest threads run and may close the handle.
+    bool busy = false, close_pending = false;
 };
 
 struct State {
     std::mutex mu;
-    std::map<uint64_t, std::unique_ptr<Obj>> objs;
+    std::map<uint64_t, std::shared_ptr<Obj>> objs;
     uint64_t next_handle = 0x1000;
 
     uint64_t NewHandle() { uint64_t h = next_handle; next_handle += 4; return h; }
@@ -392,6 +409,10 @@ struct State {
     template <typename T> T* FindAs(uint64_t h, uint32_t type) {
         Obj* o = Find(h);
         return (o && o->type == type) ? static_cast<T*>(o) : nullptr;
+    }
+    template <typename T> std::shared_ptr<T> Share(uint64_t h, uint32_t type) {
+        auto it = objs.find(h);
+        return it != objs.end() && it->second->type == type ? std::static_pointer_cast<T>(it->second) : nullptr;
     }
 };
 
@@ -564,8 +585,8 @@ void Decode(Request& rq) {
     CompactRaw(rq);
 }
 
-// Ensures body has unconsumed bytes. Returns 1 data, 0 EOF, -1 error (err set).
-int FillBody(Request& rq, uint32_t& err) {
+// Ensures body has unconsumed bytes. Returns 1 data, 0 EOF, -1 error (err set), 2 when !receive and the socket has to be read.
+int FillBody(Request& rq, uint32_t& err, bool receive = true) {
     if (rq.body_pos) { rq.body.erase(rq.body.begin(), rq.body.begin() + rq.body_pos); rq.body_pos = 0; }
     if (!rq.body.empty()) return 1;
     if (rq.body_eof || rq.framing == Framing::kNone) return 0;
@@ -573,6 +594,7 @@ int FillBody(Request& rq, uint32_t& err) {
         Decode(rq);
         if (!rq.body.empty()) return 1;
         if (rq.body_eof) return 0;
+        if (!receive) return 2;
         const int n = RecvRaw(rq, err);
         if (n < 0) return -1;
         if (n == 0) {
@@ -581,6 +603,36 @@ int FillBody(Request& rq, uint32_t& err) {
             return 0;
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Network exchanges off the execution token
+// ------------------------------------------------------------------------------------------------------------------
+
+using RequestPtr = std::shared_ptr<Request>;
+
+// Runs one blocking exchange (a WinHTTP error, 0 ok) with RunOnHost: a server takes hundreds of ms to answer, and with the
+// token held the whole guest stopped for as long. `work` may only touch the request, which it keeps alive.
+uint32_t HostIo(E& e, const RequestPtr& rq, const char* what, std::function<uint32_t(Request&)> work) {
+    struct Busy { // the unwind of a killed thread ends the exchange too
+        RequestPtr rq;
+        bool finished = false;
+        explicit Busy(RequestPtr r) : rq(std::move(r)) { rq->busy = true; }
+        ~Busy() {
+            rq->busy = false;
+            if (!finished) rq->conn.Abort();
+        }
+    } busy(rq);
+    const auto err = std::make_shared<uint32_t>(0);
+    busy.finished = e.RunOnHost([rq, err, work = std::move(work)] { *err = work(*rq); }, what);
+    return !busy.finished || rq->close_pending ? kErrOperationCancelled : *err;
+}
+
+// The end of a call that used HostIo: a handle closed meanwhile gets its HANDLE_CLOSING now, after the call's own completion.
+bool FinishClose(E& e, const RequestPtr& rq) {
+    if (!rq->close_pending) return true;
+    rq->close_pending = false;
+    return NotifyClosing(e, rq);
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -594,36 +646,34 @@ std::string AddrText(const struct sockaddr_storage& ss) {
     return buf;
 }
 
-// Resolves (IPv4 first, then IPv6, as Wine) and connects with a bounded non-blocking connect + poll.
-uint32_t OpenConnection(Request& rq, Session& ses, Connect& cn, E& e) {
-    const bool secure = (rq.flags & kFlagSecure) != 0;
-    const uint16_t port = cn.port ? cn.port : (secure ? kDefaultHttpsPort : kDefaultHttpPort);
+struct Address { struct sockaddr_storage ss {}; std::string text; };
 
-    if (!NotifyWide(e, rq, kCallbackResolvingName, cn.server)) return kErrInternalError;
-
+// IPv4 first, then IPv6, as Wine.
+uint32_t Resolve(const std::string& server, uint16_t port, Address& out) {
     struct addrinfo hints {};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
-    int gai = ::getaddrinfo(cn.server.c_str(), nullptr, &hints, &res);
+    int gai = ::getaddrinfo(server.c_str(), nullptr, &hints, &res);
     if (gai != 0) {
         hints.ai_family = AF_INET6;
-        gai = ::getaddrinfo(cn.server.c_str(), nullptr, &hints, &res);
+        gai = ::getaddrinfo(server.c_str(), nullptr, &hints, &res);
     }
     if (gai != 0 || !res) return kErrNameNotResolved;
-
-    struct sockaddr_storage ss {};
+    struct sockaddr_storage& ss = out.ss;
     std::memcpy(&ss, res->ai_addr, std::min<size_t>(res->ai_addrlen, sizeof(ss)));
     if (ss.ss_family == AF_INET) reinterpret_cast<sockaddr_in*>(&ss)->sin_port = htons(port);
     else if (ss.ss_family == AF_INET6) reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = htons(port);
-    const std::string addr = AddrText(ss);
+    out.text = AddrText(ss);
     ::freeaddrinfo(res);
+    return 0;
+}
 
-    if (!NotifyWide(e, rq, kCallbackNameResolved, addr)) return kErrInternalError;
-    if (!NotifyWide(e, rq, kCallbackConnectingToServer, addr)) return kErrInternalError;
-
+// Bounded non-blocking connect + poll, then the TLS handshake.
+uint32_t Dial(Request& rq, const std::string& server, bool secure, const struct sockaddr_storage& ss) {
     const int fd = ::socket(ss.ss_family, SOCK_STREAM, 0);
     if (fd < 0) return kErrCannotConnect;
+    rq.conn.Open(fd);
     int flags = ::fcntl(fd, F_GETFL, 0);
     ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
@@ -631,8 +681,10 @@ uint32_t OpenConnection(Request& rq, Session& ses, Connect& cn, E& e) {
     if (rc < 0) {
         if (errno == EINPROGRESS) {
             struct pollfd pfd { fd, POLLOUT, 0 };
-            const int timeout = rq.connect_timeout ? static_cast<int>(rq.connect_timeout) : -1;
-            const int pr = ::poll(&pfd, 1, timeout);
+            const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            int pr = 0;
+            while (!rq.conn.aborted && (pr = ::poll(&pfd, 1, 50)) == 0) // shutdown() does not end a pending connect
+                if (rq.connect_timeout && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from >= rq.connect_timeout * 1000000ull) break;
             if (pr == 0) err = kErrTimeout;
             else if (pr < 0) err = kErrCannotConnect;
             else {
@@ -642,44 +694,77 @@ uint32_t OpenConnection(Request& rq, Session& ses, Connect& cn, E& e) {
             }
         } else err = kErrCannotConnect;
     }
-    if (err) { ::close(fd); return err; }
+    if (err) { rq.conn.Close(); return err; }
     ::fcntl(fd, F_SETFL, flags); // back to blocking
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    rq.conn.fd = fd;
     rq.conn.SetTimeouts(rq.send_timeout, rq.receive_response_timeout);
+    if (!secure) return 0;
 
-    if (secure) {
-        SSLContextRef ssl = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
-        if (!ssl) { rq.conn.Close(); return kErrInternalError; }
-        SSLSetIOFuncs(ssl, TlsRead, TlsWrite);
-        SSLSetConnection(ssl, reinterpret_cast<SSLConnectionRef>(static_cast<intptr_t>(fd)));
-        SSLSetPeerDomainName(ssl, cn.server.c_str(), cn.server.size());
-        SSLSetProtocolVersionMin(ssl, kTLSProtocol12);
-        SSLSetSessionOption(ssl, kSSLSessionOptionBreakOnServerAuth, true);
-        for (;;) {
-            const OSStatus st = SSLHandshake(ssl);
-            if (st == noErr) break;
-            if (st == errSSLServerAuthCompleted) {
-                if (!TrustOk(ssl, rq.security_flags)) {
-                    NotifyU32(e, rq, kCallbackSecureFailure, 0);
-                    SSLClose(ssl); CFRelease(ssl); rq.conn.Close();
-                    return kErrSecureFailure;
-                }
-                continue;
-            }
-            if (st == errSSLWouldBlock) { SSLClose(ssl); CFRelease(ssl); rq.conn.Close(); return kErrTimeout; }
+    SSLContextRef ssl = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
+    if (!ssl) { rq.conn.Close(); return kErrInternalError; }
+    rq.conn.ssl = ssl; // Close releases it
+    SSLSetIOFuncs(ssl, TlsRead, TlsWrite);
+    SSLSetConnection(ssl, reinterpret_cast<SSLConnectionRef>(static_cast<intptr_t>(fd)));
+    SSLSetPeerDomainName(ssl, server.c_str(), server.size());
+    SSLSetProtocolVersionMin(ssl, kTLSProtocol12);
+    SSLSetSessionOption(ssl, kSSLSessionOptionBreakOnServerAuth, true);
+    for (;;) {
+        const OSStatus st = SSLHandshake(ssl);
+        if (st == noErr) return 0;
+        if (st == errSSLServerAuthCompleted) {
+            if (TrustOk(ssl, rq.security_flags)) continue;
+            err = kErrSecureFailure;
+        } else if (st == errSSLWouldBlock) {
+            err = kErrTimeout;
+        } else {
             std::fprintf(stderr, "[x64 winhttp] TLS handshake with %s failed: OSStatus %d -> ERROR_WINHTTP_SECURE_CHANNEL_ERROR\n",
-                         cn.server.c_str(), static_cast<int>(st));
-            SSLClose(ssl); CFRelease(ssl); rq.conn.Close();
-            return kErrSecureChannelError;
+                         server.c_str(), static_cast<int>(st));
+            err = kErrSecureChannelError;
         }
-        rq.conn.ssl = ssl;
+        rq.conn.Close();
+        return err;
     }
+}
 
-    if (!NotifyWide(e, rq, kCallbackConnectedToServer, addr)) return kErrInternalError;
-    (void)ses;
+// Resolves and connects, each off the token, with the progress notifications in between on the guest thread.
+uint32_t OpenConnection(const RequestPtr& rp, Connect& cn, E& e) {
+    Request& rq = *rp;
+    const bool secure = (rq.flags & kFlagSecure) != 0;
+    const uint16_t port = cn.port ? cn.port : (secure ? kDefaultHttpsPort : kDefaultHttpPort);
+    const std::string server = cn.server;
+
+    if (!NotifyWide(e, rq, kCallbackResolvingName, server)) return kErrInternalError;
+    const auto addr = std::make_shared<Address>();
+    if (uint32_t err = HostIo(e, rp, "WinHTTP: resolving", [=](Request&) { return Resolve(server, port, *addr); })) return err;
+    if (!NotifyWide(e, rq, kCallbackNameResolved, addr->text)) return kErrInternalError;
+    if (!NotifyWide(e, rq, kCallbackConnectingToServer, addr->text)) return kErrInternalError;
+    if (uint32_t err = HostIo(e, rp, "WinHTTP: connecting", [=](Request& r) { return Dial(r, server, secure, addr->ss); })) {
+        if (err == kErrSecureFailure) NotifyU32(e, rq, kCallbackSecureFailure, 0);
+        return err;
+    }
+    if (!NotifyWide(e, rq, kCallbackConnectedToServer, addr->text)) return kErrInternalError;
     return 0;
+}
+
+int FillBodyOffToken(E& e, const RequestPtr& rq, uint32_t& err) {
+    const int have = FillBody(*rq, err, false);
+    if (have != 2) return have;
+    const auto got = std::make_shared<int>(-1);
+    err = HostIo(e, rq, "WinHTTP: receiving", [got](Request& r) {
+        uint32_t rerr = 0;
+        *got = FillBody(r, rerr);
+        return *got < 0 ? rerr : 0;
+    });
+    return err ? -1 : *got;
+}
+
+// Sends the bytes off the token (a WinHTTP error, 0 ok).
+uint32_t SendAll(E& e, const RequestPtr& rq, std::vector<uint8_t> data) {
+    return HostIo(e, rq, "WinHTTP: sending", [data = std::move(data)](Request& r) {
+        uint32_t err = 0;
+        return r.conn.Send(data.data(), data.size(), err) < 0 ? err : 0;
+    });
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -1005,7 +1090,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         if (access != kAccessTypeDefaultProxy && access != kAccessTypeNoProxy &&
             access != kAccessTypeNamedProxy && access != kAccessTypeAutomaticProxy)
             return FailHandle(cpu, e, kErrInvalidParameter);
-        auto ses = std::make_unique<Session>();
+        auto ses = std::make_shared<Session>();
         ses->type = kHandleTypeSession;
         ses->flags = flags;
         ses->agent = agent;
@@ -1028,7 +1113,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         if (po->type != kHandleTypeSession) return FailHandle(cpu, e, kErrIncorrectHandleType);
         if (server.empty()) return FailHandle(cpu, e, kErrInvalidParameter);
         Session& ses = static_cast<Session&>(*po);
-        auto cn = std::make_unique<Connect>();
+        auto cn = std::make_shared<Connect>();
         cn->type = kHandleTypeConnect;
         cn->parent = hs;
         cn->flags = ses.flags;
@@ -1062,7 +1147,7 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         if (verb.empty()) verb = "GET";
         if (version.empty()) version = "HTTP/1.1";
         std::string path = object.empty() ? "/" : (object[0] == '/' ? object : "/" + object);
-        auto rq = std::make_unique<Request>();
+        auto rq = std::make_shared<Request>();
         rq->type = kHandleTypeRequest;
         rq->parent = hc;
         rq->session_handle = cn.parent; rq->connect_handle = hc;
@@ -1109,19 +1194,20 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
 
     // ---- WinHttpSendRequest ----------------------------------------------------------------------------------------
     reg("WinHttpSendRequest", [st](R& cpu, E& e) {
-        Request* rq = st->FindAs<Request>(e.Arg(0), kHandleTypeRequest);
+        const RequestPtr rq = st->Share<Request>(e.Arg(0), kHandleTypeRequest);
         if (!rq) return Fail(cpu, e, st->Find(e.Arg(0)) ? kErrIncorrectHandleType : kErrInvalidHandle);
+        if (rq->busy) return Fail(cpu, e, kErrIncorrectHandleState);
         const uint64_t headers_va = e.Arg(1);
         uint32_t headers_len = static_cast<uint32_t>(e.Arg(2));
         const uint64_t optional_va = e.Arg(3);
         const uint32_t optional_len = static_cast<uint32_t>(e.Arg(4));
         const uint32_t total_len = static_cast<uint32_t>(e.Arg(5));
         const uint64_t context = e.Arg(6);
-        Obj* so = st->Find(rq->session_handle);
-        Obj* co = st->Find(rq->connect_handle);
+        const auto so = st->Share<Session>(rq->session_handle, kHandleTypeSession); // kept: other threads run meanwhile
+        const auto co = st->Share<Connect>(rq->connect_handle, kHandleTypeConnect);
         if (!so || !co) return Fail(cpu, e, kErrInvalidHandle);
-        Session& ses = static_cast<Session&>(*so);
-        Connect& cn = static_cast<Connect&>(*co);
+        Session& ses = *so;
+        Connect& cn = *co;
         const bool async = (ses.flags & kFlagAsync) != 0;
 
         rq->state = 0;
@@ -1137,18 +1223,17 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             if (uint32_t err = AddHeaderLines(rq->req_headers, text, kAddreqAdd | kAddreqReplace)) return Fail(cpu, e, err);
         }
 
-        uint32_t err = OpenConnection(*rq, ses, cn, e);
+        uint32_t err = OpenConnection(rq, cn, e);
         if (!err) {
             const std::string wire = BuildWireRequest(*rq);
             if (!Notify(e, *rq, kCallbackSendingRequest, nullptr, 0)) return false;
-            uint32_t serr = 0;
-            if (rq->conn.Send(wire.data(), wire.size(), serr) < 0) err = serr;
-            else if (optional_len && optional_va) {
-                std::vector<uint8_t> opt(optional_len);
-                e.ReadMem(optional_va, opt.data(), optional_len);
-                if (rq->conn.Send(opt.data(), opt.size(), serr) < 0) err = serr;
-                else rq->written = optional_len;
+            std::vector<uint8_t> out(wire.begin(), wire.end());
+            if (optional_len && optional_va) {
+                out.resize(wire.size() + optional_len);
+                e.ReadMem(optional_va, out.data() + wire.size(), optional_len);
             }
+            err = SendAll(e, rq, std::move(out));
+            if (!err && optional_va) rq->written = optional_len;
             if (!err) {
                 rq->state = 1;
                 const uint32_t sent = static_cast<uint32_t>(wire.size() + optional_len);
@@ -1159,14 +1244,16 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             if (!err) { if (!Complete(e, *rq, kCallbackSendrequestComplete, nullptr, 0)) return false; }
             else if (!NotifyRequestError(e, *rq, kApiSendRequest, err)) return false;
         }
+        if (!FinishClose(e, rq)) return false;
         if (err) return Fail(cpu, e, err);
         return Ok(cpu, e);
     });
 
     // ---- WinHttpWriteData ------------------------------------------------------------------------------------------
     reg("WinHttpWriteData", [st](R& cpu, E& e) {
-        Request* rq = st->FindAs<Request>(e.Arg(0), kHandleTypeRequest);
+        const RequestPtr rq = st->Share<Request>(e.Arg(0), kHandleTypeRequest);
         if (!rq) return Fail(cpu, e, st->Find(e.Arg(0)) ? kErrIncorrectHandleType : kErrInvalidHandle);
+        if (rq->busy) return Fail(cpu, e, kErrIncorrectHandleState);
         const uint64_t buf_va = e.Arg(1);
         const uint32_t to_write = static_cast<uint32_t>(e.Arg(2));
         const uint64_t written_va = e.Arg(3);
@@ -1175,10 +1262,10 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         if (rq->state < 1 || !rq->conn.Valid()) return Fail(cpu, e, kErrIncorrectHandleState);
         std::vector<uint8_t> buf(to_write);
         if (to_write && !e.ReadMem(buf_va, buf.data(), to_write)) return Fail(cpu, e, kErrInvalidParameter);
-        uint32_t err = 0;
-        const int n = rq->conn.Send(buf.data(), buf.size(), err);
-        if (n < 0) {
+        const uint32_t n = to_write;
+        if (const uint32_t err = SendAll(e, rq, std::move(buf))) {
             if (async) NotifyRequestError(e, *rq, kApiWriteData, err);
+            if (!FinishClose(e, rq)) return false;
             return Fail(cpu, e, err);
         }
         rq->written += static_cast<uint32_t>(n);
@@ -1189,13 +1276,14 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
 
     // ---- WinHttpReceiveResponse ------------------------------------------------------------------------------------
     reg("WinHttpReceiveResponse", [st](R& cpu, E& e) {
-        Request* rq = st->FindAs<Request>(e.Arg(0), kHandleTypeRequest);
+        const RequestPtr rq = st->Share<Request>(e.Arg(0), kHandleTypeRequest);
         if (!rq) return Fail(cpu, e, st->Find(e.Arg(0)) ? kErrIncorrectHandleType : kErrInvalidHandle);
-        Obj* so = st->Find(rq->session_handle);
-        Obj* co = st->Find(rq->connect_handle);
+        if (rq->busy) return Fail(cpu, e, kErrIncorrectHandleState);
+        const auto so = st->Share<Session>(rq->session_handle, kHandleTypeSession); // kept: other threads run meanwhile
+        const auto co = st->Share<Connect>(rq->connect_handle, kHandleTypeConnect);
         if (!so || !co) return Fail(cpu, e, kErrInvalidHandle);
-        Session& ses = static_cast<Session&>(*so);
-        Connect& cn = static_cast<Connect&>(*co);
+        Session& ses = *so;
+        Connect& cn = *co;
         const bool async = (ses.flags & kFlagAsync) != 0;
         if (rq->state != 1) return Fail(cpu, e, kErrIncorrectHandleState);
 
@@ -1203,9 +1291,9 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         for (;;) {
             if (!Notify(e, *rq, kCallbackReceivingResponse, nullptr, 0)) return false;
             rq->conn.SetTimeouts(rq->send_timeout, rq->receive_response_timeout);
-            uint32_t reply_len = 0;
-            err = ReadReply(*rq, reply_len);
-            if (!NotifyU32(e, *rq, kCallbackResponseReceived, reply_len)) return false;
+            const auto reply_len = std::make_shared<uint32_t>(0);
+            err = HostIo(e, rq, "WinHTTP: waiting for the response", [reply_len](Request& r) { return ReadReply(r, *reply_len); });
+            if (!NotifyU32(e, *rq, kCallbackResponseReceived, err ? 0 : *reply_len)) return false;
             if (err) break;
             rq->conn.SetTimeouts(rq->send_timeout, rq->receive_timeout);
 
@@ -1257,16 +1345,16 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             rq->conn.Close(); // no pooling: every hop gets a fresh socket (same host included)
             rq->state = 0;
             // Re-send to the new target, then loop to read its response.
-            if (uint32_t oerr = OpenConnection(*rq, ses, cn, e)) { err = oerr; break; }
+            if (uint32_t oerr = OpenConnection(rq, cn, e)) { err = oerr; break; }
             const std::string wire = BuildWireRequest(*rq);
-            uint32_t serr = 0;
-            if (rq->conn.Send(wire.data(), wire.size(), serr) < 0) { err = serr; break; }
+            if ((err = SendAll(e, rq, std::vector<uint8_t>(wire.begin(), wire.end())))) break;
             rq->state = 1;
         }
         if (async) {
             if (!err) { if (!Complete(e, *rq, kCallbackHeadersAvailable, nullptr, 0)) return false; }
             else if (!NotifyRequestError(e, *rq, kApiReceiveResponse, err)) return false;
         }
+        if (!FinishClose(e, rq)) return false;
         if (err) return Fail(cpu, e, err);
         return Ok(cpu, e);
     });
@@ -1357,8 +1445,9 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
 
     // ---- WinHttpQueryDataAvailable ---------------------------------------------------------------------------------
     reg("WinHttpQueryDataAvailable", [st](R& cpu, E& e) {
-        Request* rq = st->FindAs<Request>(e.Arg(0), kHandleTypeRequest);
+        const RequestPtr rq = st->Share<Request>(e.Arg(0), kHandleTypeRequest);
         if (!rq) return Fail(cpu, e, st->Find(e.Arg(0)) ? kErrIncorrectHandleType : kErrInvalidHandle);
+        if (rq->busy) return Fail(cpu, e, kErrIncorrectHandleState);
         const uint64_t avail_va = e.Arg(1);
         Obj* so = st->Find(rq->session_handle);
         const bool async = so && (so->flags & kFlagAsync);
@@ -1366,9 +1455,10 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         uint32_t count = 0, err = 0;
         if (rq->body_pos < rq->body.size()) count = static_cast<uint32_t>(rq->body.size() - rq->body_pos);
         else if (!rq->body_eof && rq->framing != Framing::kNone) {
-            const int r = FillBody(*rq, err);
+            const int r = FillBodyOffToken(e, rq, err);
             if (r < 0) {
                 if (async) NotifyRequestError(e, *rq, kApiQueryDataAvailable, err);
+                if (!FinishClose(e, rq)) return false;
                 return Fail(cpu, e, err);
             }
             count = static_cast<uint32_t>(rq->body.size() - rq->body_pos);
@@ -1380,8 +1470,9 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
 
     // ---- WinHttpReadData -------------------------------------------------------------------------------------------
     reg("WinHttpReadData", [st](R& cpu, E& e) {
-        Request* rq = st->FindAs<Request>(e.Arg(0), kHandleTypeRequest);
+        const RequestPtr rq = st->Share<Request>(e.Arg(0), kHandleTypeRequest);
         if (!rq) return Fail(cpu, e, st->Find(e.Arg(0)) ? kErrIncorrectHandleType : kErrInvalidHandle);
+        if (rq->busy) return Fail(cpu, e, kErrIncorrectHandleState);
         const uint64_t buf_va = e.Arg(1);
         const uint32_t to_read = static_cast<uint32_t>(e.Arg(2));
         const uint64_t read_va = e.Arg(3);
@@ -1392,9 +1483,10 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         while (total < to_read) {
             if (rq->body_pos >= rq->body.size()) {
                 if (rq->body_eof) break;
-                const int r = FillBody(*rq, err);
+                const int r = FillBodyOffToken(e, rq, err);
                 if (r < 0) {
                     if (async) NotifyRequestError(e, *rq, kApiReadData, err);
+                    if (!FinishClose(e, rq)) return false;
                     return Fail(cpu, e, err);
                 }
                 if (r == 0) break;
@@ -1630,6 +1722,22 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
         // Out of the table first: the callback may close the parent, which drops every child still listed.
         std::shared_ptr<Obj> o = std::move(it->second);
         st->objs.erase(it);
+        // A request another thread is using: its exchange ends with ERROR_WINHTTP_OPERATION_CANCELLED, and that call delivers
+        // HANDLE_CLOSING once it has reported so.
+        const auto cancel = [](Obj& x) {
+            if (x.type != kHandleTypeRequest) return false;
+            Request& r = static_cast<Request&>(x);
+            if (!r.busy) return false;
+            r.close_pending = true;
+            r.conn.Abort();
+            return true;
+        };
+        const auto drop = [&](uint64_t hh) {
+            auto d = st->objs.find(hh);
+            if (d == st->objs.end()) return;
+            cancel(*d->second);
+            st->objs.erase(d);
+        };
         // Close descendants first (a session closes its connects and their requests).
         std::vector<uint64_t> doomed;
         for (auto& [hh, obj] : st->objs) {
@@ -1640,10 +1748,11 @@ void RegisterX64WinHttpShims(X64HybridExecutor& ex) {
             if (!d) continue;
             std::vector<uint64_t> grand;
             for (auto& [hh, obj] : st->objs) if (obj->parent == dh) grand.push_back(hh);
-            for (uint64_t gh : grand) st->objs.erase(gh);
-            st->objs.erase(dh);
+            for (uint64_t gh : grand) drop(gh);
+            drop(dh);
         }
         // CLOSE_COMPLETE is not sent here: it belongs to WinHttpWebSocketClose.
+        if (cancel(*o)) return Ok(cpu, e);
         if (!NotifyClosing(e, std::move(o))) return false;
         return Ok(cpu, e);
     });

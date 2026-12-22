@@ -452,6 +452,11 @@ public:
     // slices and re-checks the waits, up to the wait's real duration, instead of jumping the clock or reporting a deadlock.
     // Token held; set at registration time.
     void AddHostWakeSource(std::function<bool(uint32_t tid)> wakeable) { host_wake_.push_back(std::move(wakeable)); }
+    // Long host work that touches no guest-visible state (a network exchange, generating a key): `work` runs on a host thread
+    // while the current guest thread waits without the execution token, so the others, the audio mixer among them, keep running.
+    // It must own what it uses (shared_ptr captures): when the thread is killed meanwhile, it is left to finish alone. Guest
+    // memory, CallGuest and shim state belong before or after it. True: done, with the I/O boost. False: the run is stopping.
+    bool RunOnHost(std::function<void()> work, const std::string& what);
     // Token accounting of the calling guest thread: instructions it ran and host time it spent waiting for its turn.
     uint64_t CurrentThreadSteps() const;
     uint64_t CurrentThreadTokenWaitNs() const;
@@ -739,6 +744,7 @@ private:
     void QuantumYield(X64Thread& cur);
     bool HostWakeable(const X64Thread& t) const;
     std::vector<std::function<bool(uint32_t)>> host_wake_;
+    int host_calls_ = 0; // threads in RunOnHost
     uint64_t critical_quanta_ = 0; // turns in a row that THREAD_PRIORITY_TIME_CRITICAL threads took from the others
     size_t interrupted_ = 0;       // the thread whose turn they took: round robin goes on after it
     bool boost_turn_ = false;      // the last turn went to a boosted thread (BoostCurrentThread): the next one is round robin's
@@ -934,6 +940,7 @@ struct X64Thread {
     enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
     uint32_t suspend_count = 0;
     int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
+    bool host_call = false;           // in RunOnHost
     uint64_t boost_end = 0;           // BoostCurrentThread: the value of its own step count where the boost ends
     uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
     std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)

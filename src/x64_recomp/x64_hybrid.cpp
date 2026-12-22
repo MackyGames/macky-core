@@ -4266,6 +4266,7 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
 }
 
 bool X64HybridExecutor::HostWakeable(const X64Thread& t) const {
+    if (t.host_call) return true;
     for (const auto& f : host_wake_)
         if (f(t.id)) return true;
     return false;
@@ -4336,7 +4337,7 @@ X64Thread* X64HybridExecutor::PickNextThread(X64Thread& cur, bool cur_runnable) 
     }
     // A thread waiting for a host event (AddHostWakeSource): real time decides, not a jump of the clock. An infinite wait
     // sleeps until the event; a timed one, at most its own duration, then the clock jumps as below.
-    if (!host_wake_.empty() && !WallSync()) {
+    if ((!host_wake_.empty() || host_calls_) && !WallSync()) {
         bool host = false;
         if (best) host = HostWakeable(*best);
         else
@@ -4390,7 +4391,7 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     // waiter would sit the lead out on top of what it asked.
     if (WallSync()) HoldLeadToWall(WallVirtualMicros());
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
-        if (!WallSync() && !host_wake_.empty() && HostWakeable(t)) {
+        if (!WallSync() && HostWakeable(t)) {
             const uint64_t from = HostNs();
             while (!StopRequested() && (infinite || HostNs() - from < micros * 1000)) {
                 usleep(kHostWakeSliceUs);
@@ -4448,6 +4449,28 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     }
     t.wait_ready = nullptr;
     return t.wait_result;
+}
+
+bool X64HybridExecutor::RunOnHost(std::function<void()> work, const std::string& what) {
+    X64Thread& t = T();
+    const auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread([work = std::move(work), done] {
+        work();
+        done->store(true, std::memory_order_release);
+    }).detach();
+    struct Mark { // also on the unwind of a killed thread (with the token)
+        X64Thread& t;
+        int& calls;
+        Mark(X64Thread& th, int& n) : t(th), calls(n) { t.host_call = true; ++calls; }
+        ~Mark() { t.host_call = false; --calls; }
+    } mark(t, host_calls_);
+    const auto ready = [done] { return done->load(std::memory_order_acquire); };
+    // In slices of the guest's clock: the host ends the wait, so it must never count as a deadlock of the guest.
+    while (!ready() && !StopRequested())
+        if (BlockCurrentThread(ready, false, 100000, what) == WaitResult::Ready) break;
+    if (!ready()) return false;
+    BoostCurrentThread();
+    return true;
 }
 
 bool X64HybridExecutor::YieldCurrentThread() {

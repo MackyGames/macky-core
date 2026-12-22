@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -169,6 +170,9 @@ struct Server {
         } else if (path == "/chunked") {
             SendAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
                         "9\r\nchunk one\r\n9\r\nchunk two\r\n0\r\n\r\n");
+        } else if (path == "/slow") {
+            ::usleep(400000);
+            SendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow");
         } else if (path == "/redirect") {
             SendAll(fd, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + std::to_string(port) +
                             "/hello\r\nContent-Length: 0\r\n\r\n");
@@ -808,6 +812,66 @@ void TestStatusCallback(Guest& g, uint16_t port) {
     }
 }
 
+// Waiting for the server does not hold the execution token: another guest thread keeps its turns (AoM's audio mixer lost
+// 340 to 540 ms per exchange), and it can close the handle, which ends the call with ERROR_WINHTTP_OPERATION_CANCELLED.
+void TestWaitsOffToken(Guest& g, uint16_t port) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from) { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from).count(); };
+    std::vector<uint32_t> seen;
+    const uint64_t cb = g.Fn("SlowCallback", [&](E& e) { seen.push_back(static_cast<uint32_t>(e.Arg(2))); });
+    const uint64_t ses = OpenSession(g, wh::kFlagAsync);
+    assert(g.C("WinHttpSetStatusCallback", {ses, cb, wh::kCallbackAllNotifications}) == 0);
+    const uint64_t cn = OpenConnect(g, ses, port);
+    const uint64_t close = g.ex->AddImportTrampoline("winhttp.dll", "WinHttpCloseHandle");
+    const uint64_t receive = g.ex->AddImportTrampoline("winhttp.dll", "WinHttpReceiveResponse");
+    int rounds = 0;
+    const uint64_t body = g.Fn("OffTokenMain", [&](E&) { // the main thread gives turns away only inside Run
+    for (const bool cancel : {false, true}) {
+        const uint64_t rq = OpenRequest(g, cn, u"GET", u"/slow");
+        assert(g.C("WinHttpSendRequest", {rq, 0, 0, 0, 0, 0, 0}) == 1);
+        bool waiting = true, ended = false;
+        int turns = 0;
+        const auto from = Clock::now();
+        const uint64_t other = g.Fn("Other", [&](E& e) {
+            while (waiting) {
+                e.BlockCurrentThread([] { return false; }, false, 1000, "test");
+                ::usleep(1000);
+                ++turns;
+                if (cancel && turns == 50) {
+                    assert(e.CallGuest(receive, {rq, 0}) == 0 && g.LastError() == wh::kErrIncorrectHandleState); // in use
+                    assert(e.CallGuest(close, {rq}) == 1);
+                    assert(!Contains(seen, wh::kCallbackHandleClosing)); // the call in progress reports first
+                }
+            }
+            ended = true;
+        });
+        assert(g.ex->CreateGuestThread(other, 0, {}));
+        seen.clear();
+        const uint64_t ok = g.C("WinHttpReceiveResponse", {rq, 0});
+        const auto took = ms(from);
+        waiting = false;
+        assert(turns >= 50);
+        if (cancel) {
+            assert(ok == 0 && g.LastError() == wh::kErrOperationCancelled && took < 350);
+            assert(HasInOrder(seen, {wh::kCallbackRequestError, wh::kCallbackHandleClosing}));
+            assert(std::count(seen.begin(), seen.end(), wh::kCallbackHandleClosing) == 1);
+            assert(g.C("WinHttpCloseHandle", {rq}) == 0 && g.LastError() == wh::kErrInvalidHandle);
+        } else {
+            std::string text;
+            assert(ok == 1 && took >= 350);
+            ReadAll(g, rq, &text);
+            assert(text == "slow" && g.C("WinHttpCloseHandle", {rq}) == 1);
+        }
+        g.ex->BlockCurrentThread([&] { return ended; }, false, 1000000, "test"); // its captures end here
+        assert(ended);
+        ++rounds;
+    }
+    });
+    assert(g.ex->Run(body, 1000000000).reason == X64StopReason::Returned && rounds == 2);
+    assert(g.C("WinHttpCloseHandle", {ses}) == 1);
+    ::usleep(400000); // the server's sleep over the cancelled request
+}
+
 void TestProxy(Guest& g, uint16_t port) {
     // WinHttpGetIEProxyConfigForCurrentUser: the Mac has no IE proxy; the struct comes back zeroed (no proxy)
     g.Fill(kIe, wh::kIeProxyConfigSize, 0xAA);
@@ -1013,6 +1077,7 @@ int main() {
         TestFraming(g, srv, srv.port);
         TestOptionsAndTimeouts(g, srv.port);
         TestStatusCallback(g, srv.port);
+        TestWaitsOffToken(g, srv.port);
         TestProxy(g, srv.port);
         TestCrackUrl(g);
         TestCreateUrl(g);
