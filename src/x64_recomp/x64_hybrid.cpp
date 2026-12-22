@@ -96,12 +96,14 @@ bool X64GuestMemory::Unmap(uint64_t base) {
     if (it == segs_.end()) return false;
     segs_.erase(it);
     last_ = 0;
+    ++epoch_;
     return true;
 }
 
 void X64GuestMemory::Clear() {
     segs_.clear();
     last_ = 0;
+    ++epoch_;
 }
 
 const X64GuestMemory::Segment* X64GuestMemory::Find(uint64_t va, size_t size) const {
@@ -2776,6 +2778,8 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     heap_class_.clear();
     vregions_.clear();
     has_write_watch_ = false;
+    ww_low_ = ~0ull;
+    ww_high_ = 0;
     ww_dirty_.clear();
     varena_mapped_ = false;
     image_sections_.clear();
@@ -3904,7 +3908,7 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
             stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
         }
     }
-    NativeResume(s, cpu);
+    NativeResume(th);
     return code;
 }
 
@@ -3954,7 +3958,7 @@ void X64HybridExecutor::SetQuietSyscall(const std::string& nt_name) {
 void X64HybridExecutor::UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect) {
     for (uint64_t p = first & ~(kPageSize - 1); p < last; p += kPageSize) {
         if (protect & kPageGuard) {
-            guard_pages_.insert(p);
+            if (guard_pages_.insert(p).second) ++window_epoch_;
             continue;
         }
         if (guard_pages_.erase(p) == 0) continue;
@@ -4916,7 +4920,12 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
         r.size = len;
         r.allocation_protect = protect;
         r.write_watch = (type & kMemWriteWatch) != 0;
-        if (r.write_watch) has_write_watch_ = true;
+        if (r.write_watch) {
+            has_write_watch_ = true;
+            ww_low_ = std::min(ww_low_, base);
+            ww_high_ = std::max(ww_high_, base + len);
+            ++window_epoch_;
+        }
         const size_t pages = static_cast<size_t>(len / kPageSize);
         r.page_state.assign(pages, commit ? kMemCommit : kMemReserve);
         r.page_protect.assign(pages, commit ? protect : 0);
@@ -4960,9 +4969,15 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
             ww_dirty_.erase(ww_dirty_.lower_bound(it->first), ww_dirty_.lower_bound(it->first + r.size));
             vregions_.erase(it);
             has_write_watch_ = false;
+            ww_low_ = ~0ull;
+            ww_high_ = 0;
             for (const auto& kv : vregions_) {
-                if (kv.second.write_watch) { has_write_watch_ = true; break; }
+                if (!kv.second.write_watch) continue;
+                has_write_watch_ = true;
+                ww_low_ = std::min(ww_low_, kv.first);
+                ww_high_ = std::max(ww_high_, kv.first + kv.second.size);
             }
+            ++window_epoch_; // its dirty pages were cached as plain memory
         } else {
             vregions_.erase(it);
         }
@@ -4985,7 +5000,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
 }
 
 void X64HybridExecutor::MarkWriteWatch(uint64_t va, size_t size) {
-    if (size == 0) return;
+    if (size == 0 || va >= ww_high_ || va < ww_low_) return;
     auto it = vregions_.upper_bound(va);
     if (it == vregions_.begin()) return;
     --it;
@@ -5004,6 +5019,7 @@ bool X64HybridExecutor::IsWriteWatchRange(uint64_t addr, uint64_t size) const {
 
 void X64HybridExecutor::ResetWriteWatch(uint64_t addr, uint64_t size) {
     ww_dirty_.erase(ww_dirty_.lower_bound(addr & ~(kPageSize - 1)), ww_dirty_.lower_bound(addr + size));
+    ++window_epoch_; // the next write of each page must be recorded again
 }
 
 std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t size, size_t max_entries, bool reset) {
@@ -5012,7 +5028,10 @@ std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t s
     auto last = ww_dirty_.lower_bound(addr + size);
     auto it = first;
     for (; it != last && out.size() < max_entries; ++it) out.push_back(*it);
-    if (reset) ww_dirty_.erase(first, it);
+    if (reset && !out.empty()) {
+        ww_dirty_.erase(first, it);
+        ++window_epoch_;
+    }
     return out;
 }
 

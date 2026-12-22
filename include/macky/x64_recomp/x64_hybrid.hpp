@@ -138,6 +138,9 @@ public:
     // The segment holding va: its base, size and host bytes (native modules cache it as a window).
     bool SegmentOf(uint64_t va, uint64_t& base, uint64_t& size, uint8_t*& host);
     const uint8_t* Translate(uint64_t va, size_t size = 1) const;
+    // Grows when a segment goes away: a host pointer or window taken before is no longer good. (A new one does not
+    // move the others.)
+    uint64_t Epoch() const { return epoch_; }
     // Name of the segment holding va ("" when unmapped): diagnostics.
     std::string SegmentName(uint64_t va) const;
 
@@ -155,6 +158,7 @@ private:
 
     std::vector<Segment> segs_;
     mutable size_t last_ = 0;
+    uint64_t epoch_ = 0;
 };
 
 /**
@@ -645,6 +649,11 @@ public:
         uint64_t own_writes = 0;                 // writes into a running function's bytes, left to the interpreter
         uint64_t stale_exits = 0;                // hooks after which native frames were left (their code changed)
         uint64_t writable_mismatches = 0;        // entries into writable-page functions whose bytes did not match (not disabled)
+        uint64_t translates = 0;                 // accesses outside the 8 windows of the translated code (translate hook)
+        uint64_t window_walks = 0;               // ... that the window cache did not have: region, guard and page walks
+        uint64_t uncached_watch = 0;             // ... to a page of a write-watch region not written yet
+        uint64_t uncached_image = 0;             // ... to a writable image page
+        uint64_t window_flushes = 0;             // times every window was dropped (a memory change that restricts access)
     };
     NativeStats GetNativeStats() const;
     // MACKY_X64_NATIVE_PROFILE=1 (read at LoadNativeModule): counts step-hook and interpreted rips; prints the
@@ -708,7 +717,12 @@ private:
     void NativeFlush(macky_x64::X64State& s);
     void NoteNativeStep(uint64_t rip);
     void NoteInterpStep(uint64_t rip);
-    void NativeResume(macky_x64::X64State& s, const X64CpuState& cpu); // cpu -> s, fresh windows and budget
+    void NativeResume(X64Thread& t); // t.cpu -> its X64State, fresh budget; drops the windows if memory changed
+    // A window of translated code (and the cache behind it, x64_native.cpp) stays good across hooks and thread
+    // switches until this value changes: a segment unmapped, a new guard page or write-watch region, watched pages
+    // made clean again, an image page made writable, a new module.
+    uint64_t WindowEpoch() const { return mem_.Epoch() + window_epoch_; }
+    uint64_t window_epoch_ = 1;
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
     void WriteProcessParameters();
@@ -888,6 +902,7 @@ private:
     };
     std::map<uint64_t, VRegion> vregions_;
     bool has_write_watch_ = false;          // any live write-watch region (the writers' fast path)
+    uint64_t ww_low_ = ~0ull, ww_high_ = 0; // span of the live write-watch regions (a write outside needs no lookup)
     std::set<uint64_t> ww_dirty_;           // dirty 4 KiB page bases of write-watch regions
     void MarkWriteWatch(uint64_t va, size_t size); // records the pages of a guest write inside a watched region
     bool varena_mapped_ = false;
@@ -971,6 +986,7 @@ struct X64Thread {
     std::condition_variable cv;
     std::thread host;
     std::unique_ptr<macky_x64::X64State> native; // translated code's state on this thread (x64_native.cpp)
+    uint64_t native_window_epoch = 0;            // WindowEpoch() its windows were taken under
 };
 
 } // namespace macky

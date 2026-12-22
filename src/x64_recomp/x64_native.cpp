@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -21,6 +22,7 @@ namespace macky {
 using macky_x64::X64ModuleEntry;
 using macky_x64::X64ModuleFunction;
 using macky_x64::X64State;
+using macky_x64::X64Window;
 
 struct X64HybridExecutor::NativeModule {
     void* handle = nullptr;
@@ -103,6 +105,11 @@ struct X64HybridExecutor::NativeModules {
     // So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
     std::exception_ptr pending;
     NativeStats stats;
+    // Direct-mapped cache of the windows NativeTranslate built, by MiB of guest address and shared by every thread. The
+    // code's own 8 windows cover few of the MiB a frame touches, and building one walks the region and guard trees.
+    std::array<X64Window, 4096> windows{};
+    uint64_t window_epoch = 0;
+    static size_t WindowSlot(uint64_t va) { return static_cast<size_t>((va >> 20) ^ (va >> 32)) & 4095; }
     bool profile = false;
     uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
     std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
@@ -262,6 +269,7 @@ bool X64HybridExecutor::AttachNativeModule(std::shared_ptr<NativeModule> m, uint
     auto& mods = native_->mods; // loaded again: the new one counts
     mods.erase(std::remove_if(mods.begin(), mods.end(), [&](const auto& old) { return old->base == m->base; }), mods.end());
     mods.push_back(std::move(m));
+    ++window_epoch_;
     return true;
 }
 
@@ -472,15 +480,20 @@ bool X64HybridExecutor::NativeFramesStale(uint64_t epoch_before) const {
     return false;
 }
 
-void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
+void X64HybridExecutor::NativeResume(X64Thread& t) {
+    X64State& s = *t.native;
+    const X64CpuState& cpu = t.cpu;
     s.ymm = const_cast<uint8_t*>(&cpu.ymm[0][0]);
     for (int i = 0; i < 16; ++i) s.gpr[i] = cpu.gpr[i];
     s.rflags = cpu.rflags;
     s.rip = cpu.rip;
     s.gs_base = cpu.gs_base;
     s.fs_base = cpu.fs_base;
-    for (auto& w : s.win) w = macky_x64::X64Window{0, 0, nullptr};
-    s.win_next = 0;
+    if (const uint64_t epoch = WindowEpoch(); t.native_window_epoch != epoch) {
+        for (auto& w : s.win) w = X64Window{0, 0, nullptr};
+        s.win_next = 0;
+        t.native_window_epoch = epoch;
+    }
     s.icount = 0;
     // Exactly where RunLoop has work to do: the KUSER_SHARED_DATA refresh, the end of the quantum, the step
     // limit. Translated blocks check it before running, so every one of those happens at the same step as
@@ -530,7 +543,7 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     }
     X64State& s = NativeState(t);
     s.host_stack_guard = HostStackGuard(); // Run may be called from another host thread
-    NativeResume(s, cpu);
+    NativeResume(t);
     ++all.stats.enters;
     if (writable) {
         all.running.emplace_back(f.begin, f.end);
@@ -575,7 +588,7 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     RunLoop(return_rip, r, frame_rsp);
     const bool abandoned = nested_abandoned_;
     nested_abandoned_ = saved;
-    NativeResume(s, cpu);
+    NativeResume(t);
     if (r.reason == X64StopReason::Returned) {
         if (!NativeFramesStale(epoch)) return 0;
         // The callee rewrote (or unprotected) code a native frame below is running: leave every native frame and
@@ -592,63 +605,106 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
 }
 
 uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size, bool write) {
+    NativeModules& m = *native_;
+    ++m.stats.translates;
+    if (const uint64_t epoch = WindowEpoch(); m.window_epoch != epoch) {
+        m.windows.fill(X64Window{0, 0, nullptr});
+        m.window_epoch = epoch;
+        ++m.stats.window_flushes;
+    }
+    X64Window& slot = m.windows[NativeModules::WindowSlot(va)];
+    if (const uint64_t off = va - slot.base; off < slot.size && size <= slot.size - off) {
+        s.win[s.win_next++ & 7] = slot;
+        return slot.host + off;
+    }
+    ++m.stats.window_walks;
     uint64_t sb = 0, ssz = 0;
     uint8_t* host = nullptr;
     if (!mem_.SegmentOf(va, sb, ssz, host)) return nullptr;
-    if (va + size < va || va + size > sb + ssz) return nullptr;
+    const uint64_t end = va + size;
+    if (end < va || end > sb + ssz) return nullptr;
+    const uint64_t first_page = va & ~(kPageSize - 1), last_page = (end - 1) & ~(kPageSize - 1);
     if (!guard_pages_.empty()) {
-        for (uint64_t p = va & ~(kPageSize - 1); p < va + size; p += kPageSize) {
+        for (uint64_t p = first_page; p <= last_page; p += kPageSize) {
             if (guard_pages_.count(p)) return nullptr; // the interpreter raises STATUS_GUARD_PAGE_VIOLATION
         }
     }
+    // The window: the part of va's MiB, inside its segment, that translated code may read and write on its own. A guard
+    // page, a watched page not written yet and a writable image page stay out: it ends at the nearest one on each side.
     uint64_t wb = std::max(sb, va & ~(kWindow - 1));
     uint64_t we = std::min(sb + ssz, (va & ~(kWindow - 1)) + kWindow);
     bool cache = true;
     if (has_write_watch_) {
-        // Native stores through a cached window would skip the dirty-page record: no window over a watched
-        // region, and every write that reaches here is recorded.
-        if (write) MarkWriteWatch(va, static_cast<size_t>(size));
-        // Regions do not overlap and are keyed by base: only the one starting at or before wb and those
-        // starting inside [wb, we) can meet the window.
-        auto it = vregions_.upper_bound(wb);
-        if (it != vregions_.begin()) --it;
-        for (; it != vregions_.end() && it->first < we; ++it) {
-            if (it->second.write_watch && wb < it->first + it->second.size) { cache = false; break; }
+        if (write) MarkWriteWatch(va, static_cast<size_t>(size)); // from here on its pages are dirty: plain memory
+        if (wb < ww_high_ && we > ww_low_) {
+            // Regions do not overlap and are keyed by base: outwards from va while they still meet the window.
+            auto after = vregions_.upper_bound(va);
+            auto at = after;
+            bool watched = false;
+            if (at != vregions_.begin()) {
+                --at;
+                watched = at->second.write_watch && va < at->first + at->second.size;
+            } else {
+                at = vregions_.end();
+            }
+            if (watched) {
+                for (uint64_t p = first_page; p <= last_page; p += kPageSize) cache = cache && ww_dirty_.count(p);
+                if (cache) {
+                    uint64_t lo = first_page, hi = last_page + kPageSize;
+                    for (auto d = ww_dirty_.find(first_page); d != ww_dirty_.begin() && lo > wb && *std::prev(d) == lo - kPageSize; --d) lo -= kPageSize;
+                    for (auto d = std::next(ww_dirty_.find(last_page)); d != ww_dirty_.end() && hi < we && *d == hi; ++d) hi += kPageSize;
+                    wb = std::max({wb, lo, at->first});
+                    we = std::min({we, hi, at->first + at->second.size});
+                    cache = end <= we;
+                } else {
+                    ++m.stats.uncached_watch;
+                }
+            } else {
+                for (auto it = at; it != vregions_.end() && it->first + it->second.size > wb;) {
+                    if (it->second.write_watch) { wb = it->first + it->second.size; break; }
+                    if (it == vregions_.begin()) break;
+                    --it;
+                }
+                for (auto it = after; it != vregions_.end() && it->first < we; ++it) {
+                    if (it->second.write_watch) { we = it->first; break; }
+                }
+                cache = end <= we;
+            }
         }
     }
-    if (!guard_pages_.empty()) {
-        auto it = guard_pages_.lower_bound(wb & ~(kPageSize - 1));
-        cache = cache && (it == guard_pages_.end() || *it >= we);
+    if (cache && !guard_pages_.empty()) { // none in [first_page, last_page]
+        auto it = guard_pages_.lower_bound(first_page);
+        if (it != guard_pages_.end()) we = std::min(we, *it);
+        if (it != guard_pages_.begin()) wb = std::max(wb, *std::prev(it) + kPageSize);
     }
     // Writable image pages: no cached window over them (every access comes back here), and no native write
-    // into the bytes of a function that is running natively. When the 1 MiB window holds a writable page, the
-    // window shrinks to the run of non-writable pages around va (before, it was dropped, and every access to
-    // the read-only pages next to .data came back here); the page of va itself, if writable, takes none.
-    NativeModules& m = *native_;
+    // into the bytes of a function that is running natively.
     if (cache && m.AnyNoCache(wb & ~(kPageSize - 1), (we + kPageSize - 1) & ~(kPageSize - 1))) {
-        const uint64_t page = va & ~(kPageSize - 1);
-        const uint64_t last_page = (va + size - 1) & ~(kPageSize - 1);
         bool own = false;
-        for (uint64_t p = page; p <= last_page; p += kPageSize) own = own || m.NoCache(p);
+        for (uint64_t p = first_page; p <= last_page; p += kPageSize) own = own || m.NoCache(p);
         if (own) {
             cache = false;
+            ++m.stats.uncached_image;
         } else {
-            uint64_t lo = page, hi = last_page + kPageSize;
+            uint64_t lo = first_page, hi = last_page + kPageSize;
             while (lo > wb && lo - kPageSize >= wb && !m.NoCache(lo - kPageSize)) lo -= kPageSize;
             while (hi < we && !m.NoCache(hi)) hi += kPageSize;
             wb = std::max(wb, lo);
             we = std::min(we, hi);
         }
     }
-    if (write && !m.running.empty() && m.AnyWritable(va, va + size)) {
+    if (write && !m.running.empty() && m.AnyWritable(va, end)) {
         for (const auto& [b, e] : m.running) {
-            if (va < e && va + size > b) {
+            if (va < e && end > b) {
                 ++m.stats.own_writes;
                 return nullptr;
             }
         }
     }
-    if (cache) s.win[s.win_next++ & 7] = macky_x64::X64Window{wb, we - wb, host + (wb - sb)};
+    if (cache) {
+        slot = X64Window{wb, we - wb, host + (wb - sb)};
+        s.win[s.win_next++ & 7] = slot;
+    }
     return host + (va - sb);
 }
 
@@ -660,6 +716,7 @@ void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint
         for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
                                                                          p < m.page_writable.size();
              ++p) {
+            if (w && !m.page_writable[static_cast<size_t>(p)]) ++window_epoch_;
             m.SetPageWritable(static_cast<size_t>(p), w);
             if (!w) continue;
             for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
