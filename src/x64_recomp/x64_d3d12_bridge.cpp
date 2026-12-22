@@ -2850,7 +2850,17 @@ Impl Bridge::FenceImpl() {
     m["SetEventOnCompletion"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* f = Get(e.Arg(0), Kind::Fence);
         if (!f) return kInvalidArg;
-        const uint64_t value = e.Arg(1), ev = e.Arg(2);
+        const uint64_t va = f->va, value = e.Arg(1), ev = e.Arg(2);
+        // The GPU may need tens of ms: the other threads (the audio mixer) run meanwhile.
+        if (f->fence->GetCompletedValue() < value && f->fence->Reaches(value)) {
+            const auto ready = [this, va, value] {
+                Obj* o = Get(va, Kind::Fence);
+                return !o || o->fence->GetCompletedValue() >= value || !o->fence->Reaches(value);
+            };
+            if (!e.WaitOnHost(ready, "ID3D12Fence::SetEventOnCompletion")) return kFail; // the run is stopping
+            f = Get(va, Kind::Fence);
+            if (!f) return kInvalidArg;
+        }
         const HRESULT hr = f->fence->WaitForValue(value);
         if (hr == dxgi::S_OK) RefreshReadbacks();
         if (!ev) {

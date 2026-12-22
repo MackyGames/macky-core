@@ -3550,6 +3550,41 @@ void TestYieldAfterWaking() {
     std::cout << "[x64_hybrid] a yield lets the caller go on before the thread it woke OK" << std::endl;
 }
 
+// RunMaybeSlow: a disk that stalls stops only its caller; quick work never gives the token away.
+void TestSlowHostWork() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::RegisterX64CrtAndKernelBaseShims(ex);
+    bool working = true;
+    int turns = 0;
+    ex.RegisterImport("Mixer", [&](X64CpuState&, X64HybridExecutor& e) {
+        while (working) {
+            e.BlockCurrentThread([] { return false; }, false, 1000, "period");
+            usleep(1000);
+            ++turns;
+        }
+        return true;
+    });
+    int quick = -1, slow = -1, alone = 0;
+    ex.RegisterImport("Reader", [&](X64CpuState&, X64HybridExecutor& e) {
+        for (int i = 0; i < 1000; ++i) e.RunMaybeSlow([] {}, "quick");
+        quick = turns;
+        e.RunMaybeSlow([] { usleep(200000); }, "slow");
+        slow = turns;
+        working = false;
+        e.BlockCurrentThread([] { return false; }, false, 10000, "the mixer ends");
+        e.RunMaybeSlow([&] { usleep(20000); ++alone; }, "slow, nobody else can run");
+        ++alone;
+        return true;
+    });
+    assert(ex.CreateGuestThread(ex.AddImportTrampoline("test.dll", "Mixer"), 0, {}));
+    assert(ex.Run(ex.AddImportTrampoline("test.dll", "Reader"), 10000000).reason == X64StopReason::Returned);
+    assert(quick == 0 && slow >= 50 && alone == 2);
+    std::cout << "[x64_hybrid] slow host work gives the token away OK (" << slow << " turns meanwhile)" << std::endl;
+}
+
 // BoostCurrentThread: against eight busy threads, 4M steps of work end after about as many turns of the others together,
 // not eight times as many; the budget is finite and the others keep running.
 void TestIoBoost() {
@@ -9702,6 +9737,7 @@ int main(int argc, char** argv) {
         thr::TestTimeCriticalPriority();
         thr::TestShutdownUnwindsOneAtATime();
     thr::TestYieldAfterWaking();
+    thr::TestSlowHostWork();
         thr::TestIoBoost();
         thr::TestTimerQueue();
         return 0;
@@ -9739,6 +9775,7 @@ int main(int argc, char** argv) {
     thr::TestTimeCriticalPriority();
     thr::TestShutdownUnwindsOneAtATime();
     thr::TestYieldAfterWaking();
+    thr::TestSlowHostWork();
     thr::TestIoBoost();
     thr::TestTimerQueue();
     thr::TestClockPolicy();

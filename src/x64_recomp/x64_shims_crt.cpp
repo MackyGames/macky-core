@@ -164,6 +164,7 @@ struct State {
         uint64_t section_file_size = 0;
         // File object (NtCreateFile / NtOpenFile).
         std::shared_ptr<HostFile> file;
+        bool file_busy = false;            // a ReadFile is at the disk, maybe without the token
         GuestFileLookup file_info;         // what was opened (host path, stat at open time)
         uint32_t file_access = 0;          // granted ACCESS_MASK (generic rights mapped)
         bool file_synchronous = false;     // FILE_SYNCHRONOUS_IO_(NON)ALERT: keeps a position
@@ -4985,12 +4986,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                     v.offset < o.offset + o.size) return false;
             }
             std::vector<uint8_t> data(static_cast<size_t>(bytes), 0);
-            for (size_t done = 0; done < data.size();) {
-                const ssize_t n = ::pread(v.file->fd, data.data() + done, data.size() - done, static_cast<off_t>(offset + done));
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
-                done += static_cast<size_t>(n);
-            }
+            e.RunMaybeSlow([&] {
+                for (size_t done = 0; done < data.size();) {
+                    const ssize_t n = ::pread(v.file->fd, data.data() + done, data.size() - done, static_cast<off_t>(offset + done));
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) break;
+                    done += static_cast<size_t>(n);
+                }
+            }, "MapViewOfFile");
             const uint64_t base = e.VirtualAlloc(0, bytes, X64HybridExecutor::kMemCommit | X64HybridExecutor::kMemReserve, protect);
             if (base == 0) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
             e.WriteMem(base, data.data(), data.size());
@@ -6462,7 +6465,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     // ---- files (read-only view through path_map) ----
     auto file_attributes = [st](X64CpuState& cpu, X64HybridExecutor& e, const std::string& win) {
-        const GuestFileLookup f = st->paths.FromWin32(st->current_dir, win);
+        GuestFileLookup f;
+        const std::string cwd = st->current_dir;
+        e.RunMaybeSlow([&] { f = st->paths.FromWin32(cwd, win); }, "GetFileAttributes");
         if (st->cfg.trace_files)
             std::fprintf(stderr, "[x64 files] GetFileAttributes \"%s\" -> \"%s\" %s\n", win.c_str(), f.host.c_str(),
                          f.status == GuestFileLookup::Found ? "found" : "missing");
@@ -6517,7 +6522,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                 std::fprintf(stderr, "[x64 files] CreateFile \"%s\": console handle not modelled\n", win.c_str());
                 return false;
             } else {
-                f = st->paths.FromWin32(st->current_dir, win);
+                const std::string cwd = st->current_dir;
+                e.RunMaybeSlow([&] { f = st->paths.FromWin32(cwd, win); }, "CreateFile");
             }
         }
         if (st->cfg.trace_files)
@@ -6630,12 +6636,26 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const bool seekable = ::lseek(o->file->fd, 0, SEEK_CUR) != static_cast<off_t>(-1);
         std::vector<uint8_t> data(len);
         uint64_t done = 0;
-        while (done < len) {
-            const ssize_t n = seekable ? ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done))
-                                       : ::read(o->file->fd, data.data() + done, len - done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            done += static_cast<uint64_t>(n);
+        // A synchronous handle does one operation at a time: its position is read and moved around the disk access.
+        while (o->file_busy)
+            if (e.BlockCurrentThread([&] { return !o->file_busy; }, true, 0, "ReadFile: handle in use") != X64HybridExecutor::WaitResult::Ready) return false;
+        if (!ov) offset = o->file_position;
+        struct Busy {
+            State::KObject& o;
+            explicit Busy(State::KObject& k) : o(k) { o.file_busy = true; }
+            ~Busy() { o.file_busy = false; }
+        };
+        {
+            Busy busy(*o);
+            e.RunMaybeSlow([&] {
+                while (done < len) {
+                    const ssize_t n = seekable ? ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done))
+                                               : ::read(o->file->fd, data.data() + done, len - done);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) break;
+                    done += static_cast<uint64_t>(n);
+                }
+            }, "ReadFile");
         }
         if (done && !e.WriteMem(buf, data.data(), static_cast<size_t>(done))) { SetLastError(e, 998); Ret(cpu, 0); return true; }
         if (read_p) e.WriteU32(read_p, static_cast<uint32_t>(done));
@@ -6833,7 +6853,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         if (!name_arg(e, name_p, wide, win)) return fail_with(cpu, e, 3, kInvalidHandle);
         if (!data_p) return fail_with(cpu, e, 87, kInvalidHandle);
         std::vector<GuestFindEntry> entries;
-        const uint32_t err = GuestListDirectory(st->paths, st->current_dir, win, entries);
+        uint32_t err = 0;
+        const std::string cwd = st->current_dir;
+        e.RunMaybeSlow([&] { err = GuestListDirectory(st->paths, cwd, win, entries); }, "FindFirstFile");
         trace_file(ex_variant ? "FindFirstFileEx" : "FindFirstFile", win, err);
         if (err == kFileOpNotModelled) {
             std::fprintf(stderr, "[x64 files] FindFirstFile \"%s\": name not modelled\n", win.c_str());

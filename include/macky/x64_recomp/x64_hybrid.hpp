@@ -457,6 +457,13 @@ public:
     // It must own what it uses (shared_ptr captures): when the thread is killed meanwhile, it is left to finish alone. Guest
     // memory, CallGuest and shim state belong before or after it. True: done, with the I/O boost. False: the run is stopping.
     bool RunOnHost(std::function<void()> work, const std::string& what);
+    // Waits without the token for something the host does (`ready` runs with the token); then the I/O boost. False: the run
+    // is stopping.
+    bool WaitOnHost(const std::function<bool()>& ready, const std::string& what);
+    // Host work that is nearly always immediate but may stall (a disk): it runs here and, past kSlowWorkNs, the token goes to
+    // the other threads until it ends. Same limits on `work` as RunOnHost, but it may use the caller's locals.
+    static constexpr uint64_t kSlowWorkNs = 3000000;
+    void RunMaybeSlow(const std::function<void()>& work, const std::string& what);
     // Token accounting of the calling guest thread: instructions it ran and host time it spent waiting for its turn.
     uint64_t CurrentThreadSteps() const;
     uint64_t CurrentThreadTokenWaitNs() const;
@@ -746,7 +753,12 @@ private:
     void QuantumYield(X64Thread& cur);
     bool HostWakeable(const X64Thread& t) const;
     std::vector<std::function<bool(uint32_t)>> host_wake_;
-    int host_calls_ = 0; // threads in RunOnHost
+    int host_calls_ = 0; // threads in WaitOnHost or handed over by RunMaybeSlow
+    void WatchSlowWork();
+    std::atomic<X64Thread*> slow_{nullptr}; // the token holder is in RunMaybeSlow; whoever clears it owns the token
+    std::atomic<uint64_t> slow_since_{0};
+    std::atomic<bool> slow_quit_{false};
+    std::thread slow_watch_;
     uint64_t critical_quanta_ = 0; // turns in a row that THREAD_PRIORITY_TIME_CRITICAL threads took from the others
     size_t interrupted_ = 0;       // the thread whose turn they took: round robin goes on after it
     bool boost_turn_ = false;      // the last turn went to a boosted thread (BoostCurrentThread): the next one is round robin's
@@ -755,7 +767,9 @@ private:
     // MACKY_X64_TOKEN_TRACE=<us>: a [token] line for every stretch at least that long in which the token holder reached no
     // scheduling point (nobody else could run), with its longest import. Same clock as the [audio] underrun lines.
     void TokenPoint(X64Thread& t);
-    uint64_t token_trace_ns_ = 0, token_point_ns_ = 0, token_point_steps_ = 0, token_import_ns_ = 0;
+    uint64_t token_trace_ns_ = 0, token_point_ns_ = 0, token_point_steps_ = 0, token_import_ns_ = 0, token_point_cpu_ = 0;
+    long token_point_pageins_ = 0;
+    void MarkTokenPoint();
     size_t token_import_ = ~size_t{0}; // in trampolines_
     uint64_t token_import_ret_ = 0;
     bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
@@ -942,7 +956,9 @@ struct X64Thread {
     enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
     uint32_t suspend_count = 0;
     int priority = 0;                 // SetThreadPriority; only TIME_CRITICAL changes the schedule
-    bool host_call = false;           // in RunOnHost
+    bool host_call = false;           // in WaitOnHost, or handed over by RunMaybeSlow
+    std::atomic<bool> slow_done{false}; // RunMaybeSlow: the work of a thread that lost the token has ended
+    std::string slow_what;
     uint64_t woken_steps = 0;         // StepsExecuted() when its last wait ended
     uint64_t last_yield = 0;          // its own step count at its last YieldCurrentThread
     uint64_t boost_end = 0;           // BoostCurrentThread: the value of its own step count where the boost ends

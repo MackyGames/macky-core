@@ -376,6 +376,9 @@ public:
     // Blocks until GetCompletedValue() >= value. E_FAIL if no pending signal can reach it
     // (would deadlock on Windows too). Also delivers readbacks of the waited submissions.
     HRESULT WaitForValue(uint64_t value);
+    // Completed, or signaled by a submission already on the Metal queue (everything after it executes later): what
+    // satisfies a queue Wait for `value`, and what WaitForValue can wait for.
+    bool Reaches(uint64_t value);
 
 private:
     friend class D3D12Device;
@@ -383,9 +386,6 @@ private:
     D3D12Fence(gpu::GpuDevice& device, uint64_t initial, std::shared_ptr<D3D12QueueHub> hub);
     void QueueSignal(uint64_t value, gpu::GpuTimeline t);
     void Update();
-    // A queue Wait for `value` is satisfied: completed, or signaled by a submission already on
-    // the Metal queue (everything after it executes later).
-    bool Reaches(uint64_t value);
 
     std::shared_ptr<D3D12QueueHub> hub_;
     gpu::GpuDevice& device_;

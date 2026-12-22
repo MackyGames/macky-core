@@ -16,6 +16,7 @@
 #include <ctime>
 #include <iterator>
 
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -4071,7 +4072,11 @@ X64HybridExecutor::X64HybridExecutor() : thread_mode_(X64ThreadModeFromEnv()) {
     last_tid_.store(kGuestThreadId, std::memory_order_relaxed);
 }
 
-X64HybridExecutor::~X64HybridExecutor() { StopThreads(); }
+X64HybridExecutor::~X64HybridExecutor() {
+    StopThreads();
+    slow_quit_ = true;
+    if (slow_watch_.joinable()) slow_watch_.join();
+}
 
 X64Thread& X64HybridExecutor::T() const {
     X64Thread* t = t_cur;
@@ -4108,14 +4113,29 @@ std::vector<X64Thread*> X64HybridExecutor::Threads() const {
     return out;
 }
 
+constexpr uint64_t kHostCallSliceUs = 100000;
 constexpr useconds_t kHostWakeSliceUs = 500; // AddHostWakeSource: a tenth of the shortest audio period in use
+long PageIns() {
+    struct rusage u {};
+    ::getrusage(RUSAGE_SELF, &u);
+    return u.ru_majflt;
+}
+
+void X64HybridExecutor::MarkTokenPoint() {
+    token_point_ns_ = HostNs();
+    token_point_steps_ = StepsExecuted();
+    token_point_cpu_ = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    token_point_pageins_ = PageIns();
+}
+
 void X64HybridExecutor::TokenPoint(X64Thread& t) {
     const uint64_t now = HostNs();
     if (token_point_ns_ && now - token_point_ns_ >= token_trace_ns_)
-        std::fprintf(stderr, "[token] %llu..%llu held %.1f ms by 0x%x (start 0x%llx), %llu steps; longest import %s!%s %.1f ms, returns to 0x%llx\n",
+        std::fprintf(stderr, "[token] %llu..%llu held %.1f ms by 0x%x (start 0x%llx, CPU %.1f ms, %ld page-ins), %llu steps; longest import %s!%s %.1f ms, returns to 0x%llx\n",
                      static_cast<unsigned long long>(token_point_ns_ / 1000), static_cast<unsigned long long>(now / 1000),
                      static_cast<double>(now - token_point_ns_) / 1e6, t.id, static_cast<unsigned long long>(t.start),
-                     static_cast<unsigned long long>(StepsExecuted() - token_point_steps_), token_import_ < trampolines_.size() ? trampolines_[token_import_].dll.c_str() : "-",
+                     static_cast<double>(static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - token_point_cpu_)) / 1e6,
+                     PageIns() - token_point_pageins_, static_cast<unsigned long long>(StepsExecuted() - token_point_steps_), token_import_ < trampolines_.size() ? trampolines_[token_import_].dll.c_str() : "-",
                      token_import_ < trampolines_.size() ? trampolines_[token_import_].function.c_str() : "-", static_cast<double>(token_import_ns_) / 1e6,
                      static_cast<unsigned long long>(token_import_ret_));
     token_import_ = ~size_t{0};
@@ -4221,8 +4241,7 @@ void X64HybridExecutor::WaitForToken(X64Thread& t) {
         if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
     }
     if (token_trace_ns_) {
-        token_point_ns_ = HostNs();
-        token_point_steps_ = StepsExecuted();
+        MarkTokenPoint();
     }
     t.steps_in = StepsExecuted();
     if (t.runnable_since_ns) t.token_wait_ns += HostNs() - t.runnable_since_ns;
@@ -4286,8 +4305,7 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
     if (!token_trace_ns_) return PickNextThread(cur, cur_runnable);
     TokenPoint(cur);
     X64Thread* next = PickNextThread(cur, cur_runnable);
-    token_point_ns_ = HostNs();
-    token_point_steps_ = StepsExecuted();
+    MarkTokenPoint();
     return next;
 }
 
@@ -4338,7 +4356,8 @@ X64Thread* X64HybridExecutor::PickNextThread(X64Thread& cur, bool cur_runnable) 
     }
     // A thread waiting for a host event (AddHostWakeSource): real time decides, not a jump of the clock. An infinite wait
     // sleeps until the event; a timed one, at most its own duration, then the clock jumps as below.
-    if ((!host_wake_.empty() || host_calls_) && !WallSync()) {
+    // With no timed wait left and a host call pending, that call ends the wait in every clock mode.
+    if ((!host_wake_.empty() || host_calls_) && (!WallSync() || (!best && host_calls_))) {
         bool host = false;
         if (best) host = HostWakeable(*best);
         else
@@ -4453,25 +4472,84 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
 }
 
 bool X64HybridExecutor::RunOnHost(std::function<void()> work, const std::string& what) {
-    X64Thread& t = T();
     const auto done = std::make_shared<std::atomic<bool>>(false);
     std::thread([work = std::move(work), done] {
         work();
         done->store(true, std::memory_order_release);
     }).detach();
+    return WaitOnHost([done] { return done->load(std::memory_order_acquire); }, what);
+}
+
+bool X64HybridExecutor::WaitOnHost(const std::function<bool()>& ready, const std::string& what) {
+    X64Thread& t = T();
     struct Mark { // also on the unwind of a killed thread (with the token)
         X64Thread& t;
         int& calls;
         Mark(X64Thread& th, int& n) : t(th), calls(n) { t.host_call = true; ++calls; }
         ~Mark() { t.host_call = false; --calls; }
     } mark(t, host_calls_);
-    const auto ready = [done] { return done->load(std::memory_order_acquire); };
     // In slices of the guest's clock: the host ends the wait, so it must never count as a deadlock of the guest.
-    while (!ready() && !StopRequested())
-        if (BlockCurrentThread(ready, false, 100000, what) == WaitResult::Ready) break;
-    if (!ready()) return false;
-    BoostCurrentThread();
-    return true;
+    bool ok = ready();
+    while (!ok && !StopRequested()) ok = BlockCurrentThread(ready, false, kHostCallSliceUs, what) == WaitResult::Ready;
+    if (ok) BoostCurrentThread();
+    return ok;
+}
+
+void X64HybridExecutor::RunMaybeSlow(const std::function<void()>& work, const std::string& what) {
+    X64Thread& t = T();
+    if (!Scheduling(t)) return work();
+    if (!slow_watch_.joinable()) slow_watch_ = std::thread([this] { WatchSlowWork(); });
+    t.slow_done.store(false, std::memory_order_relaxed);
+    t.slow_what = what;
+    slow_since_.store(HostNs(), std::memory_order_relaxed);
+    slow_.store(&t, std::memory_order_release);
+    work();
+    X64Thread* mine = &t;
+    if (slow_.compare_exchange_strong(mine, nullptr, std::memory_order_acq_rel)) return; // the token never left
+    t.slow_done.store(true, std::memory_order_release);
+    struct Back { // with the token, also when the thread is being killed
+        X64Thread& t;
+        int& calls;
+        ~Back() {
+            t.host_call = false;
+            t.state = X64Thread::State::Runnable;
+            t.wait_ready = nullptr;
+            --calls;
+        }
+    } back{t, host_calls_};
+    WaitForToken(t);
+}
+
+// Takes the token from a thread whose RunMaybeSlow work goes on too long, on that thread's behalf: blocks it until its work
+// ends and gives the token to the next one, as the thread would have done itself.
+void X64HybridExecutor::WatchSlowWork() {
+    while (!slow_quit_) {
+        usleep(1000);
+        X64Thread* s = slow_.load(std::memory_order_acquire);
+        if (!s || HostNs() - slow_since_.load(std::memory_order_relaxed) < kSlowWorkNs) continue;
+        if (!slow_.compare_exchange_strong(s, nullptr, std::memory_order_acq_rel)) continue;
+        {
+            std::lock_guard<std::mutex> lock(sched_mu_);
+            running_ = nullptr; // `s` may end meanwhile: it waits for its turn
+        }
+        t_cur = s;
+        s->host_call = true;
+        ++host_calls_;
+        s->wait_ready = [s] { return s->slow_done.load(std::memory_order_acquire); };
+        s->wait_infinite = true;
+        s->wait_what = s->slow_what;
+        s->state = X64Thread::State::Blocked;
+        X64Thread* next = PickNext(*s, false);
+        if (!next) next = s; // the run is stopping
+        s->steps += StepsExecuted() - s->steps_in;
+        s->steps_in = StepsExecuted();
+        t_cur = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(sched_mu_);
+            running_ = next;
+        }
+        next->cv.notify_one();
+    }
 }
 
 bool X64HybridExecutor::YieldCurrentThread() {
