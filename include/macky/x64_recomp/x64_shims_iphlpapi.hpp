@@ -27,13 +27,27 @@ struct X64NetAdapter {
     std::vector<V4> v4;
     std::vector<V6> v6;
     std::optional<std::array<uint8_t, 4>> gateway4; // default route through this card
+    bool gateway_secondary = false;                 // another interface (a VPN, another card) holds the primary default route
 };
 
 struct X64NetworkSource {
     std::vector<X64NetAdapter> adapters; // physical cards only, no loopback, any order (sorted by index on use)
     // ARP cache (IPv4 -> MAC) for SendARP: answered from here, no packet is sent.
     std::vector<std::pair<std::array<uint8_t, 4>, std::array<uint8_t, 6>>> arp;
+    // Interfaces (by index) with an on-link default route and no gateway: a full-tunnel VPN. They are not cards, but
+    // their 0.0.0.0/0 row belongs in the route table: programs read "there is a default route" as "online".
+    std::vector<uint32_t> tunnel_defaults;
 };
+
+// One IPv4 default route of a macOS routing dump (NET_RT_DUMP).
+struct X64DefaultRoute {
+    uint32_t ifindex = 0;
+    bool scoped = false;                         // RTF_IFSCOPE: valid only for its interface, the primary is elsewhere
+    std::optional<std::array<uint8_t, 4>> gateway; // empty = on-link (tunnel)
+};
+std::vector<X64DefaultRoute> ParseDefaultRoutes(const void* dump, size_t len);
+// Puts the routes on the cards (gateway4 / gateway_secondary) and on tunnel_defaults.
+void ApplyDefaultRoutes(X64NetworkSource& net, const std::vector<X64DefaultRoute>& routes);
 
 // Reads the host: getifaddrs (AF_LINK / AF_INET / AF_INET6), SCNetworkInterface (name, type), SIOCGIFMEDIA
 // (link state), the routing table (default gateway) and SCDynamicStore (DHCP). Ethernet, Wi-Fi and Thunderbolt

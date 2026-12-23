@@ -35,6 +35,10 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <net/if_dl.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <filesystem>
@@ -53,6 +57,10 @@
 #include <vector>
 #include <ctime>
 
+#include <net/if_dl.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -7436,6 +7444,61 @@ void TestIpHelper() {
     const uint32_t rows = rd32(r, kBuf);
     assert(fneed == 4 + rows * 56 && rows == 4); // 3 connected networks + 1 default
     assert(rd32(r, kBuf + 4) == 0 && rd32(r, kBuf + 4 + 12) == 0x0107A8C0 /* 192.168.7.1 on the wire */ && rd32(r, kBuf + 4 + 16) == 6);
+
+    // ---- the routing dump of a Mac behind a full-tunnel VPN: the primary default is the tunnel's, on-link and without a
+    // gateway; the Wi-Fi's own default is interface-scoped. AoM reads "a 0.0.0.0/0 row exists" as "online" (0x140162040).
+    {
+        std::vector<char> dump;
+        auto route = [&](int flags, uint16_t ifidx, std::array<uint8_t, 4> dst, std::optional<std::array<uint8_t, 4>> gw, uint8_t mask0) {
+            rt_msghdr h{};
+            sockaddr_in d{}, g{}, m{};
+            sockaddr_dl link{};
+            d.sin_len = g.sin_len = m.sin_len = sizeof(sockaddr_in);
+            d.sin_family = g.sin_family = AF_INET;
+            std::memcpy(&d.sin_addr, dst.data(), 4);
+            if (gw) std::memcpy(&g.sin_addr, gw->data(), 4);
+            std::memcpy(&m.sin_addr, &mask0, 1);
+            link.sdl_len = sizeof link; link.sdl_family = AF_LINK; link.sdl_index = ifidx;
+            const size_t gl = gw ? sizeof g : sizeof link;
+            h.rtm_msglen = static_cast<u_short>(sizeof h + sizeof d + gl + sizeof m);
+            h.rtm_version = RTM_VERSION; h.rtm_index = ifidx; h.rtm_flags = RTF_UP | flags;
+            h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+            auto add = [&](const void* p, size_t n) { dump.insert(dump.end(), static_cast<const char*>(p), static_cast<const char*>(p) + n); };
+            add(&h, sizeof h); add(&d, sizeof d);
+            if (gw) add(&g, sizeof g); else add(&link, sizeof link);
+            add(&m, sizeof m);
+        };
+        const std::array<uint8_t, 4> any = {0, 0, 0, 0}, gwip = {192, 168, 7, 1};
+        auto defaults = [&](bool with_card_route) {
+            dump.clear();
+            route(RTF_STATIC | RTF_CLONING, 30, any, std::nullopt, 0);
+            if (with_card_route) route(RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE, 6, any, gwip, 0);
+            route(RTF_GATEWAY | RTF_STATIC, 6, {10, 0, 0, 0}, gwip, 255); // not a default
+            macky::X64IpHelperOptions vo;
+            vo.source = SyntheticNetwork();
+            for (auto& a : vo.source->adapters) a.gateway4.reset();
+            macky::ApplyDefaultRoutes(*vo.source, macky::ParseDefaultRoutes(dump.data(), dump.size()));
+            vo.salt = salt;
+            std::unique_ptr<Rig> v;
+            make(v, vo);
+            v->ex.WriteU32(kLen, 0x1000);
+            assert(call(*v, "GetIpForwardTable", {kBuf, kLen, 1}) == 0);
+            std::vector<std::array<uint32_t, 3>> d; // next hop, interface, metric
+            for (uint32_t i = 0; i < rd32(*v, kBuf); ++i) {
+                const uint64_t row = kBuf + 4 + i * 56;
+                if (rd32(*v, row) == 0 && rd32(*v, row + 4) == 0) d.push_back({rd32(*v, row + 12), rd32(*v, row + 16), rd32(*v, row + 36)});
+            }
+            return d;
+        };
+        const auto both = defaults(true);
+        assert(both.size() == 2);
+        assert(both[0][0] == 0x0107A8C0 && both[0][1] == 6);  // the card's gateway first
+        assert(both[1][0] == 0 && both[1][1] == 30 && both[1][2] < both[0][2]); // the tunnel, on-link and preferred
+        const auto only_tunnel = defaults(false); // a VPN that removes the card's default
+        assert(only_tunnel.size() == 1 && only_tunnel[0][0] == 0 && only_tunnel[0][1] == 30);
+        assert(macky::ParseDefaultRoutes(dump.data(), sizeof(rt_msghdr) + 8).empty()); // cut short
+        std::printf("[x64_hybrid] iphlpapi: default routes behind a VPN OK\n");
+    }
 
     // ---- privacy: the one log line has no MAC, IP or GUID --------------------------------------------------
     assert(r.log.size() == 1);

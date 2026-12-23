@@ -58,41 +58,13 @@ std::string Utf8(CFStringRef s) {
     return buf;
 }
 
-// Default IPv4 gateway per interface index, from the routing table.
-std::map<uint32_t, std::array<uint8_t, 4>> DefaultGateways() {
-    std::map<uint32_t, std::array<uint8_t, 4>> out;
+std::vector<X64DefaultRoute> HostDefaultRoutes() {
     int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
     size_t len = 0;
-    if (sysctl(mib, 6, nullptr, &len, nullptr, 0) != 0 || len == 0) return out;
+    if (sysctl(mib, 6, nullptr, &len, nullptr, 0) != 0 || len == 0) return {};
     std::vector<char> buf(len);
-    if (sysctl(mib, 6, buf.data(), &len, nullptr, 0) != 0) return out;
-    for (size_t off = 0; off + sizeof(rt_msghdr) <= len;) {
-        const auto* rtm = reinterpret_cast<const rt_msghdr*>(&buf[off]);
-        if (rtm->rtm_msglen == 0) break;
-        if ((rtm->rtm_flags & RTF_UP) && (rtm->rtm_flags & RTF_GATEWAY) && !(rtm->rtm_flags & RTF_IFSCOPE)) {
-            const char* p = reinterpret_cast<const char*>(rtm + 1);
-            const sockaddr* sa[RTAX_MAX] = {};
-            for (int i = 0; i < RTAX_MAX; ++i) {
-                if (!(rtm->rtm_addrs & (1 << i))) continue;
-                const auto* s = reinterpret_cast<const sockaddr*>(p);
-                sa[i] = s;
-                const size_t l = s->sa_len ? s->sa_len : 4;
-                p += (l + 3) & ~size_t(3);
-            }
-            const auto* dst = reinterpret_cast<const sockaddr_in*>(sa[RTAX_DST]);
-            const auto* gw = reinterpret_cast<const sockaddr_in*>(sa[RTAX_GATEWAY]);
-            const auto* mask = reinterpret_cast<const sockaddr_in*>(sa[RTAX_NETMASK]);
-            const bool dflt = dst && dst->sin_family == AF_INET && dst->sin_addr.s_addr == 0 &&
-                              (!mask || mask->sin_len <= 4 || mask->sin_addr.s_addr == 0);
-            if (dflt && gw && gw->sin_family == AF_INET && !out.count(rtm->rtm_index)) {
-                std::array<uint8_t, 4> a;
-                std::memcpy(a.data(), &gw->sin_addr, 4);
-                out[rtm->rtm_index] = a;
-            }
-        }
-        off += rtm->rtm_msglen;
-    }
-    return out;
+    if (sysctl(mib, 6, buf.data(), &len, nullptr, 0) != 0) return {};
+    return ParseDefaultRoutes(buf.data(), len);
 }
 
 // ARP cache (IPv4 -> MAC), from the routing socket (NET_RT_FLAGS + RTF_LLINFO): sockaddr_inarp then sockaddr_dl.
@@ -157,6 +129,63 @@ bool DhcpFor(SCDynamicStoreRef store, const std::string& bsd) {
 
 } // namespace
 
+std::vector<X64DefaultRoute> ParseDefaultRoutes(const void* dump, size_t len) {
+    std::vector<X64DefaultRoute> out;
+    const char* buf = static_cast<const char*>(dump);
+    for (size_t off = 0; off + sizeof(rt_msghdr) <= len;) {
+        const auto* rtm = reinterpret_cast<const rt_msghdr*>(buf + off);
+        if (rtm->rtm_msglen < sizeof(rt_msghdr) || off + rtm->rtm_msglen > len) break;
+        const char* end = buf + off + rtm->rtm_msglen;
+        off += rtm->rtm_msglen;
+        if (!(rtm->rtm_flags & RTF_UP) || (rtm->rtm_flags & (RTF_REJECT | RTF_BLACKHOLE))) continue;
+        const char* p = reinterpret_cast<const char*>(rtm + 1);
+        const sockaddr* sa[RTAX_MAX] = {};
+        for (int i = 0; i < RTAX_MAX && p < end; ++i) {
+            if (!(rtm->rtm_addrs & (1 << i))) continue;
+            const auto* s = reinterpret_cast<const sockaddr*>(p);
+            sa[i] = s;
+            const size_t l = s->sa_len ? s->sa_len : 4;
+            p += (l + 3) & ~size_t(3);
+        }
+        const auto* dst = reinterpret_cast<const sockaddr_in*>(sa[RTAX_DST]);
+        const auto* gw = reinterpret_cast<const sockaddr_in*>(sa[RTAX_GATEWAY]);
+        const auto* mask = reinterpret_cast<const sockaddr_in*>(sa[RTAX_NETMASK]);
+        if (!dst || dst->sin_family != AF_INET || dst->sin_addr.s_addr != 0) continue;
+        if (mask && mask->sin_len > 4 && mask->sin_addr.s_addr != 0) continue;
+        X64DefaultRoute r;
+        r.ifindex = rtm->rtm_index;
+        r.scoped = (rtm->rtm_flags & RTF_IFSCOPE) != 0;
+        if (rtm->rtm_flags & RTF_GATEWAY) {
+            if (!gw || gw->sin_family != AF_INET) continue;
+            r.gateway.emplace();
+            std::memcpy(r.gateway->data(), &gw->sin_addr, 4);
+        }
+        out.push_back(r);
+    }
+    return out;
+}
+
+// macOS keeps one unscoped default route, the primary, and one RTF_IFSCOPE default per other connected interface. Windows
+// lists every one of them as 0.0.0.0/0 and picks by metric. With a full-tunnel VPN the primary is the tunnel's on-link
+// route and the card's own is scoped, so taking only unscoped routes with a gateway leaves the table with no default.
+void ApplyDefaultRoutes(X64NetworkSource& net, const std::vector<X64DefaultRoute>& routes) {
+    for (const bool scoped : {false, true})
+        for (const X64DefaultRoute& r : routes) {
+            if (r.scoped != scoped) continue;
+            X64NetAdapter* card = nullptr;
+            for (auto& a : net.adapters)
+                if (a.index == r.ifindex) card = &a;
+            if (card) {
+                if (!r.gateway || card->gateway4) continue;
+                card->gateway4 = r.gateway;
+                card->gateway_secondary = scoped;
+            } else if (!r.gateway && !scoped &&
+                       std::find(net.tunnel_defaults.begin(), net.tunnel_defaults.end(), r.ifindex) == net.tunnel_defaults.end()) {
+                net.tunnel_defaults.push_back(r.ifindex);
+            }
+        }
+}
+
 X64NetworkSource QueryHostNetwork() {
     X64NetworkSource src;
     std::map<std::string, X64NetAdapter> cards;
@@ -215,7 +244,6 @@ X64NetworkSource QueryHostNetwork() {
         freeifaddrs(head);
     }
 
-    const auto gws = DefaultGateways();
     SCDynamicStoreRef store = SCDynamicStoreCreate(nullptr, CFSTR("macky-iphlpapi"), nullptr, nullptr);
     for (auto& kv : cards) {
         X64NetAdapter& a = kv.second;
@@ -224,10 +252,10 @@ X64NetworkSource QueryHostNetwork() {
         if (zero_mac) continue; // no hardware address: not a card
         a.up = LinkActive(a.bsd_name, !a.v4.empty());
         a.dhcp = DhcpFor(store, a.bsd_name);
-        if (auto g = gws.find(a.index); g != gws.end()) a.gateway4 = g->second;
         src.adapters.push_back(std::move(a));
     }
     if (store) CFRelease(store);
+    ApplyDefaultRoutes(src, HostDefaultRoutes());
     src.arp = ArpCache();
     return src;
 }
@@ -483,8 +511,10 @@ Blob BuildAdapterAddresses(uint64_t base, const std::vector<const X64NetAdapter*
     return o;
 }
 
-// MIB_IPFORWARDTABLE: dwNumEntries + MIB_IPFORWARDROW[56]: default routes and the directly connected networks.
-std::vector<uint8_t> BuildForwardTable(const std::vector<const X64NetAdapter*>& cards) {
+// MIB_IPFORWARDTABLE: dwNumEntries + MIB_IPFORWARDROW[56]: default routes and the directly connected networks. A VPN's
+// on-link default goes after the ones with a gateway: a caller that takes the first default row gets a real gateway,
+// and one that compares metrics finds the tunnel, as on Windows.
+std::vector<uint8_t> BuildForwardTable(const std::vector<const X64NetAdapter*>& cards, const std::vector<uint32_t>& tunnel_defaults) {
     struct Row { uint32_t dest, mask, next, ifidx, type, metric; };
     auto be = [](const std::array<uint8_t, 4>& a) { uint32_t v; std::memcpy(&v, a.data(), 4); return v; }; // wire order, as Windows
     std::vector<Row> rows;
@@ -493,9 +523,10 @@ std::vector<uint8_t> BuildForwardTable(const std::vector<const X64NetAdapter*>& 
             const uint32_t addr = be(v.addr), mask = be(v.mask);
             rows.push_back({addr & mask, mask, 0, a->index, 3, 281});
         }
-        if (a->gateway4) rows.push_back({0, 0, be(*a->gateway4), a->index, 4, 25});
+        if (a->gateway4) rows.push_back({0, 0, be(*a->gateway4), a->index, 4, a->gateway_secondary ? 50u : 25u});
     }
-    std::sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) {
+    for (const uint32_t idx : tunnel_defaults) rows.push_back({0, 0, 0, idx, 3, 5});
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) {
         const uint32_t xd = __builtin_bswap32(x.dest), yd = __builtin_bswap32(y.dest);
         return xd != yd ? xd < yd : __builtin_bswap32(x.mask) > __builtin_bswap32(y.mask);
     });
@@ -667,7 +698,7 @@ void RegisterX64IpHelperShims(X64HybridExecutor& ex, X64IpHelperOptions options)
         uint32_t have = 0;
         if (!sizep || !e.ReadU32(sizep, have)) { Ret(cpu, kErrorInvalidParameter); return true; }
         const auto cards = st->Cards(true);
-        const auto t = BuildForwardTable(cards);
+        const auto t = BuildForwardTable(cards, st->net.tunnel_defaults);
         uint32_t rows = 0;
         std::memcpy(&rows, t.data(), 4);
         if (rows == 0) { Ret(cpu, kErrorNoData); return true; }
