@@ -1,3 +1,4 @@
+#include "x64_guest_atomics.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
@@ -122,7 +123,7 @@ const X64GuestMemory::Segment* X64GuestMemory::Find(uint64_t va, size_t size) co
 bool X64GuestMemory::Read(uint64_t va, void* dst, size_t size) const {
     if (size == 0) return true;
     if (const Segment* s = Find(va, size)) {
-        std::memcpy(dst, s->bytes.get() + (va - s->base), size);
+        GuestLoad(s->bytes.get() + (va - s->base), dst, size);
         return true;
     }
     // Straddles two adjacent segments (or is unmapped): byte by byte.
@@ -138,7 +139,7 @@ bool X64GuestMemory::Read(uint64_t va, void* dst, size_t size) const {
 bool X64GuestMemory::Write(uint64_t va, const void* src, size_t size) {
     if (size == 0) return true;
     if (const Segment* s = Find(va, size)) {
-        std::memcpy(s->bytes.get() + (va - s->base), src, size);
+        GuestStore(s->bytes.get() + (va - s->base), src, size);
         return true;
     }
     for (size_t i = 0; i < size; ++i) {
@@ -205,7 +206,15 @@ public:
     // Executes one instruction at cpu.rip. Throws Fault on a stop. The common guest traps (ud2, int3,
     // int 3, undecodable bytes in the one-byte map) do not throw: Step returns with Trapped() set and
     // the CPU untouched, because a C++ throw costs ~20 us on the host and some games trap millions of times.
-    void Step();
+    void Step() {
+        Step1();
+        // A LOCK or XCHG whose compare and swap lost to another thread: the whole instruction again, from the state it started with.
+        while (retry_) {
+            cpu_ = locked_state_;
+            Step1();
+        }
+        if (lock_) std::atomic_thread_fence(std::memory_order_seq_cst); // also when it wrote nothing (CMPXCHG that did not match)
+    }
     bool Trapped() const { return trapped_; }
     const X64CpuException& Trap() const { return trap_; }
     X64StopReason TrapReason() const { return trap_reason_; }
@@ -213,6 +222,14 @@ public:
 
 private:
     using Fault = X64HybridExecutor::Fault;
+
+    void Step1();
+
+    // ---- LOCK / XCHG: Load remembers what it read, Store swaps it only if nobody changed it ----
+    bool lock_ = false, retry_ = false;
+    uint64_t locked_value_ = 0;
+    X64CpuState locked_state_;
+    void BeginLocked() { lock_ = true; locked_state_ = cpu_; }
 
     // ---- instruction state ----
     uint64_t start_ = 0;
@@ -337,11 +354,20 @@ private:
         if (!ex_.guard_pages_.empty()) GuardCheck(va, static_cast<size_t>(size), 0);
         uint64_t v = 0;
         if (!ex_.mem_.Read(va, &v, static_cast<size_t>(size))) MemFault(va, size, false);
+        locked_value_ = v;
         return v;
     }
     void Store(uint64_t va, uint64_t v, int size) {
         if (!ex_.guard_pages_.empty()) GuardCheck(va, static_cast<size_t>(size), 1);
         if (ex_.has_write_watch_) ex_.MarkWriteWatch(va, static_cast<size_t>(size));
+        if (lock_) {
+            // An operand across 16 bytes (a split lock) has no ARM64 atomic: it falls through to a plain store.
+            uint8_t* p = ex_.mem_.Translate(va, static_cast<size_t>(size));
+            if (p && GuestAtomicFits(p, static_cast<size_t>(size))) {
+                retry_ = !GuestCas(p, locked_value_, v, static_cast<size_t>(size));
+                return;
+            }
+        }
         if (!ex_.mem_.Write(va, &v, static_cast<size_t>(size))) MemFault(va, size, true);
     }
     void LoadBytes(uint64_t va, void* dst, size_t n) {
@@ -2053,7 +2079,10 @@ void X64HybridExecutor::Interp::TwoByte() {
         }
         case 0xAE: { // fences, LDMXCSR / STMXCSR, FXSAVE / FXRSTOR
             DecodeModRM();
-            if (RmIsReg()) break; // LFENCE / MFENCE / SFENCE
+            if (RmIsReg()) { // LFENCE / MFENCE / SFENCE
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                break;
+            }
             switch (reg_ & 7) {
                 case 0: { // FXSAVE(64), 512 bytes. x87 is not modelled: its fields hold a fresh thread's state (FCW 0x27F, empty)
                     uint8_t b[416] = {};
@@ -2121,14 +2150,17 @@ void X64HybridExecutor::Interp::Vex(uint8_t first) {
     Simd(map, op, true, vvvv, l256);
 }
 
-void X64HybridExecutor::Interp::Step() {
+void X64HybridExecutor::Interp::Step1() {
     using R = X64CpuState;
     start_ = cpu_.rip;
-    trapped_ = false;
+    trapped_ = lock_ = retry_ = false;
     // Up to 15 bytes, fewer at the end of a segment. One read when all 15 are mapped (the usual case): fifteen
     // one-byte reads were about half of the interpreter's time.
     avail_ = 0;
-    if (ex_.mem_.Read(start_, buf_, 15)) avail_ = 15;
+    if (const uint8_t* code = std::as_const(ex_.mem_).Translate(start_, 15)) {
+        std::memcpy(buf_, code, 15);
+        avail_ = 15;
+    }
     else while (avail_ < 15 && ex_.mem_.Read(start_ + avail_, &buf_[avail_], 1)) ++avail_;
     if (avail_ == 0) {
         char text[96];
@@ -2150,7 +2182,7 @@ void X64HybridExecutor::Interp::Step() {
             case 0x67: addr32_ = true; continue;
             case 0xF2: repne_ = true; rep_ = false; continue;
             case 0xF3: rep_ = true; repne_ = false; continue;
-            case 0xF0: continue; // LOCK: one guest thread, already atomic
+            case 0xF0: BeginLocked(); continue; // LOCK
             case 0x2E: case 0x36: case 0x3E: case 0x26: continue;
             case 0x64: seg_ = 4; continue;
             case 0x65: seg_ = 5; continue;
@@ -2290,6 +2322,7 @@ void X64HybridExecutor::Interp::Step() {
         case 0x86: case 0x87: { // XCHG r/m, r
             DecodeModRM();
             const int size = op == 0x86 ? 1 : OpSize();
+            if (!RmIsReg() && !lock_) BeginLocked(); // with memory it always locks
             uint64_t a = ReadRM(size), b = GetReg(size, reg_);
             WriteRM(size, b);
             SetReg(size, reg_, a);

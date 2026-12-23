@@ -475,6 +475,27 @@ std::vector<Form> Forms() {
         add("pmovmskb eax,xmm9", enc(0x66, {0x0F, 0xD7}, 0, 9, false, -1), K::Keep, 128, 9, 0, false);
         add("pmovmskb r13d,xmm1", enc(0x66, {0x0F, 0xD7}, 13, 1, false, -1), K::Keep, 128, 1, 13, false);
     }
+    // 8-bit xchg / cmpxchg with memory (std::atomic<bool>), then every lockable form with a memory destination again with LOCK.
+    for (int r : {1, 11}) {
+        bool rex = false;
+        add("xchg " + RegName(MEM, 8, false) + "," + RegName(r, 8, r > 7), Enc(8, {0x86}, r, MEM, false, &rex), K::Keep, 8, MEM, r, rex);
+        Form* x = add("cmpxchg " + RegName(MEM, 8, false) + "," + RegName(r, 8, r > 7), Enc(8, {0x0F, 0xB0}, r, MEM, false, &rex), K::Arith, 8, MEM, r, rex);
+        x->cmpxchg = true;
+    }
+    {
+        static const std::set<std::string> kLockable = {"add", "or", "adc", "sbb", "and", "sub", "xor", "inc", "dec", "not", "neg", "bts", "btr", "btc", "xchg", "cmpxchg"};
+        std::vector<Form> locked;
+        for (const Form& x : f) {
+            const size_t sp = x.name.find(' ');
+            if (sp == std::string::npos || !kLockable.count(x.name.substr(0, sp))) continue;
+            const std::string dst = x.name.substr(sp + 1, x.name.find(',') - sp - 1);
+            if (dst.find("[m]") == std::string::npos) continue;
+            locked.push_back(x);
+            locked.back().name = "lock " + x.name;
+            locked.back().bytes.insert(locked.back().bytes.begin(), 0xF0);
+        }
+        f.insert(f.end(), locked.begin(), locked.end());
+    }
     // xadd 8/16/32/64, register and memory, with and without lock (rm == reg included).
     for (int w : widths) {
         for (auto [r, m] : pairs(w)) {

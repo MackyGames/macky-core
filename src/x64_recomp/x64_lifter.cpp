@@ -747,6 +747,22 @@ private:
         if (!d_->Mem()) return Wr(d_->rm, w, v);
         return St(w) + "(p_, " + v + ");";
     }
+    // LOCK r/m (or XCHG): p_ is writable and does not cross 16 bytes; a split lock is the interpreter's.
+    bool Atomic() const { return d_->lock && d_->Mem(); }
+    std::string LockedP(int w) const { return "uint8_t* p_ = " + P(w / 8, true) + "; " + SplitExit(w); }
+    std::string SplitExit(int w) const {
+        return w == 8 ? std::string()
+                      : "if (__builtin_expect(MX_SPLIT(p_, " + std::to_string(w / 8) + "), 0)) MX_X(" + Hex(d_->va) + ", kX64ExitInterp) ";
+    }
+    // LOCK ALU r/m, v: a_ is the value found, then the flags of the same operation. ADC / SBB have no ARM64 atomic.
+    std::string LockedAlu(int op, int w, const std::string& v) const {
+        static const char* const kFn[8] = {"mx_xadd", "mx_xor_", nullptr, nullptr, "mx_xand", "mx_xsub", "mx_xxor", nullptr};
+        const std::string W = std::to_string(w), n = std::to_string(op);
+        std::string s = LockedP(w) + "const uint64_t v_ = " + v + "; ";
+        if (kFn[op]) return s + "const uint64_t a_ = " + kFn[op] + "<" + W + ">(p_, v_); (void)mx_alu<" + W + ">(" + n + ", a_, v_, MXFA);";
+        return s + "const bool c_ = cf; uint64_t a_ = mx_ld" + W + "(p_); for (;;) { cf = c_; const uint64_t r_ = mx_alu<" + W + ">(" + n +
+               ", a_, v_, MXFA); if (mx_cas<" + W + ">(p_, a_, r_)) break; }";
+    }
     std::string ImmW(int w) const { return Hex(static_cast<uint64_t>(d_->imm) & (w == 64 ? ~0ull : ((1ull << w) - 1))); }
 
     void Out(uint64_t rip, const char* code) { o_ += "  MX_X(" + Hex(rip) + ", " + code + ")\n"; }
@@ -945,7 +961,9 @@ bool FnEmitter::Map0(const struct Insn& d) {
             return true;
         }
         const bool to_rm = form < 2;
-        if (to_rm) {
+        if (to_rm && Atomic() && op != 7) {
+            Line(LockedAlu(op, w, Rd(d.reg, w)));
+        } else if (to_rm) {
             std::string s = LoadRm(w, "a_", op != 7) + " uint64_t r_ = mx_alu<" + W + ">(" + std::to_string(op) + ", a_, " + Rd(d.reg, w) + ", MXFA);";
             if (op != 7) s += " " + StoreRm(w, "r_");
             Line(s);
@@ -959,6 +977,10 @@ bool FnEmitter::Map0(const struct Insn& d) {
     if (o == 0x80 || o == 0x81 || o == 0x83) {
         const int w = Width8(o == 0x80);
         const int op = d.reg & 7;
+        if (Atomic() && op != 7) {
+            Line(LockedAlu(op, w, ImmW(w)));
+            return true;
+        }
         std::string s = LoadRm(w, "a_", op != 7) + " uint64_t r_ = mx_alu<" + std::to_string(w) + ">(" + std::to_string(op) + ", a_, " + ImmW(w) + ", MXFA);";
         if (op != 7) s += " " + StoreRm(w, "r_");
         Line(s);
@@ -976,7 +998,8 @@ bool FnEmitter::Map0(const struct Insn& d) {
     }
     if (o == 0x86 || o == 0x87) {
         const int w = Width8(o == 0x86);
-        Line(LoadRm(w, "a_", true) + " uint64_t b_ = " + Rd(d.reg, w) + "; " + StoreRm(w, "b_") + " " + Wr(d.reg, w, "a_"));
+        if (d.Mem()) Line(LockedP(w) + "const uint64_t a_ = mx_xchg<" + std::to_string(w) + ">(p_, " + Rd(d.reg, w) + "); " + Wr(d.reg, w, "a_")); // always locked
+        else Line(LoadRm(w, "a_", true) + " uint64_t b_ = " + Rd(d.reg, w) + "; " + StoreRm(w, "b_") + " " + Wr(d.reg, w, "a_"));
         return true;
     }
     if (o >= 0x88 && o <= 0x8B) {
@@ -1084,10 +1107,12 @@ bool FnEmitter::Map0(const struct Insn& d) {
                 Line(LoadRm(w, "a_", false) + " (void)mx_logic<" + W + ">(a_ & " + ImmW(w) + ", MXFA);");
                 return true;
             case 2:
-                Line(LoadRm(w, "a_", true) + " " + StoreRm(w, "~a_"));
+                if (Atomic()) Line(LockedP(w) + "(void)mx_xxor<" + W + ">(p_, ~0ull);");
+                else Line(LoadRm(w, "a_", true) + " " + StoreRm(w, "~a_"));
                 return true;
             case 3:
-                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_neg<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                if (Atomic()) Line(LockedP(w) + "uint64_t a_ = mx_ld" + W + "(p_); while (!mx_cas<" + W + ">(p_, a_, mx_neg<" + W + ">(a_, MXFA))) {}");
+                else Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_neg<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
                 return true;
             case 4: case 5: {
                 const bool sgn = (d.reg & 7) == 5;
@@ -1116,10 +1141,12 @@ bool FnEmitter::Map0(const struct Insn& d) {
         const std::string W = std::to_string(w);
         switch (d.reg & 7) {
             case 0:
-                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_inc<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                if (Atomic()) Line(LockedP(w) + "(void)mx_inc<" + W + ">(mx_xadd<" + W + ">(p_, 1), MXFA);");
+                else Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_inc<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
                 return true;
             case 1:
-                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_dec<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                if (Atomic()) Line(LockedP(w) + "(void)mx_dec<" + W + ">(mx_xsub<" + W + ">(p_, 1), MXFA);");
+                else Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_dec<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
                 return true;
             case 6:
                 if (o == 0xFE || d.o16) return false;
@@ -1643,8 +1670,27 @@ bool FnEmitter::Map1(const struct Insn& d) {
         Line(LoadRm(sw, "b_", false) + " " + Wr(d.reg, w, v));
         return true;
     }
-    if (o == 0xC0 || o == 0xC1) { // xadd (lock: guest threads run one at a time, as in the interpreter)
+    if (o == 0xAE && !d.Mem() && !d.rep && !d.repne && !d.o16 && (d.reg & 7) >= 5) { // lfence / mfence / sfence
+        if ((d.reg & 7) != 5) Line("__atomic_thread_fence(__ATOMIC_SEQ_CST);"); // loads are already ordered
+        return true;
+    }
+    if ((o == 0xB0 || o == 0xB1) && d.Mem()) { // cmpxchg: a 32-bit one always writes eax (as the interpreter does)
+        const int w = Width8(o == 0xB0);
+        const std::string W = std::to_string(w), old = "const uint64_t o_ = " + Rd(0, w) + "; ";
+        const std::string end = " (void)mx_sub<" + W + ">(o_, a_, false, MXFA); " +
+                                (w == 32 ? Wr(0, w, "a_") : "if (!zf) { " + Wr(0, w, "a_") + " }");
+        if (d.lock) Line(LockedP(w) + old + "uint64_t a_ = o_; (void)mx_cas<" + W + ">(p_, a_, " + Rd(d.reg, w) + ");" + end);
+        else Line(LoadRm(w, "a_", true) + " " + old + "if (a_ == o_) " + St(w) + "(p_, " + Rd(d.reg, w) + ");" + end);
+        return true;
+    }
+    if (o == 0xC0 || o == 0xC1) { // xadd
         const int w = Width8(o == 0xC0);
+        if (Atomic()) {
+            const std::string W = std::to_string(w);
+            Line(LockedP(w) + "const uint64_t b_ = " + Rd(d.reg, w) + "; const uint64_t a_ = mx_xadd<" + W + ">(p_, b_); (void)mx_add<" + W +
+                 ">(a_, b_, false, MXFA); " + Wr(d.reg, w, "a_"));
+            return true;
+        }
         Line(LoadRm(w, "a_", true) + " uint64_t b_ = " + Rd(d.reg, w) + "; uint64_t r_ = mx_add<" + std::to_string(w) + ">(a_, b_, false, MXFA); " +
              Wr(d.reg, w, "a_") + " " + StoreRm(w, "r_"));
         return true;
@@ -1661,6 +1707,12 @@ bool FnEmitter::Map1(const struct Insn& d) {
         else // the register offset is signed and reaches past the operand
             t += "uint8_t* p_ = MX_P(" + Ea() + " + (uint64_t)((i_ >> " + std::to_string(w == 64 ? 6 : w == 32 ? 5 : 4) + ") * " +
                  std::to_string(w / 8) + "), " + std::to_string(w / 8) + ", " + (kind ? "1" : "0") + ", " + Hex(d.va) + "); uint64_t a_ = " + Ld(w) + "(p_);";
+        if (kind && Atomic()) { // a_ was only read for the address: the bit is the one the atomic operation found
+            t += " " + SplitExit(w) + "a_ = " + (kind == 1 ? "mx_xor_<" : kind == 2 ? "mx_xand<" : "mx_xxor<") + W + ">(p_, " +
+                 (kind == 2 ? "~(1ull << n_)" : "1ull << n_") + "); cf = (a_ >> n_) & 1;";
+            Line(t);
+            return true;
+        }
         t += " cf = (a_ >> n_) & 1;";
         if (kind) t += " " + StoreRm(w, kind == 1 ? "a_ | (1ull << n_)" : kind == 2 ? "a_ & ~(1ull << n_)" : "a_ ^ (1ull << n_)");
         Line(t);
@@ -1712,14 +1764,60 @@ MXI uint8_t* mx_tr(X64State& s, uint64_t va, uint64_t n, int w) {
     if (__builtin_expect(off < s.win[0].size && n <= s.win[0].size - off, 1)) return s.win[0].host + off;
     return mx_tr_slow(s, va, n, w);
 }
-MXI uint64_t mx_ld8(const uint8_t* p) { return *p; }
-MXI uint64_t mx_ld16(const uint8_t* p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
-MXI uint64_t mx_ld32(const uint8_t* p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
-MXI uint64_t mx_ld64(const uint8_t* p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
-MXI void mx_st8(uint8_t* p, uint64_t v) { *p = (uint8_t)v; }
-MXI void mx_st16(uint8_t* p, uint64_t v) { uint16_t x = (uint16_t)v; __builtin_memcpy(p, &x, 2); }
-MXI void mx_st32(uint8_t* p, uint64_t v) { uint32_t x = (uint32_t)v; __builtin_memcpy(p, &x, 4); }
-MXI void mx_st64(uint8_t* p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
+// Guest memory order. x86 keeps every load after the loads before it and every store after all of them (TSO); ARM64 does
+// not. MX_ORDER 1 (default): acquire loads and release stores (LDAPR / STLR), which only leave store -> load free, as x86
+// does. They fault across a 16-byte boundary, so those accesses, and 16-byte vectors, use a plain access and a barrier.
+// 0: plain accesses, for guest threads that run one at a time (measurements only).
+#ifndef MX_ORDER
+#define MX_ORDER 1
+#endif
+#define MX_PLAIN(T, W) \
+    MXI uint64_t mx_ldp##W(const uint8_t* p) { T v; __builtin_memcpy(&v, p, sizeof v); return v; } \
+    MXI void mx_stp##W(uint8_t* p, uint64_t v) { const T x = (T)v; __builtin_memcpy(p, &x, sizeof x); }
+MX_PLAIN(uint8_t, 8)
+MX_PLAIN(uint16_t, 16)
+MX_PLAIN(uint32_t, 32)
+MX_PLAIN(uint64_t, 64)
+#if MX_ORDER
+#define MX_FITS(p, n) __builtin_expect(((uintptr_t)(p) & 15) <= 16 - (n), 1)
+#define MX_ORDERED(T, W) \
+    MXI uint64_t mx_ld##W(const uint8_t* p) { \
+        if (sizeof(T) == 1 || MX_FITS(p, sizeof(T))) return __atomic_load_n((const T*)p, __ATOMIC_ACQUIRE); \
+        const uint64_t v = mx_ldp##W(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; } \
+    MXI void mx_st##W(uint8_t* p, uint64_t v) { \
+        if (sizeof(T) == 1 || MX_FITS(p, sizeof(T))) { __atomic_store_n((T*)p, (T)v, __ATOMIC_RELEASE); return; } \
+        __atomic_thread_fence(__ATOMIC_RELEASE); mx_stp##W(p, v); }
+#else
+#define MX_ORDERED(T, W) \
+    MXI uint64_t mx_ld##W(const uint8_t* p) { return mx_ldp##W(p); } \
+    MXI void mx_st##W(uint8_t* p, uint64_t v) { mx_stp##W(p, v); }
+#endif
+MX_ORDERED(uint8_t, 8)
+MX_ORDERED(uint16_t, 16)
+MX_ORDERED(uint32_t, 32)
+MX_ORDERED(uint64_t, 64)
+// LOCK and XCHG with memory: one atomic access and a full barrier (LSE acquire + release), on naturally shared bytes. Every
+// caller first tests MX_FITS: an operand across a 16-byte boundary (a split lock) leaves for the interpreter.
+template <int W> struct mx_ut { typedef uint64_t t; };
+template <> struct mx_ut<8> { typedef uint8_t t; };
+template <> struct mx_ut<16> { typedef uint16_t t; };
+template <> struct mx_ut<32> { typedef uint32_t t; };
+#define MX_SPLIT(p, n) (((uintptr_t)(p) & 15) > 16 - (n))
+#define MX_AT(name, fn) template <int W> MXI uint64_t name(uint8_t* p, uint64_t v) { \
+    typedef typename mx_ut<W>::t T; return fn((T*)p, (T)v, __ATOMIC_SEQ_CST); }
+MX_AT(mx_xadd, __atomic_fetch_add)
+MX_AT(mx_xsub, __atomic_fetch_sub)
+MX_AT(mx_xand, __atomic_fetch_and)
+MX_AT(mx_xor_, __atomic_fetch_or)
+MX_AT(mx_xxor, __atomic_fetch_xor)
+MX_AT(mx_xchg, __atomic_exchange_n)
+// Compare and swap; `e` gets the value found. A CASAL that fails is no barrier on ARM64, while x86's always is.
+template <int W> MXI bool mx_cas(uint8_t* p, uint64_t& e, uint64_t v) {
+    typedef typename mx_ut<W>::t T; T x = (T)e;
+    const bool ok = __atomic_compare_exchange_n((T*)p, &x, (T)v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(!ok, 0)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    e = x; return ok;
+}
 // SSE: xmm i is the low 16 bytes of s.ymm + 32 * i (the interpreter's registers); clang vector types.
 typedef uint64_t mxq __attribute__((vector_size(16)));
 typedef uint32_t mxd __attribute__((vector_size(16)));
@@ -1730,8 +1828,17 @@ typedef int16_t mxsw __attribute__((vector_size(16)));
 typedef int8_t mxsb __attribute__((vector_size(16)));
 MXI mxq mx_xl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i, 16); return v; }
 MXI void mx_xs(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); }
+#if MX_ORDER // two ordered halves: x86 promises no more for 16 bytes, and a barrier per access is ~14x slower in a copy loop
+MXI mxq mx_vl(const uint8_t* p) {
+    if (__builtin_expect(((uintptr_t)p & 7) == 0, 1)) { const uint64_t a = __atomic_load_n((const uint64_t*)p, __ATOMIC_ACQUIRE), b = __atomic_load_n((const uint64_t*)(p + 8), __ATOMIC_ACQUIRE); return (mxq){a, b}; }
+    mxq v; __builtin_memcpy(&v, p, 16); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+MXI void mx_vs(uint8_t* p, mxq v) {
+    if (__builtin_expect(((uintptr_t)p & 7) == 0, 1)) { __atomic_store_n((uint64_t*)p, v[0], __ATOMIC_RELEASE); __atomic_store_n((uint64_t*)(p + 8), v[1], __ATOMIC_RELEASE); return; }
+    __atomic_thread_fence(__ATOMIC_RELEASE); __builtin_memcpy(p, &v, 16); }
+#else
 MXI mxq mx_vl(const uint8_t* p) { mxq v; __builtin_memcpy(&v, p, 16); return v; }
 MXI void mx_vs(uint8_t* p, mxq v) { __builtin_memcpy(p, &v, 16); }
+#endif
 // AVX: bits 255:128 of ymm i; a 128-bit VEX write zeroes them (mx_xz).
 MXI mxq mx_yl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i + 16, 16); return v; }
 MXI void mx_ys(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i + 16, &v, 16); }

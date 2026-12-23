@@ -968,6 +968,13 @@ if(MACKY_BUILD_TESTS)
     add_dependencies(test_x64_lifter_roots macky_recomp)
     add_test(NAME x64_lifter_roots COMMAND test_x64_lifter_roots $<TARGET_FILE:macky_recomp>)
 
+    # x86 memory ordering of the native modules' accesses (compiles the module prelude with clang++ at run time).
+    add_executable(test_x64_memory_order tests/test_x64_memory_order.cpp)
+    target_link_libraries(test_x64_memory_order PRIVATE macky_core)
+    target_compile_definitions(test_x64_memory_order PRIVATE MACKY_X64_RECOMP_SRC="${CMAKE_SOURCE_DIR}/src/x64_recomp")
+    add_test(NAME x64_memory_order COMMAND test_x64_memory_order)
+    set_tests_properties(x64_memory_order PROPERTIES RUN_SERIAL TRUE)
+
     add_executable(test_x64_hybrid
         tests/test_x64_hybrid.cpp
     )

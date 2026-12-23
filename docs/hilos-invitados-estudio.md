@@ -306,6 +306,66 @@ Before: 369,303,088 steps, stopping at `GetLogicalProcessorInformation`. Now: **
 
 **`NtQueryPerformanceCounter` (syscall 0x18) implemented** on the virtual clock (10 MHz, like `QueryPerformanceCounter`). Experiment with the main thread asleep for 300 virtual seconds in `GetAdaptersInfo` [C]: thread A passes its 60 s check (7 `NtQueryPerformanceCounter`, `SystemFunction036`, `malloc`/`memcmp`) and the anti-tamper creates more threads (`0x14378dc1c`, which exits; `0x1437a5c98`, and others that wait on event `0x138`). The run stops at **`kernelbase!TerminateThread`** (import without a shim, 441,331,712 steps): terminating another thread is step 4 of the plan, and that is the next wall for the threads once the main thread advances.
 
+## 11. Audit for `concurrent` (2026-12-22, lote 124, branch `feat/x64-concurrent-threads`)
+
+Sections 4 to 7 predate the native translator (lotes 100+). This is the same question asked of today's code: what do guest threads share, what protects it, and what breaks once two of them run at the same time. [C] = read in the code, [M] = measured.
+
+### 11.1 What is shared
+
+Today one rule protects everything: only the token holder runs guest code, interpreter, hooks or shims (`sched_mu_` only guards who holds it).
+
+| Structure | Where | What breaks without the token |
+|---|---|---|
+| Memory map `segs_`, its `last_` cache | `X64GuestMemory` | Readers during `Map` / `Unmap`; `last_` is written by every read. Freed host memory under a reader |
+| Windows: 8 per thread (`X64State::win`), 4,096 shared (`NativeModules::windows`) | `x64_native.cpp` | The shared table tears. Worse: translated code keeps using a window after `Unmap`, a new guard page, `ResetWriteWatch` or a page made writable. The epoch is only looked at on the next hook |
+| Guest accesses | `mx_ld*` / `mx_st*`, interpreter | No x86 order on ARM64; `LOCK` and `XCHG` were a plain load and store |
+| Heap `heap_free_`, `VirtualAlloc` regions, guard pages, dirty pages | `x64_hybrid.cpp` | Plain containers |
+| `KObject`s, handle table, critical sections, SRW, condvars, `_Mtx_*`, `InitOnce` | `x64_shims_crt.cpp` | Their state is read, tested and written in separate steps. Predicates consume objects |
+| Trampolines (`trampolines_`, a vector) | `x64_hybrid.cpp` | `DispatchImport` holds an element while the shim runs; `GetProcAddress` on another thread can move it |
+| Loader lists, export views, guest DLLs, TLS templates | `x64_hybrid.cpp`, `pe64_loader.cpp` | Plain containers and guest lists relinked in several steps |
+| Exceptions, self-decrypting code | `x64_exceptions.cpp` | State is already per thread. The code pages are not: another thread may be running the function being decrypted |
+| Verification: `NativeModule::state`, `code_epoch`, `page_writable` | `x64_native.cpp` | Translated code reads `state` (`fn_ok`) without a hook |
+| Hook results: `native_->pending`, `native_stop_`, `nested_abandoned_`, `stats` | `x64_native.cpp` | One slot for all threads: one thread would rethrow another's exception |
+| D3D12 bridge | `x64_d3d12_bridge.cpp` (owner: `dx-dxgi-d3d12`) | No lock on the guest side: command lists, descriptor heaps, live-heap list. Completion handlers already use atomics |
+| WASAPI | `x64_shims_wasapi.cpp` | The ring has one producer (guest) and one consumer (device), with atomics: correct as it is. Stream objects are plain |
+| Winsock, WinHTTP, thread pool, user32 | their shims | Several have a mutex of their own against *host* threads, none covers all their state |
+| Clock | steps / rate, jumps when all sleep | Steps of several threads add up faster than time, and "all asleep" is no longer a moment anybody owns |
+| Shutdown, stops, termination, suspension | `StopThreads`, `ReportThreadStop` | All assume that every other thread is parked at a safe point |
+
+About 45 places outside the scheduler block, yield or run host work. They already tolerate another thread running meanwhile, and any `CallGuest` can already lose the token at a quantum.
+
+### 11.2 Order: one executor lock first, not the lock per structure of section 4
+
+Locks per structure (loader, objects, memory, heap, trampolines) mean auditing ~40,000 lines of shims before the first run, for 3.5 % of the time. Where the time goes at the menu [M, lote 123 `s7.txt`]: translated code 68.6 %, windows 9.2 %, interpreter and loop 7.1 %, AppKit 5.1 % (host main thread), imports 3.5 %, hooks 3.2 %.
+
+So `concurrent` is staged:
+
+1. **Translated code runs without any lock**, with the two paths it uses most: window hits and calls into verified functions. **Everything else (interpreter, shims, syscalls, scheduler) runs under one lock**, which takes the place of the token. The shims keep today's guarantee unchanged.
+2. Later, by measurement, take hot functions out of that lock.
+
+Rules that make it sound:
+
+- **Restricting memory is a shoot-down.** Whoever unmaps, guards, re-arms a write watch or makes an image page writable holds the lock, sets the budget of every thread in translated code to 0 and waits until each one has left it. Every loop and every function entry checks the budget, so the wait is short. A thread that needs the lock inside a memory hook does not sleep on it: it backs out to a safe point.
+- **Out of translated code = safe point:** registers are in `X64Thread::cpu`. Suspend, terminate, end of run and shutdown use the same mechanism.
+- **The lock is a full barrier**, like the interlocked operation inside the Windows primitives.
+- **Waits** keep their predicates, evaluated under the lock by whoever may have changed them. Each thread sleeps on its own address.
+- **The clock is the wall clock**, and nothing jumps.
+
+### 11.3 Realistic gain
+
+With ~18 % of guest time under the lock, Amdahl's bound is ~5.5x. The longest thread also limits: the main thread uses ~20 ms per frame and the busiest of the six workers ~25 ms of the ~190 ms. Lock contention, memory-hook misses and dependencies between main thread and workers take their part. **Estimate: 2x to 4x (10 to 20 frames/s).** Not measured yet.
+
+The other lever is the speed of one thread: ~163 M x86 instructions/s, ~25 cycles each, mostly address translation. It multiplies with this one and does not replace it: 59 % of the time is in six workers that take turns. Order kept: threads first, then address translation.
+
+### 11.4 Memory order (stage B, done)
+
+- **Emission:** acquire loads (`LDAPR`) and release stores (`STLR`), as in KB `nativeps5/cpu-translation-and-runtime#memory-ordering-x86-tso-on-arm64`. They fault across 16 bytes, so those accesses are plain plus a barrier. 16-byte vectors are two ordered halves when 8-byte aligned.
+- **No stack exemption.** That same KB section measured that treating `rsp` / `rbp` accesses as private is unsound.
+- **`LOCK` and `XCHG`** are LSE atomics in translated code (`cmpxchg` no longer goes through the step hook) and a compare and swap in the interpreter, which repeats the instruction if it loses. A `CASAL` that fails is not a barrier on ARM64, so a `DMB` follows it.
+- **Cost [M]:** in the FMOD mixer (probe, 64 instances, 5 runs each) about +4 % host instructions per guest instruction and between +1 % and +7 % cycles, inside the noise of the runs. In a copy loop, a barrier per vector was ~14 times slower than two ordered halves (17-18 ms against 1.25 ms), which decided the vector form. One module serves both modes.
+- **Known gap:** a locked operand that crosses 16 bytes (split lock) is not atomic. The interpreter runs it as a plain load and store.
+- **Tests:** `x64_memory_order` runs litmus tests over the module prelude, with the unordered build as a control that must fail. `x64_certify` compares every `LOCK` form with Rosetta.
+
 ## Sources
 
 - Code: `include/macky/x64_recomp/x64_hybrid.hpp`, `src/x64_recomp/x64_hybrid.cpp`, `src/x64_recomp/x64_shims_crt.cpp`, `src/x64_recomp/x64_exceptions.cpp`, `include/macky/x64_recomp/x64_shims_user32_windows.hpp`, `include/macky/x86_hybrid.hpp`.
