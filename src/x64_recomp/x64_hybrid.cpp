@@ -2904,6 +2904,8 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     last_refresh_ns_ = 0;
     lock_stats_ = LockStats{};
     wake_stats_ = WakeStats{};
+    host_event_ = false;
+    host_events_pending_ = 0;
     wall_anchor_us_ = clock_sync::HostMicros(); // virtual 0 = now (the policy itself survives Reset)
     last_query_host_us_ = 0;
     clock_sync_stats_ = ClockSyncStats{};

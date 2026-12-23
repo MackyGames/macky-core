@@ -479,7 +479,8 @@ public:
     };
     LockStats GetLockStats() const { return lock_stats_; }
     // MACKY_X64_WAKE_TRACE=1 (off by default: it reads the clock at every lock): what the executor lock is held for, in the
-    // [perf] x64 wake scan line of MACKY_PERF_LOG. Everything here changes with the lock held.
+    // [perf] x64 wake scan line of MACKY_PERF_LOG. Everything here changes with the lock held. socket_polls and socket_calls
+    // count always.
     struct WakeStats {
         uint64_t held_ns = 0;                                    // the lock, by guest threads, whatever for
         uint64_t scans = 0, asked = 0, scan_ns = 0;              // WakeReady: calls, waits it evaluated, time
@@ -507,6 +508,12 @@ public:
     // slices and re-checks the waits, up to the wait's real duration, instead of jumping the clock or reporting a deadlock.
     // Token held; set at registration time.
     void AddHostWakeSource(std::function<bool(uint32_t tid)> wakeable) { host_wake_.push_back(std::move(wakeable)); }
+    // Concurrent mode: a host thread saw something that a wait poller (X64AddWaitPoller) will turn into the end of a wait. Makes one
+    // blocked guest thread look at all the waits, for nobody else may be running. From any thread but a guest's; gives up when
+    // `quit` is set, because the host may hold the executor lock while it stops that thread.
+    void HostEvent(const std::atomic<bool>& quit);
+    // How many things HostEvent may still be called for: while there are any, guest threads that all wait are not a deadlock. Lock held.
+    void SetHostEventsPending(size_t n) { host_events_pending_ = n; }
     // Long host work that touches no guest-visible state (a network exchange, generating a key): `work` runs on a host thread
     // while the current guest thread waits without the execution token, so the others, the audio mixer among them, keep running.
     // It must own what it uses (shared_ptr captures): when the thread is killed meanwhile, it is left to finish alone. Guest
@@ -915,6 +922,8 @@ private:
     bool RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code);
     friend struct X64InlineCall;
     bool OnlyWaitersLeft();
+    bool host_event_ = false;        // HostEvent: whoever leaves its wait next looks at the others too
+    size_t host_events_pending_ = 0;
     void NoteImportHold(const Trampoline& t, uint64_t ns); // MACKY_X64_LOCK_TRACE=<s>: imports by calls and by time
     std::map<const Trampoline*, std::pair<uint64_t, uint64_t>> import_holds_;
     void ReportDeadlock(X64Thread& t);

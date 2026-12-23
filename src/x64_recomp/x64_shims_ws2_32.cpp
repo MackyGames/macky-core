@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -175,6 +176,59 @@ struct Sock {
     int family = 0, type = 0, proto = 0;
 };
 
+// Concurrent mode: a host thread in kevent() says when a pending overlapped receive has something to read, so that looking at the
+// waits, which every guest thread does after nearly every import, costs no system call.
+class RecvWatch {
+public:
+    explicit RecvWatch(X64HybridExecutor& ex) : ex_(ex), kq_(::kqueue()) {
+        struct kevent ev;
+        EV_SET(&ev, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        if (kq_ < 0 || ::kevent(kq_, &ev, 1, nullptr, 0, nullptr) != 0) Broken();
+        else thread_ = std::thread([this] { Loop(); });
+    }
+    ~RecvWatch() {
+        if (thread_.joinable()) {
+            quit_.store(true, std::memory_order_relaxed);
+            struct kevent ev;
+            EV_SET(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+            ::kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+            thread_.join();
+        }
+        if (kq_ >= 0) ::close(kq_);
+    }
+    RecvWatch(const RecvWatch&) = delete;
+    RecvWatch& operator=(const RecvWatch&) = delete;
+    // One report the next time `fd` has data, an error or the end of the stream; at once if it has it already. close() disarms it.
+    void Arm(int fd) {
+        struct kevent ev;
+        EV_SET(&ev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
+        if (::kevent(kq_, &ev, 1, nullptr, 0, nullptr) != 0) Broken();
+    }
+    // Something was reported since the last call.
+    bool Take() { return broken_ || (ready_.load(std::memory_order_relaxed) && ready_.exchange(false, std::memory_order_acquire)); }
+
+private:
+    void Broken() {
+        if (!broken_) std::fprintf(stderr, "[ws2_32] kqueue: %s; pending receives are polled\n", std::strerror(errno));
+        broken_ = true;
+    }
+    void Loop() {
+        for (;;) {
+            struct kevent evs[16];
+            const int n = ::kevent(kq_, nullptr, 0, evs, 16, nullptr);
+            if (quit_.load(std::memory_order_relaxed)) return;
+            if (n <= 0) continue; // EINTR
+            ready_.store(true, std::memory_order_release); // before the lock: a thread that blocks after it sees this
+            ex_.HostEvent(quit_);
+        }
+    }
+    X64HybridExecutor& ex_;
+    int kq_;
+    bool broken_ = false; // executor lock
+    std::atomic<bool> ready_{false}, quit_{false};
+    std::thread thread_;
+};
+
 struct State {
     std::mutex mu;
     uint32_t startups = 0;
@@ -194,6 +248,7 @@ struct State {
         uint64_t ov = 0, event = 0;
     };
     std::vector<PendingRecv> pending;
+    std::unique_ptr<RecvWatch> watch; // concurrent mode, from the first pending receive on
     std::set<uint32_t> host_waits; // guest threads in WaitForHost (AddHostWakeSource); token held
     // Result of each completed OVERLAPPED (Winsock error, flags) for WSAGetOverlappedResult.
     std::map<uint64_t, std::pair<uint32_t, uint32_t>> ov_result;
@@ -550,10 +605,10 @@ bool TryRecv(State& st, X64HybridExecutor& e, const State::PendingRecv& p, uint3
 
 // The wait poller: completes every pending receive that has a datagram (or an error) now.
 void PumpPending(State& st, X64HybridExecutor& e) {
-    struct Note { // MACKY_X64_WAKE_TRACE
+    struct Note {
         X64HybridExecutor& e;
         uint64_t calls = 0, from = X64HybridExecutor::WakeTrace() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-        ~Note() { if (from) e.NoteSocketPoll(calls, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from); }
+        ~Note() { e.NoteSocketPoll(calls, from ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from : 0); }
     } note{e};
     for (size_t i = 0; i < st.pending.size();) {
         ++note.calls;
@@ -566,6 +621,25 @@ void PumpPending(State& st, X64HybridExecutor& e) {
     }
 }
 
+void AddPending(State& st, X64HybridExecutor& e, State::PendingRecv p, int fd) {
+    st.pending.push_back(std::move(p));
+    if (e.ThreadMode() != X64ThreadMode::Concurrent) return;
+    e.SetHostEventsPending(st.pending.size());
+    if (!st.watch) st.watch = std::make_unique<RecvWatch>(e);
+    st.watch->Arm(fd);
+}
+
+// What the waits call. Serial mode asks the sockets every time, as its schedule always did.
+void PollPending(State& st, X64HybridExecutor& e) {
+    if (st.pending.empty()) return;
+    if (!st.watch) return PumpPending(st, e);
+    if (!st.watch->Take()) return;
+    PumpPending(st, e);
+    for (const auto& p : st.pending) // those with nothing to read yet, or whose datagram another receive took
+        if (int fd; st.Fd(p.socket, fd)) st.watch->Arm(fd);
+    e.SetHostEventsPending(st.pending.size());
+}
+
 // closesocket / WSACleanup: the socket's pending receives end with WSA_OPERATION_ABORTED (all of them when socket == 0).
 void AbortPending(State& st, X64HybridExecutor& e, uint64_t socket) {
     for (size_t i = 0; i < st.pending.size();) {
@@ -574,6 +648,7 @@ void AbortPending(State& st, X64HybridExecutor& e, uint64_t socket) {
         st.pending.erase(st.pending.begin() + static_cast<std::ptrdiff_t>(i));
         CompleteOverlapped(st, e, p.ov, p.event, kWsaOperationAborted, 0, 0);
     }
+    if (st.watch) e.SetHostEventsPending(st.pending.size());
 }
 
 bool InterfaceAddresses(std::vector<std::vector<uint8_t>>& out) {
@@ -751,6 +826,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         if (--st->startups == 0) {
             st->CloseAll();
             AbortPending(*st, e, 0);
+            st->watch.reset(); // with its thread: it never waits for the lock held here once told to quit
         }
         return Ok(cpu, e);
     });
@@ -1033,7 +1109,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
         e.WriteU64(ov, kStatusPending);
         e.WriteU64(ov + 8, 0);
         st->ov_result.erase(ov);
-        st->pending.push_back(std::move(p));
+        AddPending(*st, e, std::move(p), fd);
         return Fail(cpu, e, kWsaIoPending);
     };
     // int WSASend(SOCKET, LPWSABUF, DWORD count, LPDWORD sent, DWORD flags, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE)
@@ -1066,7 +1142,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             State* sp = st.get();
             for (;;) {
                 const auto r = e.BlockCurrentThread([sp, &e, ov] {
-                    PumpPending(*sp, e);
+                    PollPending(*sp, e);
                     uint64_t v = kStatusPending;
                     e.ReadU64(ov, v);
                     return v != kStatusPending;
@@ -1096,7 +1172,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
     // Weak: the hook registry outlives the executor, the sockets must not.
     X64AddWaitPoller(ex, [weak = std::weak_ptr<State>(st)](X64HybridExecutor& e) {
         const auto sp = weak.lock();
-        if (sp && !sp->pending.empty()) PumpPending(*sp, e);
+        if (sp) PollPending(*sp, e);
     });
 
     // ---- options ----------------------------------------------------------------------------------------------------

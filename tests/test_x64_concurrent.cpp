@@ -4,11 +4,15 @@
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_ws2_32.hpp"
 
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using macky::X64CpuState;
@@ -846,6 +851,92 @@ void Events(const Image& im, const Config& c) {
     CHECK(l.late_wakes == 0); // nobody had to find out on its own
 }
 
+// Overlapped receives: a datagram ends a wait while every guest thread is blocked, for ever and on other things (no deadlock, no
+// self check 100 ms later), a second receive on the same socket stays armed, and threads that run do not ask the socket.
+void Sockets(const Image& im, const Config& c) {
+    if (c.mode == X64ThreadMode::Serial) return; // it polls: test_x64_ws2_32
+    Guest g(im, c.module, c.mode);
+    macky::RegisterX64Ws2_32Shims(g.ex);
+    const auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> a) {
+        const uint64_t r = g.ex.CallGuest(g.ex.AddImportTrampoline(dll, fn), a);
+        CHECK(!g.ex.GuestCallFailed());
+        return r;
+    };
+    const auto at = [](uint64_t off) { return Guest::kShared + off; };
+    constexpr uint64_t kTurns = 200 / kSlow, kSa = 0x1700, kLen = 0x1720, kFlags = 0x1728;
+    CHECK(call("ws2_32.dll", "WSAStartup", {0x0202, at(0x4000)}) == 0);
+    const uint64_t s = call("ws2_32.dll", "socket", {2, 2, 17});
+    g.Set(kSa, 0x0100007F00000002ull); // AF_INET, any port, 127.0.0.1
+    g.Set(kSa + 8, 0);
+    CHECK(call("ws2_32.dll", "bind", {s, at(kSa), 16}) == 0);
+    g.Set(kLen, 16);
+    CHECK(call("ws2_32.dll", "getsockname", {s, at(kSa), at(kLen)}) == 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = static_cast<in_port_t>(g.Get(kSa) >> 16);
+    const int out = ::socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(out >= 0);
+    const uint64_t never = call("kernel32.dll", "CreateEventW", {0, 0, 0, 0}), done = call("kernel32.dll", "CreateEventW", {0, 0, 0, 0});
+    const uint64_t got[2] = {call("kernel32.dll", "CreateEventW", {0, 0, 0, 0}), call("kernel32.dll", "CreateEventW", {0, 0, 0, 0})};
+    const auto receive = [&](uint64_t i) { // OVERLAPPED, WSABUF and data of receive i
+        const uint64_t ov = 0x1800 + i * 0x80;
+        for (uint64_t off = 0; off < 0x20; off += 8) g.Set(ov + off, 0);
+        g.Set(ov + 24, got[i]);
+        g.Set(ov + 0x20, 16);
+        g.Set(ov + 0x28, at(ov + 0x40));
+        g.Set(kFlags, 0);
+        CHECK(static_cast<int32_t>(call("ws2_32.dll", "WSARecv", {s, at(ov + 0x20), 1, 0, at(kFlags), at(ov), 0})) == -1); // pending
+    };
+    const auto block = [&](uint64_t off, uint64_t wait, uint64_t signal, uint64_t turns) { // of a Ping
+        g.Set(off, at(0x2000));
+        g.Set(off + 8, wait);
+        g.Set(off + 16, signal);
+        g.Set(off + 24, turns);
+        return at(off);
+    };
+    for (uint64_t off = 0x200; off < 0x240; off += 8) g.Set(0x2000 + off, g.Get(off));
+    uint64_t slowest = 0, total = 0;
+    g.Run([&](Guest& r) {
+        for (int i = 0; i < 3; ++i) r.Start(Ping, block(0x1400, never, never, 1));
+        r.Start(Ping, block(0x1440, got[0], done, kTurns)); // each datagram: got, done
+        receive(1);
+        for (uint64_t i = 0; i < kTurns; ++i) {
+            receive(0);
+            std::atomic<uint64_t> sent{0};
+            std::thread peer([&] {
+                usleep(i % 4 * 500); // before and after everybody blocks
+                sent = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                CHECK(::sendto(out, &i, sizeof(i), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == sizeof(i));
+            });
+            // The older receive (1) takes it; the next datagram is for the other.
+            CHECK(call("kernel32.dll", "WaitForSingleObject", {got[1], 0xFFFFFFFF}) == 0);
+            peer.join();
+            CHECK(r.Get(0x1800 + 0x80 + 0x40) == i && r.Get(0x1800) == 0x103);
+            const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            CHECK(::sendto(out, &i, sizeof(i), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == sizeof(i));
+            CHECK(call("kernel32.dll", "WaitForSingleObject", {done, 0xFFFFFFFF}) == 0);
+            const uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from;
+            total += took;
+            slowest = std::max(slowest, took);
+            CHECK(r.Get(0x1800 + 0x40) == i);
+            receive(1);
+        }
+        // Nothing arrives while two threads wake each other up: nobody asks the socket.
+        const uint64_t asked = r.ex.GetWakeStats().socket_calls;
+        const uint64_t a = call("kernel32.dll", "CreateEventW", {0, 0, 1, 0}), b = call("kernel32.dll", "CreateEventW", {0, 0, 0, 0});
+        r.Join({&r.Start(Ping, block(0x1480, a, b, 200)), &r.Start(Ping, block(0x14C0, b, a, 200))});
+        CHECK(r.ex.GetWakeStats().socket_calls - asked <= 2);
+        CHECK(call("ws2_32.dll", "closesocket", {s}) == 0); // ends the pending receive
+        CHECK(call("kernel32.dll", "WaitForSingleObject", {got[1], 0xFFFFFFFF}) == 0);
+        CHECK(r.Get(0x1880) == 0xC0000120);
+    });
+    ::close(out);
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  datagram to a woken thread: mean %.0f us, longest %.1f ms\n", static_cast<double>(total) / 1e3 / kTurns, static_cast<double>(slowest) / 1e6);
+    CHECK(total / kTurns < 10000000 * kSlow);
+    CHECK(g.ex.GetLockStats().late_wakes <= 1); // one may find it on its own just before it is told
+}
+
 // Mappings come and go while the others run translated code with windows onto them.
 void MemoryChurn(const Image& im, const Config& c) {
     Guest g(im, c.module, c.mode);
@@ -1017,7 +1108,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
         {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
     const char* const only = std::getenv("ONLY"); // one test by name

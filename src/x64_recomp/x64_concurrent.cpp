@@ -11,11 +11,13 @@
 
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
+#include <utility>
 
 namespace macky {
 
@@ -306,8 +308,25 @@ void X64HybridExecutor::WakeReady(X64Thread& cur) {
     }
 }
 
+void X64HybridExecutor::HostEvent(const std::atomic<bool>& quit) {
+    for (int i = 0; !TryLockExec(); ++i) {
+        if (quit.load(std::memory_order_relaxed)) return;
+        if (i < kSpins) Pause();
+        else usleep(i < 2 * kSpins ? 20 : 1000); // the second: no run in progress, the host has it
+    }
+    // Only an unpark: the predicates and the pollers belong to guest threads (guest memory, StopNative).
+    host_event_ = true;
+    for (const auto& t : threads_) {
+        if (t->state != X64Thread::State::Blocked || t->suspend_count > 0 || t->wait_key || t->host_wait) continue;
+        Unpark(*t);
+        break;
+    } // nobody: the threads that run look at the waits before they block, and one in a host_wait looks within its slice
+    UnlockExec();
+}
+
 // Nobody is running or will be woken by time or by the host.
 bool X64HybridExecutor::OnlyWaitersLeft() {
+    if (host_events_pending_) return false;
     for (const auto& t : threads_) {
         if (t->state == X64Thread::State::Finished || t->state == X64Thread::State::Halted) continue;
         if (t->suspend_count > 0) continue; // only another thread resumes it
@@ -400,7 +419,9 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, c
         UnlockExec();
         ParkOn(t, seen, sleep);
         Reacquire(t);
-        if (t.state == X64Thread::State::Blocked && Eligible(t) && t.wait_result == WaitResult::Ready && !host) ++lock_stats_.late_wakes;
+        const bool told = std::exchange(host_event_, false);
+        if (told) WakeReady(t);
+        if (t.state == X64Thread::State::Blocked && Eligible(t) && t.wait_result == WaitResult::Ready && !host && !told) ++lock_stats_.late_wakes;
     }
     ConcurrentTick(t);
     return t.wait_result;

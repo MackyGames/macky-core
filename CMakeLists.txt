@@ -1117,6 +1117,8 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_ws2_32 PRIVATE macky_core)
     target_compile_options(test_x64_ws2_32 PRIVATE -UNDEBUG)
     add_test(NAME x64_ws2_32 COMMAND test_x64_ws2_32)
+    add_test(NAME x64_ws2_32_concurrent COMMAND test_x64_ws2_32)
+    set_tests_properties(x64_ws2_32_concurrent PROPERTIES ENVIRONMENT MACKY_THREADS=concurrent)
 
     add_executable(test_x64_bcrypt tests/test_x64_bcrypt.cpp)
     target_link_libraries(test_x64_bcrypt PRIVATE macky_core)
