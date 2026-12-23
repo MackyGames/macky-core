@@ -374,9 +374,10 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 
 - **Executor lock** (`exec_lock_`, a word plus a queue of sleepers, with a short spin): held by whoever runs anything but translated code. The host holds it outside `Run`, so tests and the loader need no change.
 - **It is fair past 1 ms.** A sleeper takes microseconds to wake up and loses the lock again and again to threads that are awake: a 200 us sleep took over a second among four interpreted threads. A release therefore wakes only the oldest sleeper, and gives it the lock directly once it has waited 1 ms. (A first version made everybody else stand back instead and woke them all at each release: with 40 threads it fell to 3,000 locks per second and the game stood still.)
+- **Time-critical threads go first.** A thread at `THREAD_PRIORITY_TIME_CRITICAL` (an audio mixer) stays awake for up to 200 us while the others do not try, and enters the queue at its front; a release then gives it the lock. The others still get it after 10 ms.
 - **`in_native`** is set only with the lock held (`EnterGuestCode`) and cleared at a safe point (`LeaveGuestCode`). **`StopNative`** sets `poke` and a zero budget and waits for every `in_native` to clear. Translated code re-reads the budget at every check (`MX_BUDGET`).
 - **Without the lock:** the code itself, its 8 windows, its second level of 4,096 windows (one table per thread) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call. Writable pages of the image have a small cache of their own (1,024 pages per thread), because each write there is also compared with the functions the thread is running.
-- **Inline imports** (`x64_shims_inline.cpp`, `X64InlineCall`): pure functions (libm, `towlower`, string and memory primitives, `GetCurrentThreadId`) and the uncontended path of `CRITICAL_SECTION`, `SRWLOCK` and `_Mtx` run from the call hook without the lock, reaching guest memory under the rules of translated code. One that cannot be sure of the shim's answer returns false before any side effect and the shim makes the call. `MACKY_X64_INLINE_IMPORTS=0` turns them off.
+- **Inline imports** (`x64_shims_inline.cpp`, `X64InlineCall`): pure functions (libm, `towlower`, string and memory primitives, `GetCurrentThreadId`), `QueryPerformanceCounter` and `_Query_perf_counter` (the real clock at 10 MHz, the one `rdtsc` and the shims read) and the uncontended path of `CRITICAL_SECTION`, `SRWLOCK` and `_Mtx` run from the call hook without the lock, reaching guest memory under the rules of translated code. One that cannot be sure of the shim's answer returns false before any side effect and the shim makes the call. `MACKY_X64_INLINE_IMPORTS=0` turns them off. An inline version belongs to its handler: replacing the handler, or `Reset`, empties the table.
 - **Guest lock words** change only through `x64_guest_locks.hpp`, in shims and inline alike: one atomic operation decides the owner.
 - **Waits for a guest lock carry its address** (`BlockCurrentThread(..., key)`); who frees it calls `WakeKey`, and nothing else looks at them. A waiter counts itself in `key_waiters_` before its last look, and who frees looks there afterwards, both sequentially consistent, so no wake is lost. Before this, every `LeaveCriticalSection` evaluated some 40 waits (475 ms of lock per second in AoM after its splash).
 - **A memory hook never sleeps on the lock**: it tries for a moment and otherwise gives the access to the step hook, which waits at a safe point.
@@ -386,26 +387,39 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 - **Clock:** real time. `Sleep` really sleeps, and nothing jumps.
 - **Suspend, terminate, end of run, shutdown** use `StopNative`. Threads still unwind one at a time.
 - **Diagnostics:** `MACKY_X64_WAIT_TRACE=<s>` prints each thread, what it waits for and return addresses on its stack (both modes). `MACKY_X64_LOCK_TRACE=<s>` prints the imports that take the lock, by calls and by time (the time includes waits inside the import).
-- **`[perf] x64 threads`** (with `MACKY_PERF_LOG`): threads at once in translated code, threads waiting for the lock, locks and shoot-downs per second.
+- **`[perf] x64 threads`** (with `MACKY_PERF_LOG`): threads at once in translated code, threads waiting for the lock, locks and shoot-downs per second. **`[perf] x64 lock users`**: who takes it (imports, entries to translated code, single steps, window misses, abandoned frames) and what ran without it.
 
 ### 12.2 Known gaps
 
 - Split locks (11.4).
 - A function on a writable page that another thread rewrites with plain stores keeps running its old bytes until its next entry. On x86 that needs a serializing instruction too.
 
-### 12.2b Measured in AoM Retold (2026-12-23, stage D not finished)
+### 12.2b Measured in AoM Retold (2026-12-23, lote 125)
 
-- `concurrent` boots, passes the anti-tamper, shows the splash and closes with exit 0. After it, it goes on to what should be the menu: the same steps, frame cost and log messages as `serial` there. **No capture shows that menu yet** (one image every 4,000 frames was too few), so what it draws is not verified.
-- **It is slower than `serial` in that phase: 3.2-3.4 frames/s against about 5**, so `serial` stays the default. Not strictly comparable: the diagnostics were on, and the Mac had its lid closed.
-- Sound is not verified either: that night the Mac's output took no samples from any program (`afplay` hung too).
-- In that phase about 1.8 threads run translated code at once and 3.6 wait for the executor lock: 390,000 locks per second, 36 % contended, about 34 M guest steps per frame (the same as `serial`). The lock is the limit, not the cores.
-- Imports are about 65,000 of those locks. The rest are transitions: re-entering translated code, and single instructions the translator leaves to the interpreter.
-- Profile of 15e9 steps from there (`MACKY_X64_NATIVE_PROFILE`): 10.4 M single steps at only 957 addresses. The ones at the top are `MOVMSKPS`, `PEXTRD/Q`, `DPPS`, `SQRTPS`, `EXTRACTPS`, `MOVNTPS`, `SHRD`, `RSQRTPS` and `RDTSC`. Also 1.79 M exceptions of the anti-tamper, each some 100 interpreted instructions.
-- **Next step:** translate those instructions (with their certifier cases) and rebuild the module; then give inline versions to `QueryPerformanceCounter` (30,000 calls per second, each waits for the next microsecond with the lock held) and the descriptor handle getters. Measure again before anything else.
+Menu, online and complete. Same module, profile copy, 3024x1964 window and built-in display, no traces, `MACKY_PERF_LOG` and one capture every 200 frames. Menu frames only.
+
+| Run | Mode | Power | Frames/s | Seconds | Median of p50 | Worst frame | Underruns after first sound |
+|---|---|---|---|---|---|---|---|
+| 7 (a) | `serial` | mains | 4.63 | 263 | 208 ms | 958 ms | 0 |
+| 8 (a) | `concurrent` | mains | 7.95 | 272 | 119 ms | 367 ms | 1 |
+| 9 (a) | `concurrent` | mains | 7.72 | 171 | 122 ms | 384 ms | 3 |
+| 10 | `concurrent` | mains | 7.72 | 262 | 116 ms | 386 ms | **0** |
+| 11 | `concurrent` | mains | 7.91 | 151 | 122 ms | 391 ms | **0** |
+| 12 | `serial` | battery | 4.23 | 131 | 234 ms | 424 ms | 0 |
+| 13 | `concurrent` | battery | 7.28 | 201 | 121 ms | 584 ms | **0** |
+
+(a) Before time-critical threads went first for the lock; nothing else differs. The clock follows the mode (`serial` deterministic, `concurrent` real time), so the same second of the camera tour is not the same frame.
+
+- **`concurrent` is about 70 % faster than `serial`** on either power source. `serial` stays the default until a match has been tried in `concurrent`.
+- What turned it around, against lote 124 (3.2-3.4 frames/s, without a display): the instructions still stepped (each one a lock), the jumps between the chunks of a split function (each one abandoned every native frame), and the clock read under the lock.
+- Audio: one `VADDSUBPS ymm` in an FMOD filter was stepped 350,000 times per second in bursts of 40 s (458 underruns in a run). Translated, 1 to 3 underruns were left, because the mixer queued like any thread: p99 9.5 ms of its 10.7 ms. At the front of the queue: p99 1 ms, 4.4 ms in those bursts.
+- **What limits it now:** 2.0 threads in translated code and 2.9 waiting for the lock; 215,000 locks per second, 23 % contended: 85,000 imports, 75,000 entries to translated code, 32,000 abandoned frames, 25,000 window misses, 2,000 single steps.
+- Half of those entries and most of the abandoned frames are the anti-tamper: in a profile of the menu it raised 2.3 M exceptions, each 33 interpreted instructions, 3 entries and 2 abandoned frames, all with the lock held or asked for. The rest of the abandoned frames are switches whose bounds are not in the chunk before (`0x141b980fb`, `0x141b73518`).
+- **Next step:** the exception path of the anti-tamper (deliver and resume without unwinding the native frames), then the descriptor handle getters, `GetGPUVirtualAddress`, `__RTDynamicCast` and `WideCharToMultiByte` as inline imports. Splitting the executor lock only after that.
 
 ### 12.3 Tests
 
-`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
+`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
 
 ## Sources
 
