@@ -1871,7 +1871,8 @@ void TestDescriptorLookupScales() {
         return n;
     };
     assert(missing() == 0);
-    g.Com(dev, kCopySimple, {1, dst + inc * 8, src, 0}); // one past the end
+    // One past the end of the higher heap: the two can be adjacent, and then the lower one's end is a valid handle.
+    g.Com(dev, kCopySimple, {1, std::max(dst, src) + inc * 8, src, 0});
     assert(missing() == 1);
     assert(g.Release(b) == 0);
     g.Com(dev, kCopySimple, {1, dst, src, 0});
