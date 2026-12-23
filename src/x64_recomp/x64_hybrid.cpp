@@ -18,6 +18,7 @@
 #include <iterator>
 
 #include <pthread/qos.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
@@ -1933,7 +1934,7 @@ void X64HybridExecutor::Interp::TwoByte() {
             Unsupported();
         case 0x31: { // RDTSC: 3.0 GHz invariant TSC locked 1:1 to VirtualNow() (no QPC/TSC drift across waits)
             const uint64_t spu = ex_.StepsPerMicrosecond();
-            uint64_t t = ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % spu) * 3000 / spu;
+            uint64_t t = ex_.concurrent_ ? ex_.RealNanos() * 3 : ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % spu) * 3000 / spu;
             cpu_.gpr[R::RAX] = t & 0xFFFFFFFFull;
             cpu_.gpr[R::RDX] = t >> 32;
             break;
@@ -2599,6 +2600,8 @@ uint64_t X64HybridExecutor::HostFileTimeNow() {
     return 116444736000000000ull + static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
 }
 
+static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 // ---- virtual clock and ClockPolicy (macky/clock_policy.hpp; the x86 executor's rules, x86_hybrid.cpp) ----
 
 void X64HybridExecutor::SetClockPolicy(ClockPolicy policy) {
@@ -2610,6 +2613,11 @@ void X64HybridExecutor::SetClockPolicy(ClockPolicy policy) {
 }
 
 uint64_t X64HybridExecutor::VirtualMicros() {
+    if (concurrent_) { // real time, and still strictly increasing: a second read in the same microsecond waits for the next
+        uint64_t us = VirtualNow();
+        while (us == last_clock_us_) us = VirtualNow();
+        return last_clock_us_ = us;
+    }
     if (!WallSync()) {
         // Deterministic: +1 us per read (strictly increasing; a loop polling the clock moves it).
         const uint64_t us = StepsExecuted() / steps_per_us_ + (++clock_bump_);
@@ -2698,6 +2706,10 @@ uint64_t X64HybridExecutor::PaceIdleToWall(uint64_t now, uint64_t target, bool a
 uint64_t X64HybridExecutor::IdleUntil(uint64_t deadline_us) {
     const uint64_t now = VirtualNow();
     if (deadline_us <= now) return now;
+    if (concurrent_) { // the caller looks at its condition again; the others run meanwhile
+        BlockCurrentThread([] { return false; }, false, std::min<uint64_t>(deadline_us - now, 1000), "IdleUntil");
+        return VirtualNow();
+    }
     const uint64_t to = WallSync() ? PaceIdleToWall(now, deadline_us, false) : deadline_us;
     if (to > now) { // the jump itself is not a lead to hold back (RequestStop may jump past the wall)
         clock_bump_ += to - RawMicros();
@@ -2728,13 +2740,27 @@ void X64HybridExecutor::MaybeReportPerf() {
     const double dt = std::chrono::duration<double>(now - last.t).count();
     if (dt < every_s) return;
     const double steps = static_cast<double>(step - last.step);
+    if (concurrent_) {
+        static LockStats prev;
+        const LockStats& l = lock_stats_;
+        std::fprintf(stderr, "[perf] x64 threads: %.2f in translated code, %.2f waiting for the executor lock; per second: %.0fk locks (%.1f%% contended), "
+                             "%.0f shootdowns (%.1f ms), %.0f starved (longest %.1f ms), %.0f late wakes\n",
+                     static_cast<double>(l.native_ns - prev.native_ns) / 1e9 / dt, static_cast<double>(l.wait_ns - prev.wait_ns) / 1e9 / dt,
+                     static_cast<double>(l.acquires - prev.acquires) / 1e3 / dt,
+                     l.acquires > prev.acquires ? 100.0 * static_cast<double>(l.contended - prev.contended) / static_cast<double>(l.acquires - prev.acquires) : 0.0,
+                     static_cast<double>(l.shootdowns - prev.shootdowns) / dt, static_cast<double>(l.shootdown_ns - prev.shootdown_ns) / 1e6 / dt,
+                     static_cast<double>(l.starved - prev.starved) / dt, static_cast<double>(l.longest_wait_ns) / 1e6,
+                     static_cast<double>(l.late_wakes - prev.late_wakes) / dt);
+        prev = l;
+        lock_stats_.longest_wait_ns = 0;
+    }
     std::fprintf(stderr,
                  "[perf] x64 step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM virt/wall=%.3f native=%.1f%% "
                  "clock=%s catchup=%.0fms/s idle_wait=%.0fms/s held=%.0fms/s forgiven=%.0fms/s\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * static_cast<double>(native_steps - last.native_steps) / steps : 0.0,
-                 clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
+                 concurrent_ ? "real" : clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
                  static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
                  static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt,
                  static_cast<double>(clock_sync_stats_.held_us - last.cs.held_us) / 1e3 / dt,
@@ -2746,7 +2772,7 @@ void X64HybridExecutor::RefreshSharedData() {
     // KSYSTEM_TIME = {LowPart, High1Time, High2Time}: readers loop until High1Time == High2Time.
     // The published time is part of the clock's history: rule (3) never takes the clock below it.
     const uint64_t us = VirtualNow();
-    last_clock_us_ = us;
+    if (!concurrent_) last_clock_us_ = us;
     auto put_time = [&](uint64_t off, uint64_t v) {
         WriteU32(kUserSharedData + off + 4, static_cast<uint32_t>(v >> 32));
         WriteU32(kUserSharedData + off, static_cast<uint32_t>(v));
@@ -2770,7 +2796,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
         m->state = X64Thread::State::Runnable;
         threads_.clear();
         threads_.push_back(std::move(m));
-        running_ = threads_[0].get();
+        running_ = main_ = threads_[0].get();
         run_stop_pending_ = false;
         in_run_ = false;
         quantum_end_ = ~0ull;
@@ -2801,6 +2827,9 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     step_end_ = 0;
     clock_bump_ = 0;
     last_clock_us_ = 0;
+    real_anchor_ns_ = HostNs();
+    last_refresh_ns_ = 0;
+    lock_stats_ = LockStats{};
     wall_anchor_us_ = clock_sync::HostMicros(); // virtual 0 = now (the policy itself survives Reset)
     last_query_host_us_ = 0;
     clock_sync_stats_ = ClockSyncStats{};
@@ -2827,6 +2856,8 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     return InitSystemSegments(stack_size);
 }
 
+bool X64NeverWakes(const std::string& function); // x64_concurrent.cpp
+
 uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::string& function) {
     const std::string key = ImportKey(dll, function);
     auto it = trampoline_by_key_.find(key);
@@ -2834,6 +2865,7 @@ uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::str
     const uint64_t va = kTrampolineBase + trampolines_.size() * kTrampolineStride;
     if (va >= kThreadExitSentinel) return 0;
     trampolines_.push_back(Trampoline{Lower(dll), function, quiet_imports_.count(key) != 0});
+    trampolines_.back().never_wakes = X64NeverWakes(function);
     trampoline_by_key_.emplace(key, va);
     return va;
 }
@@ -3459,6 +3491,7 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
         return false;
     }
     T().cpu.gpr[R::RAX] = status; // NTSTATUS, zero-extended
+    if (concurrent_) WakeReady(T());
     return true;
 }
 
@@ -3519,8 +3552,6 @@ bool X64HybridExecutor::Pop64(uint64_t& out) {
     T().cpu.gpr[X64CpuState::RSP] += 8;
     return true;
 }
-
-static uint64_t HostNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     const uint64_t off = T().cpu.rip - kTrampolineBase;
@@ -3602,6 +3633,7 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     }
     const uint64_t import_from = token_trace_ns_ ? HostNs() : 0;
     const bool ok = (*h)(T().cpu, *this);
+    if (concurrent_ && !t.never_wakes) WakeReady(T());
     if (token_trace_ns_) {
         // Its last stretch: a shim that waited or called the guest passed scheduling points on the way.
         const uint64_t ns = HostNs() - std::max(import_from, token_point_ns_);
@@ -3711,8 +3743,12 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
     const uint64_t first = StepsExecuted();
     step_end_ = max_steps != 0 ? first + max_steps : 0;
     const bool was_in_run = in_run_;
-    in_run_ = t.index == 0;
     run_stop_pending_ = false;
+    in_run_ = t.index == 0;
+    if (concurrent_ && in_run_ && !was_in_run) {
+        ++run_serial_;
+        for (const auto& w : threads_) Unpark(*w); // they start once this thread lets go of the lock
+    }
     t.steps_in = first;
     UpdateQuantum();
     bool aborted = false;
@@ -3724,6 +3760,7 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
             t.call_depth = 0; // every nested guest call was abandoned; cpu holds the resumed state
         } catch (const ThreadUnwind& u) {
             if (u.kind != ThreadUnwind::Abort) {
+                if (concurrent_) StopNative();
                 in_run_ = was_in_run;
                 throw;
             }
@@ -3740,9 +3777,10 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
             break;
         }
     }
+    if (concurrent_ && !was_in_run) StopNative(); // from here on the host is alone: the others wait for the next Run
     in_run_ = was_in_run;
     const uint64_t now = StepsExecuted();
-    t.steps += now - t.steps_in;
+    if (!concurrent_) t.steps += now - t.steps_in;
     t.steps_in = now;
     result.steps = now - first;
     if (!aborted) {
@@ -3775,6 +3813,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
     X64Thread& th = T();
     X64CpuState& cpu = th.cpu;
     Interp interp(*this);
+    unsigned stretch = 0;         // concurrent: instructions and imports since the lock was last let go
     uint64_t native_skip = ~0ull; // translated code asked the interpreter to run this instruction first
     for (;;) {
         const uint64_t steps = StepsExecuted();
@@ -3787,11 +3826,24 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
             break;
         }
         if (stop_rsp != ~0ull && cpu.gpr[X64CpuState::RSP] > stop_rsp) { // longjmp / unwind past the native caller
-            nested_abandoned_ = true;
+            th.nested_abandoned = true;
             result.reason = X64StopReason::None;
             break;
         }
-        if (steps - last_refresh_step_ >= 4096) {
+        if (concurrent_) {
+            if (++stretch % 256 == 0) {
+                ConcurrentTick(th);
+                if (stretch >= 1024) {
+                    stretch = 0;
+                    GiveWay(th);
+                }
+            }
+            if (StopRequested()) {
+                result.reason = X64StopReason::HostStop;
+                break;
+            }
+            if (th.index == 0) CheckUnwind(th);
+        } else if (steps - last_refresh_step_ >= 4096) {
             if (WallSync()) SyncToWall(); // KUSER_SHARED_DATA readers see the wall too (rules 1 and 3)
             RefreshSharedData();
             MaybeReportPerf();
@@ -3803,23 +3855,24 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
         }
         if (steps >= quantum_end_) QuantumYield(th); // a safe point: the CPU state is complete
         if (cpu.rip >= kTrampolineBase && cpu.rip < kTrampolineBase + kTrampolineRegionSize) {
-            BumpStep();
+            BumpStep(th);
             if (!DispatchImport(result)) break;
             continue;
         }
         if (native_ && cpu.rip != native_skip && !(cpu.rflags & x64flags::TF) && NativeEntryBit(cpu.rip)) {
             const int st = EnterNative(th);
             if (st >= 0) {
+                stretch = 0;
                 if (st == macky_x64::kX64Stop) {
-                    result.reason = native_stop_.reason;
-                    result.error = native_stop_.error;
-                    result.exception_code = native_stop_.exception_code;
-                    result.exception_address = native_stop_.exception_address;
-                    result.exit_code = native_stop_.exit_code;
-                    result.import_dll = native_stop_.import_dll;
-                    result.import_function = native_stop_.import_function;
-                    result.import_caller_rip = native_stop_.import_caller_rip;
-                    result.import_return_address = native_stop_.import_return_address;
+                    result.reason = th.native_stop.reason;
+                    result.error = th.native_stop.error;
+                    result.exception_code = th.native_stop.exception_code;
+                    result.exception_address = th.native_stop.exception_address;
+                    result.exit_code = th.native_stop.exit_code;
+                    result.import_dll = th.native_stop.import_dll;
+                    result.import_function = th.native_stop.import_function;
+                    result.import_caller_rip = th.native_stop.import_caller_rip;
+                    result.import_return_address = th.native_stop.import_return_address;
                     break;
                 }
                 native_skip = st == macky_x64::kX64ExitInterp ? cpu.rip : ~0ull;
@@ -3842,7 +3895,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
                 // Same as a Fault with a code below, without the C++ throw (the CPU is untouched).
                 const X64CpuException& t = interp.Trap();
                 if (DeliverException(t)) {
-                    BumpStep();
+                    BumpStep(th);
                     continue;
                 }
                 result.reason = interp.TrapReason();
@@ -3852,14 +3905,14 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
                 break;
             }
             th.prev_rip = at;
-            BumpStep();
+            BumpStep(th);
         } catch (const Fault& f) {
             if (f.exception.code != 0 && !f.keep_cpu) {
                 // A fault leaves no architectural effect: back to the instruction (a PUSH may have moved RSP).
                 cpu.rip = at;
                 cpu.gpr[X64CpuState::RSP] = rsp_before;
                 if (DeliverException(f.exception)) {
-                    BumpStep();
+                    BumpStep(th);
                     continue;
                 }
             }
@@ -3885,42 +3938,38 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
 
 // The step hook of translated code (x64_native.cpp): one instruction in the interpreter, as RunLoop runs it.
 // 0: it went on to next_rip; kX64Exit: control went elsewhere (a branch, a delivered exception);
-// kX64Stop: the run stops (native_stop_).
-int X64HybridExecutor::NativeStep(uint64_t next_rip) {
+// kX64Stop: the run stops (X64Thread::native_stop).
+int X64HybridExecutor::NativeStep(uint64_t next_rip, uint64_t epoch) {
     X64Thread& th = T();
     X64CpuState& cpu = th.cpu;
     macky_x64::X64State& s = NativeState(th);
     NativeFlush(s);
     NoteNativeStep(s.rip);
-    for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
-    cpu.rflags = s.rflags;
-    cpu.rip = s.rip;
-    const uint64_t at = cpu.rip;
+    const uint64_t at = cpu.rip; // NativeHooks::Locked put the registers there
     const uint64_t rsp_before = cpu.gpr[X64CpuState::RSP];
     int code = 0;
     auto stop = [&](X64StopReason reason, const std::string& error, uint32_t exc, uint64_t addr) {
-        native_stop_ = X64RunResult{};
-        native_stop_.reason = reason;
-        native_stop_.error = error;
-        native_stop_.exception_code = exc;
-        native_stop_.exception_address = addr;
+        th.native_stop = X64RunResult{};
+        th.native_stop.reason = reason;
+        th.native_stop.error = error;
+        th.native_stop.exception_code = exc;
+        th.native_stop.exception_address = addr;
         code = macky_x64::kX64Stop;
     };
-    const uint64_t epoch = NativeCodeEpoch();
     Interp interp(*this);
     try {
         interp.Step();
         if (interp.Trapped()) {
             const X64CpuException& t = interp.Trap();
             if (DeliverException(t)) {
-                BumpStep();
+                BumpStep(th);
                 code = macky_x64::kX64Exit;
             } else {
                 stop(interp.TrapReason(), interp.TrapMessage() ? interp.TrapMessage() : DescribeUndecodable(at), t.code, t.address);
             }
         } else {
             th.prev_rip = at;
-            BumpStep(); // the translated code does not count stepped instructions (RunLoop's accounting)
+            BumpStep(th); // the translated code does not count stepped instructions (RunLoop's accounting)
             code = (cpu.rip == next_rip && !(cpu.rflags & x64flags::TF)) ? 0 : macky_x64::kX64Exit;
             // The stepped instruction (rep stos, a syscall...) rewrote or unprotected code a native frame is running:
             // continue in the executor, whose entry check sees the new bytes.
@@ -3934,7 +3983,7 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
             cpu.rip = at;
             cpu.gpr[X64CpuState::RSP] = rsp_before;
             if (DeliverException(f.exception)) {
-                BumpStep();
+                BumpStep(th);
                 code = macky_x64::kX64Exit;
             } else stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
         } else {
@@ -3991,7 +4040,7 @@ void X64HybridExecutor::SetQuietSyscall(const std::string& nt_name) {
 void X64HybridExecutor::UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect) {
     for (uint64_t p = first & ~(kPageSize - 1); p < last; p += kPageSize) {
         if (protect & kPageGuard) {
-            if (guard_pages_.insert(p).second) ++window_epoch_;
+            if (guard_pages_.insert(p).second) DropWindows();
             continue;
         }
         if (guard_pages_.erase(p) == 0) continue;
@@ -4092,25 +4141,23 @@ thread_local X64Thread* t_cur = nullptr; // the guest thread this host thread ru
 X64ThreadMode X64ThreadModeFromEnv() {
     const char* v = std::getenv("MACKY_THREADS");
     if (!v || !*v || std::strcmp(v, "serial") == 0) return X64ThreadMode::Serial;
-    static bool said = false;
-    if (!said) {
-        said = true;
-        std::fprintf(stderr, "[x64 threads] MACKY_THREADS=%s: only \"serial\" is implemented (\"concurrent\" is step 8 of "
-                             "docs/hilos-invitados-estudio.md); running serial\n", v);
-    }
+    if (std::strcmp(v, "concurrent") == 0) return X64ThreadMode::Concurrent;
+    static std::once_flag said;
+    std::call_once(said, [v] { std::fprintf(stderr, "[x64 threads] MACKY_THREADS=%s is neither serial nor concurrent; running serial\n", v); });
     return X64ThreadMode::Serial;
 }
 
-X64HybridExecutor::X64HybridExecutor() : thread_mode_(X64ThreadModeFromEnv()) {
+X64HybridExecutor::X64HybridExecutor() {
     if (const char* e = std::getenv("MACKY_X64_TOKEN_TRACE")) token_trace_ns_ = std::max<uint64_t>(std::strtoull(e, nullptr, 10), 1) * 1000;
     auto m = std::make_unique<X64Thread>();
     m->owner = this;
     m->id = kGuestThreadId;
     m->state = X64Thread::State::Runnable;
     threads_.push_back(std::move(m));
-    running_ = threads_[0].get();
+    running_ = main_ = threads_[0].get();
     last_tid_cache_ = kGuestThreadId;
     last_tid_.store(kGuestThreadId, std::memory_order_relaxed);
+    SetThreadMode(X64ThreadModeFromEnv());
 }
 
 X64HybridExecutor::~X64HybridExecutor() {
@@ -4121,7 +4168,7 @@ X64HybridExecutor::~X64HybridExecutor() {
 
 X64Thread& X64HybridExecutor::T() const {
     X64Thread* t = t_cur;
-    return t && t->owner == this ? *t : *threads_[0];
+    return t && t->owner == this ? *t : *main_;
 }
 
 X64CpuState& X64HybridExecutor::Cpu() { return T().cpu; }
@@ -4190,7 +4237,7 @@ void X64HybridExecutor::UpdateQuantum() {
     size_t live = 0;
     for (const auto& t : threads_)
         if (t->state != X64Thread::State::Finished && t->state != X64Thread::State::Halted) ++live;
-    quantum_end_ = live > 1 ? StepsExecuted() + kThreadQuantum : ~0ull;
+    quantum_end_ = live > 1 && !concurrent_ ? StepsExecuted() + kThreadQuantum : ~0ull;
     live_threads_.store(static_cast<uint32_t>(live), std::memory_order_relaxed);
 }
 
@@ -4205,6 +4252,7 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
     // the next allocation (Windows commits on demand below its guard page; nothing here reads the difference).
     const uint64_t base = VirtualAlloc(0, size, kMemReserve | kMemCommit, 0x04 /*PAGE_READWRITE*/);
     if (base == 0) {
+        if (concurrent_) StopNative();
         mem_.Unmap(teb);
         return nullptr;
     }
@@ -4221,6 +4269,7 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
     t.stack_alloc = base;
     if (!InitThreadTeb(t, teb, base + kPageSize, base + size) || !WriteU64(teb + 0x1478, base)) { // DeallocationStack
         VirtualFree(base, 0, kMemRelease);
+        if (concurrent_) StopNative();
         mem_.Unmap(teb);
         return nullptr;
     }
@@ -4255,6 +4304,21 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
 
 void X64HybridExecutor::StopThreads() {
     if (threads_.size() <= 1) return;
+    if (concurrent_) { // the caller has the lock; one at a time, as below
+        StopNative();
+        shutdown_ = true;
+        for (auto& t : threads_) {
+            if (!t->host.joinable()) continue;
+            kill_turn_ = t.get();
+            Unpark(*t);
+            UnlockExec();
+            t->host.join();
+            LockExec();
+        }
+        kill_turn_ = nullptr;
+        shutdown_ = false;
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(sched_mu_);
         shutdown_ = true;
@@ -4335,7 +4399,7 @@ bool X64HybridExecutor::HostWakeable(const X64Thread& t) const {
 
 uint64_t X64HybridExecutor::CurrentThreadSteps() const {
     const X64Thread& t = T();
-    return t.steps + (StepsExecuted() - t.steps_in);
+    return concurrent_ ? t.steps : t.steps + (StepsExecuted() - t.steps_in);
 }
 
 void X64HybridExecutor::BoostCurrentThread() { T().boost_end = CurrentThreadSteps() + kIoBoostSteps; }
@@ -4451,6 +4515,7 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     // kWallSync: a busy lead (rule 3) is not part of the wait: drop it before fixing the deadline, or the
     // waiter would sit the lead out on top of what it asked.
     if (WallSync()) HoldLeadToWall(WallVirtualMicros());
+    if (concurrent_) return BlockConcurrent(t, ready, infinite, micros, what);
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
         if (!WallSync() && HostWakeable(t)) {
             const uint64_t from = HostNs();
@@ -4538,6 +4603,13 @@ bool X64HybridExecutor::WaitOnHost(const std::function<bool()>& ready, const std
 
 void X64HybridExecutor::RunMaybeSlow(const std::function<void()>& work, const std::string& what) {
     X64Thread& t = T();
+    if (concurrent_) { // slow or not, the others need not wait for it
+        WakeReady(t);
+        UnlockExec();
+        work();
+        Reacquire(t);
+        return;
+    }
     if (!Scheduling(t)) return work();
     if (!slow_watch_.joinable()) slow_watch_ = std::thread([this] { WatchSlowWork(); });
     t.slow_done.store(false, std::memory_order_relaxed);
@@ -4595,6 +4667,12 @@ void X64HybridExecutor::WatchSlowWork() {
 
 bool X64HybridExecutor::YieldCurrentThread() {
     X64Thread& t = T();
+    if (concurrent_) {
+        UnlockExec();
+        sched_yield();
+        Reacquire(t);
+        return true;
+    }
     if (!Scheduling(t)) return false;
     // SwitchToThread only gives way to a thread ready on this processor, and the thread the caller has just woken starts
     // microseconds later on another one: work that ends in a yield goes on first. With a single token that thread got a whole
@@ -4638,6 +4716,7 @@ void X64HybridExecutor::TerminateGuestThread(X64Thread& t, uint32_t code) {
         RequestExit(code);
         return;
     }
+    if (concurrent_) StopNative(&t); // it never gets the lock again
     t.exit_code = code;
     t.state = X64Thread::State::Finished;
     t.wait_ready = nullptr;
@@ -4652,6 +4731,7 @@ void X64HybridExecutor::TerminateGuestThread(X64Thread& t, uint32_t code) {
 
 uint32_t X64HybridExecutor::SuspendGuestThread(X64Thread& t) {
     const uint32_t previous = t.suspend_count++;
+    if (concurrent_) StopNative(&t); // at a safe point: its context can be read
     if (&t == &T()) { // parks here until another thread resumes it
         BlockCurrentThread([&t] { return t.suspend_count == 0; }, true, 0, "suspended (NtSuspendThread on itself)");
     }
@@ -4661,10 +4741,28 @@ uint32_t X64HybridExecutor::SuspendGuestThread(X64Thread& t) {
 uint32_t X64HybridExecutor::ResumeGuestThread(X64Thread& t) {
     const uint32_t previous = t.suspend_count;
     if (t.suspend_count > 0) --t.suspend_count;
+    if (concurrent_ && t.suspend_count == 0) Unpark(t);
     return previous;
 }
 
 void X64HybridExecutor::ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal) {
+    if (concurrent_) {
+        if (!run_stop_pending_) { // the first stop is the one reported
+            run_stop_ = r;
+            run_stop_.thread_id = t.id;
+            run_stop_.rip = t.cpu.rip;
+            run_stop_.final_cpu = t.cpu;
+            if (r.reason == X64StopReason::ExitRequested) run_stop_.exit_code = exit_code_;
+            run_stop_pending_ = true;
+        }
+        if (fatal) t.state = X64Thread::State::Halted;
+        t.held_run = run_serial_;
+        StopNative(main_);
+        Unpark(*main_);
+        UnlockExec();
+        Reacquire(t); // the next Run, or the end
+        return;
+    }
     run_stop_ = r;
     run_stop_.thread_id = t.id;
     run_stop_.rip = t.cpu.rip;
@@ -4688,8 +4786,19 @@ void X64HybridExecutor::ThreadHost(X64Thread* tp) {
     X64Thread& t = *tp;
     t_cur = &t;
     RaiseHostPriority();
+    struct Release { // however it ends, with the lock
+        X64HybridExecutor* ex;
+        ~Release() { if (ex) ex->UnlockExec(); }
+    } release{nullptr};
+    if (concurrent_) {
+        AcquireExec(t);
+        release.ex = this;
+    }
     try {
-        WaitForToken(t);
+        if (concurrent_) {
+            CheckUnwind(t);
+            UpdateQuantum();
+        } else WaitForToken(t);
         t.state = X64Thread::State::Runnable;
         if (std::getenv("MACKY_TRACE_THREADS"))
             std::fprintf(stderr, "[x64 threads] start 0x%x at step %llu\n", t.id, static_cast<unsigned long long>(StepsExecuted()));
@@ -4759,6 +4868,12 @@ void X64HybridExecutor::FinishThread(X64Thread& t) {
         std::fprintf(stderr, "[x64 threads] exit 0x%x code 0x%x at step %llu (%llu steps)\n", t.id, t.exit_code,
                      static_cast<unsigned long long>(StepsExecuted()), static_cast<unsigned long long>(t.steps + StepsExecuted() - t.steps_in));
     if (thread_exit_hook_) thread_exit_hook_(t);
+    if (concurrent_) {
+        UpdateQuantum();
+        WakeReady(t);
+        if (OnlyWaitersLeft()) ReportDeadlock(t);
+        return;
+    }
     X64Thread* next = PickNext(t, false);
     if (!next) { // the others all wait forever: the main thread's Run reports it
         run_stop_ = X64RunResult{};
@@ -4957,7 +5072,7 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
             has_write_watch_ = true;
             ww_low_ = std::min(ww_low_, base);
             ww_high_ = std::max(ww_high_, base + len);
-            ++window_epoch_;
+            DropWindows();
         }
         const size_t pages = static_cast<size_t>(len / kPageSize);
         r.page_state.assign(pages, commit ? kMemCommit : kMemReserve);
@@ -4994,6 +5109,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         if (size != 0 || addr != it->first) return false; // ERROR_INVALID_PARAMETER
         if (!guard_pages_.empty()) UpdateGuardPages(it->first, it->first + r.size, 0);
         if (it->first < kVirtualBase || it->first >= kVirtualBase + kVirtualSize) {
+            if (concurrent_) StopNative(); // Unmap frees the memory behind their windows
             mem_.Unmap(it->first); // a reservation outside the arena owns its segment
         } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
             ZeroHostBytes(p, r.size);
@@ -5010,7 +5126,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
                 ww_low_ = std::min(ww_low_, kv.first);
                 ww_high_ = std::max(ww_high_, kv.first + kv.second.size);
             }
-            ++window_epoch_; // its dirty pages were cached as plain memory
+            DropWindows(); // its dirty pages were cached as plain memory
         } else {
             vregions_.erase(it);
         }
@@ -5052,7 +5168,7 @@ bool X64HybridExecutor::IsWriteWatchRange(uint64_t addr, uint64_t size) const {
 
 void X64HybridExecutor::ResetWriteWatch(uint64_t addr, uint64_t size) {
     ww_dirty_.erase(ww_dirty_.lower_bound(addr & ~(kPageSize - 1)), ww_dirty_.lower_bound(addr + size));
-    ++window_epoch_; // the next write of each page must be recorded again
+    DropWindows(); // the next write of each page must be recorded again
 }
 
 std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t size, size_t max_entries, bool reset) {
@@ -5063,7 +5179,7 @@ std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t s
     for (; it != last && out.size() < max_entries; ++it) out.push_back(*it);
     if (reset && !out.empty()) {
         ww_dirty_.erase(first, it);
-        ++window_epoch_;
+        DropWindows();
     }
     return out;
 }

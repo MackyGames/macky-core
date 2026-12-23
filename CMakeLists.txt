@@ -126,6 +126,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_guest_modules.cpp
     src/x64_recomp/x64_lifter.cpp
     src/x64_recomp/x64_native.cpp
+    src/x64_recomp/x64_concurrent.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_imagehlp.cpp
@@ -974,6 +975,13 @@ if(MACKY_BUILD_TESTS)
     target_compile_definitions(test_x64_memory_order PRIVATE MACKY_X64_RECOMP_SRC="${CMAKE_SOURCE_DIR}/src/x64_recomp")
     add_test(NAME x64_memory_order COMMAND test_x64_memory_order)
     set_tests_properties(x64_memory_order PROPERTIES RUN_SERIAL TRUE)
+
+    # Guest threads in parallel (MACKY_THREADS=concurrent), translated with macky_recomp and interpreted.
+    add_executable(test_x64_concurrent tests/test_x64_concurrent.cpp)
+    target_link_libraries(test_x64_concurrent PRIVATE macky_core)
+    add_dependencies(test_x64_concurrent macky_recomp)
+    add_test(NAME x64_concurrent COMMAND test_x64_concurrent $<TARGET_FILE:macky_recomp>)
+    set_tests_properties(x64_concurrent PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 
     add_executable(test_x64_hybrid
         tests/test_x64_hybrid.cpp

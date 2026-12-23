@@ -249,7 +249,10 @@ uint64_t Send(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
             return 0;
         }
         uint64_t r = 0;
-        while (!sm->Wait(5, &r)) {
+        for (;;) { // the owner answers from its own message loop: it needs the executor meanwhile
+            bool answered = false;
+            c.e.RunMaybeSlow([&] { answered = sm->Wait(5, &r); }, "SendMessage");
+            if (answered) break;
             ProcessSent(c); // a thread waiting in SendMessage still answers the messages sent to it
             if (c.failed) return 0;
         }
@@ -690,6 +693,7 @@ std::shared_ptr<X64Windowing> X64WindowingOf(const X64HybridExecutor& ex) {
 std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex) {
     auto st = std::make_shared<State>();
     st->w = std::make_shared<X64Windowing>();
+    st->w->SetThreadsRunConcurrently(ex.ThreadMode() == X64ThreadMode::Concurrent);
     {
         std::lock_guard<std::mutex> lock(g_of_mu);
         g_of[&ex] = st->w;
@@ -1489,7 +1493,8 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
                 return true;
             }
             if (c.wm().Hooks().create || c.s.w->ThreadsRunConcurrently()) {
-                c.wm().WaitForWork(c.tid, 50);
+                if (c.e.ThreadMode() == X64ThreadMode::Concurrent) c.e.RunMaybeSlow([&] { c.wm().WaitForWork(c.tid, 50); }, "GetMessageW");
+                else c.wm().WaitForWork(c.tid, 50);
                 continue;
             }
             c.e.StopRun(X64StopReason::ShimFailed,

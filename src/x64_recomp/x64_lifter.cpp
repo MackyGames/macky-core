@@ -674,7 +674,7 @@ private:
     void OpenCheck(uint64_t va) {
         o_ += "  if (__builtin_expect(s.icount + ";
         kpos_ = o_.size();
-        o_ += "          > s.budget, 0)) return mx_xc(s, " + Hex(va) + ", 0, kX64ExitInterp, MXFA);\n";
+        o_ += "          > MX_BUDGET, 0)) return mx_xc(s, " + Hex(va) + ", 0, kX64ExitInterp, MXFA);\n";
         kcount_ = 0;
     }
     void CloseCheck() {
@@ -2049,6 +2049,8 @@ static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint3
                                                   bool zf, bool sf, bool of) {
     s.icount += ic; MX_SPILL(); s.rip = rp; return code;
 }
+// Another thread may zero it to make this one leave (X64HybridExecutor::StopNative): a real load at every check.
+#define MX_BUDGET __atomic_load_n(&s.budget, __ATOMIC_RELAXED)
 #define MX_X(rp, code) { return mx_xc(s, (rp), ic_, (code), MXFA); }
 // Declares v = the host address of [ea, ea + n) or leaves for the interpreter. A statement, not a statement
 // expression: clang gives each ({ ... }) result its own temporary, and with the entry switch every one of

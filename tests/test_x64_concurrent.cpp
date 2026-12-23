@@ -1,0 +1,569 @@
+// MACKY_THREADS=concurrent (docs/hilos-invitados-estudio.md, section 12): guest threads in parallel, translated and interpreted.
+// The guest program is assembled here with clang and translated with macky_recomp (argv[1]). argv[2] = repetitions.
+
+#include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+using macky::X64CpuState;
+using macky::X64HybridExecutor;
+using macky::X64StopReason;
+using macky::X64Thread;
+using macky::X64ThreadMode;
+
+namespace {
+
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } } while (0)
+
+#if __has_feature(thread_sanitizer)
+constexpr uint64_t kSlow = 10; // less work in each test
+#else
+constexpr uint64_t kSlow = 1;
+#endif
+constexpr uint64_t kBase = 0x140000000ull;
+constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
+
+// Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, kFns };
+const char* const kAsm = R"(
+.intel_syntax noprefix
+.text
+base:
+.macro fn name
+  .p2align 4
+  \name:
+.endm
+.long entry-base, entry_e-base, host_main-base, host_main_e-base, atomics-base, atomics_e-base, section-base, section_e-base
+.long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
+.long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
+.long stepper-base, stepper_e-base
+fn entry
+  ret
+entry_e:
+fn host_main
+  sub rsp, 0x28
+  call qword ptr [rcx+0x200]
+  add rsp, 0x28
+  ret
+host_main_e:
+fn atomics                    # every kind of locked counter, and a plain one under an xchg spin lock
+  mov r8, [rcx]
+1: lock inc dword ptr [rcx+0x40]
+  mov eax, 1
+  lock xadd [rcx+0x80], rax
+  mov rax, [rcx+0xC0]
+2: lea rdx, [rax+1]
+  lock cmpxchg [rcx+0xC0], rdx
+  jne 2b
+3: mov eax, 1
+  xchg [rcx+0x100], eax
+  test eax, eax
+  jz 5f
+4: pause
+  cmp dword ptr [rcx+0x100], 0
+  jne 4b
+  jmp 3b
+5: inc qword ptr [rcx+0x108]
+  mov dword ptr [rcx+0x100], 0
+  dec r8
+  jnz 1b
+  xor eax, eax
+  ret
+atomics_e:
+fn section                    # a plain counter under a CRITICAL_SECTION
+  push rbx
+  push rsi
+  sub rsp, 0x28
+  mov rbx, rcx
+  mov rsi, [rbx]
+1: lea rcx, [rbx+0x300]
+  call qword ptr [rbx+0x208]
+  inc qword ptr [rbx+0x140]
+  lea rcx, [rbx+0x300]
+  call qword ptr [rbx+0x210]
+  dec rsi
+  jnz 1b
+  add rsp, 0x28
+  pop rsi
+  pop rbx
+  ret
+section_e:
+fn spin
+  mov rdx, [rcx]
+1: inc qword ptr [rcx+8]
+  cmp dword ptr [rdx], 0
+  je 1b
+  mov eax, 0x77
+  ret
+spin_e:
+fn memory                     # allocates, fills, checks and frees
+  push rbx
+  push rsi
+  push rdi
+  sub rsp, 0x20
+  mov rbx, rcx
+  mov rsi, [rbx]
+1: xor ecx, ecx
+  mov edx, 0x20000
+  mov r8d, 0x3000
+  mov r9d, 4
+  call qword ptr [rbx+0x218]
+  mov rdi, rax
+  xor ecx, ecx
+2: lea rdx, [rdi+rcx]
+  cmp qword ptr [rdx], 0      # fresh pages are zero
+  jne 9f
+  mov [rdx], rdx
+  add ecx, 0x800
+  cmp ecx, 0x20000
+  jb 2b
+  xor ecx, ecx
+3: lea rdx, [rdi+rcx]
+  cmp [rdx], rdx
+  jne 9f
+  add ecx, 0x800
+  cmp ecx, 0x20000
+  jb 3b
+  mov rcx, rdi
+  xor edx, edx
+  mov r8d, 0x8000
+  call qword ptr [rbx+0x220]
+  dec rsi
+  jnz 1b
+  jmp 8f
+9: lock inc qword ptr [rbx+0x180]
+8: add rsp, 0x20
+  pop rdi
+  pop rsi
+  pop rbx
+  ret
+memory_e:
+fn producer                   # message passing: data, then flag, both plain stores
+  mov r8, [rcx]
+  mov eax, 1
+1: mov rdx, [rcx+0x480]
+  inc rdx
+  cmp rdx, rax
+  jne 1b
+  mov [rcx+0x400], rax
+  mov [rcx+0x440], rax
+  inc rax
+  dec r8
+  jnz 1b
+  ret
+producer_e:
+fn consumer
+  mov r8, [rcx]
+  mov eax, 1
+1: cmp [rcx+0x440], rax
+  jne 1b
+  cmp [rcx+0x400], rax
+  je 2f
+  lock inc qword ptr [rcx+0x180]
+2: mov [rcx+0x480], rax
+  inc rax
+  dec r8
+  jnz 1b
+  ret
+consumer_e:
+fn ping                       # waits [rcx+8], signals [rcx+16], n = [rcx+24] times; [rcx] = shared block
+  push rbx
+  push rsi
+  push rdi
+  sub rsp, 0x20
+  mov rbx, rcx
+  mov rdi, [rcx]
+  mov rsi, [rbx+24]
+1: mov rcx, [rbx+8]
+  mov edx, -1
+  call qword ptr [rdi+0x228]
+  inc qword ptr [rdi+0x1C0]
+  mov rcx, [rbx+16]
+  call qword ptr [rdi+0x230]
+  dec rsi
+  jnz 1b
+  add rsp, 0x20
+  pop rdi
+  pop rsi
+  pop rbx
+  ret
+ping_e:
+fn victim                     # its immediate is rewritten while the others call it
+  mov eax, 7
+  ret
+victim_e:
+fn caller                     # the value victim returns never goes back once the writer has published it
+  push rbx
+  push rsi
+  sub rsp, 0x28
+  mov rbx, rcx
+1: mov esi, [rbx+0x4C0]
+  call victim
+  inc qword ptr [rbx+0x500]
+  cmp eax, esi
+  jae 2f
+  lock inc qword ptr [rbx+0x180]
+2: call stepper
+  cmp eax, edx
+  jae 3f
+  lock inc qword ptr [rbx+0x180]
+3: cmp dword ptr [rbx+0x540], 0
+  je 1b
+  add rsp, 0x28
+  pop rsi
+  pop rbx
+  ret
+caller_e:
+fn ticker                     # calls an import in every turn until told to stop
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rcx
+1: call qword ptr [rbx+0x238]
+  cmp dword ptr [rbx+0x540], 0
+  je 1b
+  add rsp, 0x20
+  pop rbx
+  ret
+ticker_e:
+fn stepper                    # as victim, after an instruction the interpreter runs: it may wait there for the executor lock
+  push rdi
+  sub rsp, 16
+  mov rdi, rsp
+  xor eax, eax
+  mov ecx, 1
+  rep stosb
+  mov edx, [rbx+0x4C0]
+  mov eax, 7
+  add rsp, 16
+  pop rdi
+  ret
+stepper_e:
+)";
+
+struct Image {
+    std::vector<uint8_t> pe;
+    uint32_t at[kFns][2]{}; // RVAs
+};
+
+std::string Quote(const std::filesystem::path& p) { return "'" + p.string() + "'"; }
+
+Image BuildImage(const std::filesystem::path& dir) {
+    std::ofstream(dir / "g.s") << kAsm;
+    CHECK(std::system(("xcrun clang -target x86_64-pc-windows-msvc -c " + Quote(dir / "g.s") + " -o " + Quote(dir / "g.obj")).c_str()) == 0);
+    std::ifstream in(dir / "g.obj", std::ios::binary);
+    const std::vector<char> o((std::istreambuf_iterator<char>(in)), {});
+    auto r32 = [&](size_t off) { uint32_t v; std::memcpy(&v, o.data() + off, 4); return v; };
+    CHECK(o.size() > 60 && std::memcmp(o.data() + 20, ".text", 5) == 0);
+    const uint32_t size = r32(20 + 16), raw = r32(20 + 20);
+    CHECK(size && size < 0x1000);
+
+    Image im;
+    std::vector<uint8_t>& f = im.pe;
+    f.assign(0x400 + 0x1000 + 0x200, 0);
+    auto put = [&](size_t off, auto v) { std::memcpy(f.data() + off, &v, sizeof v); };
+    put(0, uint16_t{0x5A4D}); put(0x3C, 0x80u); put(0x80, 0x4550u);
+    put(0x84, uint16_t{0x8664}); put(0x86, uint16_t{3}); put(0x94, uint16_t{240}); put(0x96, uint16_t{0x22});
+    const size_t opt = 0x98;
+    put(opt, uint16_t{0x20B}); put(opt + 24, kBase); put(opt + 32, 0x1000u); put(opt + 36, 0x200u);
+    put(opt + 56, kData + kDataSize); put(opt + 60, 0x400u); put(opt + 68, uint16_t{3});
+    put(opt + 72, uint64_t{0x100000}); put(opt + 80, uint64_t{0x1000}); put(opt + 108, 16u);
+    put(opt + 112 + 3 * 8, kPdata); put(opt + 116 + 3 * 8, uint32_t{kFns * 12});
+    auto sec = [&](int i, const char* n, uint32_t vsize, uint32_t va, uint32_t rsize, uint32_t roff, uint32_t ch) {
+        const size_t s = opt + 240 + static_cast<size_t>(i) * 40;
+        std::memcpy(f.data() + s, n, std::strlen(n));
+        put(s + 8, vsize); put(s + 12, va); put(s + 16, rsize); put(s + 20, roff); put(s + 36, ch);
+    };
+    sec(0, ".text", 0x1000, kText, 0x1000, 0x400, 0x60000020u);
+    sec(1, ".pdata", 0x200, kPdata, 0x200, 0x1400, 0x40000040u);
+    sec(2, ".data", kDataSize, kData, 0, 0, 0xC0000040u);
+    std::memset(f.data() + 0x400, 0xCC, 0x1000);
+    std::memcpy(f.data() + 0x400, o.data() + raw, size);
+    for (int i = 0; i < kFns; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            im.at[i][j] = kText + r32(raw + static_cast<size_t>(i) * 8 + static_cast<size_t>(j) * 4);
+            put(0x1400 + static_cast<size_t>(i) * 12 + static_cast<size_t>(j) * 4, im.at[i][j]);
+        }
+        put(0x1400 + static_cast<size_t>(i) * 12 + 8, kPdata + 0x1F0);
+    }
+    f[0x1400 + 0x1F0] = 1; // UNWIND_INFO version 1, no codes
+    put(opt + 16, im.at[Entry][0]);
+    return im;
+}
+
+struct Guest {
+    X64HybridExecutor ex;
+    const Image& im;
+    std::function<void(Guest&)> script;
+    static constexpr uint64_t kShared = kBase + kData;
+
+    Guest(const Image& image, const std::string& module, X64ThreadMode mode) : im(image) {
+        ex.SetThreadMode(mode);
+        macky::Pe64Image pe;
+        CHECK(pe.LoadFromBytes(im.pe) && ex.LoadPe(pe));
+        if (!module.empty()) {
+            std::string err;
+            const bool ok = ex.LoadNativeModule(module, err);
+            if (!ok) std::fprintf(stderr, "%s\n", err.c_str());
+            CHECK(ok);
+        }
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        ex.RegisterImport("ConcurrentTestScript", [this](X64CpuState&, X64HybridExecutor&) { script(*this); return true; });
+        const char* const imports[] = {"ConcurrentTestScript", "EnterCriticalSection", "LeaveCriticalSection", "VirtualAlloc", "VirtualFree",
+                                       "WaitForSingleObject", "SetEvent", "GetCurrentThreadId"};
+        for (size_t i = 0; i < std::size(imports); ++i) Set(0x200 + 8 * i, ex.AddImportTrampoline("kernel32.dll", imports[i]));
+    }
+    uint64_t Address(Fn f) const { return kBase + im.at[f][0]; }
+    void Set(uint64_t off, uint64_t v) { CHECK(ex.WriteU64(kShared + off, v)); }
+    uint64_t Get(uint64_t off) { uint64_t v = 0; CHECK(ex.ReadU64(kShared + off, v)); return v; }
+    X64Thread& Start(Fn f, uint64_t param = kShared) {
+        CHECK(ex.CreateGuestThread(Address(f), param, {}));
+        return *const_cast<X64Thread*>(ex.Threads().back());
+    }
+    void Pause(uint64_t us) { ex.BlockCurrentThread([] { return false; }, false, us, "test pause"); }
+    void Progress(uint64_t off, uint64_t past) { // it moves again, however busy the lock is; a lost wake never would
+        for (int i = 0; i < 2000 && Get(off) <= past; ++i) Pause(1000);
+        CHECK(Get(off) > past);
+    }
+    void Join(const std::vector<X64Thread*>& ts) {
+        const auto r = ex.BlockCurrentThread([&] { for (auto* t : ts) if (t->state != X64Thread::State::Finished) return false; return true; }, false, 60000000 * kSlow, "test join");
+        CHECK(r == X64HybridExecutor::WaitResult::Ready);
+    }
+    void Run(std::function<void(Guest&)> s) {
+        script = std::move(s);
+        ex.Cpu().gpr[X64CpuState::RCX] = kShared;
+        const auto r = ex.Run(Address(HostMain), 0);
+        if (r.reason != X64StopReason::Returned) std::fprintf(stderr, "stopped: %s (rip 0x%llx)\n", r.error.c_str(), static_cast<unsigned long long>(r.rip));
+        CHECK(r.reason == X64StopReason::Returned);
+    }
+};
+
+struct Config { const char* name; std::string module; X64ThreadMode mode; uint64_t scale; };
+
+void Counters(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    constexpr uint64_t kThreads = 8;
+    const uint64_t n = 20000 / c.scale / kSlow;
+    g.Set(0, n);
+    g.ex.CallGuest(g.ex.AddImportTrampoline("kernel32.dll", "InitializeCriticalSection"), {Guest::kShared + 0x300});
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (uint64_t i = 0; i < kThreads; ++i) ts.push_back(&s.Start(Atomics));
+        s.Join(ts);
+        ts.clear();
+        for (uint64_t i = 0; i < kThreads; ++i) ts.push_back(&s.Start(Section));
+        s.Join(ts);
+    });
+    for (uint64_t off : {0x40, 0x80, 0xC0, 0x108, 0x140}) {
+        if (g.Get(off) != kThreads * n) std::fprintf(stderr, "[%s] counter 0x%llx: %llu of %llu\n", c.name, (unsigned long long)off, (unsigned long long)g.Get(off), (unsigned long long)(kThreads * n));
+        CHECK(g.Get(off) == kThreads * n);
+    }
+}
+
+void Messages(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    g.Set(0, c.mode == X64ThreadMode::Serial ? 20 : 100000 / c.scale / kSlow);
+    g.Run([](Guest& s) { s.Join({&s.Start(Producer), &s.Start(Consumer)}); });
+    CHECK(g.Get(0x180) == 0 && g.Get(0x480) == g.Get(0));
+}
+
+void Events(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    constexpr uint64_t kPairs = 4, kTurns = 500 / kSlow;
+    const uint64_t create = g.ex.AddImportTrampoline("kernel32.dll", "CreateEventW");
+    for (uint64_t p = 0; p < kPairs; ++p) {
+        const uint64_t a = g.ex.CallGuest(create, {0, 0, 1, 0}), b = g.ex.CallGuest(create, {0, 0, 0, 0});
+        CHECK(a && b);
+        for (uint64_t side = 0; side < 2; ++side) {
+            const uint64_t at = 0x1000 + (2 * p + side) * 0x40;
+            g.Set(at, Guest::kShared + 0x2000 + p * 0x1000); // a block per pair: the turns alternate, so a plain counter is exact
+            g.Set(at + 8, side ? b : a);
+            g.Set(at + 16, side ? a : b);
+            g.Set(at + 24, kTurns);
+        }
+        for (uint64_t off = 0x200; off < 0x240; off += 8) g.Set(0x2000 + p * 0x1000 + off, g.Get(off));
+    }
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (uint64_t i = 0; i < 2 * kPairs; ++i) ts.push_back(&s.Start(Ping, Guest::kShared + 0x1000 + i * 0x40));
+        s.Join(ts);
+    });
+    for (uint64_t p = 0; p < kPairs; ++p) CHECK(g.Get(0x2000 + p * 0x1000 + 0x1C0) == 2 * kTurns);
+    const auto l = g.ex.GetLockStats();
+    if (l.late_wakes) std::fprintf(stderr, "[%s] %llu late wakes\n", c.name, (unsigned long long)l.late_wakes);
+    CHECK(l.late_wakes == 0); // nobody had to find out on its own
+}
+
+// Mappings come and go while the others run translated code with windows onto them.
+void MemoryChurn(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    g.Set(0, 200 / (c.scale > 1 || kSlow > 1 ? 20 : 1));
+    g.Run([](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (int i = 0; i < 6; ++i) ts.push_back(&s.Start(Memory));
+        s.Join(ts);
+    });
+    CHECK(g.Get(0x180) == 0);
+}
+
+// Code rewritten under callers: they never run bytes older than the ones already published.
+void RewrittenCode(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    g.Set(0x4C0, 7);
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (int i = 0; i < 4; ++i) ts.push_back(&s.Start(Caller));
+        std::vector<uint64_t> imms;
+        for (Fn f : {Victim, Stepper}) {
+            const uint8_t mov[] = {0xB8, 7, 0, 0, 0}; // mov eax, 7
+            const uint8_t* code = im.pe.data() + 0x400 - kText;
+            const uint8_t* at = std::search(code + im.at[f][0], code + im.at[f][1], mov, mov + sizeof mov);
+            CHECK(at != code + im.at[f][1]);
+            imms.push_back(kBase + static_cast<uint64_t>(at - code) + 1);
+        }
+        s.Pause(3000); // they run translated code until the first change, which the module does not match: that one is the test
+        const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (uint32_t v = 8; v < 40; ++v) {
+            for (uint64_t imm : imms) {
+                CHECK(s.ex.WriteMem(imm, &v, 4));
+                s.ex.InvalidateNativeCode(imm, imm + 4); // what NtFlushInstructionCache does
+            }
+            s.Set(0x4C0, v);
+            s.Pause(200);
+        }
+        // 32 pauses of 200 us among four threads that never sleep: the lock has to be fair (it took 50 s without that).
+        CHECK(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from < 3000000000ull * kSlow);
+        s.Set(0x540, 1);
+        s.Join(ts);
+    });
+    CHECK(g.Get(0x180) == 0 && g.Get(0x500) > 0);
+}
+
+// SuspendThread stops a thread that never leaves translated code by itself, ResumeThread continues it, TerminateThread ends it.
+void SuspendAndTerminate(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const uint64_t a = 0x1000, b = 0x1100, stop = 0x1200;
+    for (uint64_t p : {a, b}) g.Set(p, Guest::kShared + stop);
+    g.Run([&](Guest& s) {
+        X64Thread& ta = s.Start(Spin, Guest::kShared + a);
+        X64Thread& tb = s.Start(Spin, Guest::kShared + b);
+        for (int i = 0; i < 20; ++i) {
+            s.Pause(500);
+            s.ex.SuspendGuestThread(ta);
+            const uint64_t at = s.Get(a + 8);
+            const uint64_t rip = ta.cpu.rip;
+            CHECK(rip >= s.Address(Spin) && rip < kBase + im.at[Spin][1]);
+            s.Pause(500);
+            CHECK(s.Get(a + 8) == at && ta.cpu.rip == rip);
+            s.ex.ResumeGuestThread(ta);
+            s.Progress(a + 8, at);
+        }
+        s.ex.TerminateGuestThread(tb, 0x99);
+        const uint64_t at = s.Get(b + 8);
+        s.Pause(1000);
+        CHECK(s.Get(b + 8) == at && tb.exit_code == 0x99);
+        s.Set(stop, 1);
+        s.Join({&ta});
+        CHECK(ta.exit_code == 0x77);
+    });
+}
+
+// The run ends, or the executor goes away, with every thread busy: in translated code, in imports, blocked, suspended.
+void Shutdown(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const uint64_t stop = 0x1800, never = g.ex.CallGuest(g.ex.AddImportTrampoline("kernel32.dll", "CreateEventW"), {0, 0, 0, 0});
+    for (uint64_t i = 0; i < 4; ++i) g.Set(0x1000 + i * 0x40, Guest::kShared + stop);
+    g.Set(0x1400, Guest::kShared);
+    g.Set(0x1408, never);
+    g.Set(0x1418, 1);
+    g.Run([&](Guest& s) {
+        for (uint64_t i = 0; i < 4; ++i) s.Start(Spin, Guest::kShared + 0x1000 + i * 0x40);
+        for (int i = 0; i < 3; ++i) s.Start(Ticker);
+        s.Start(Ping, Guest::kShared + 0x1400);
+        s.ex.SuspendGuestThread(s.Start(Spin, Guest::kShared + 0x1000));
+        s.Pause(2000);
+    });
+    const uint64_t at = g.Get(0x1008);
+    usleep(2000);
+    CHECK(g.Get(0x1008) == at); // between runs nobody runs
+    g.Run([&](Guest& s) { for (uint64_t i = 0; i < 4; ++i) s.Progress(0x1008 + i * 0x40, i ? s.Get(0x1008 + i * 0x40) : at); }); // the next one goes on
+}
+
+void Deadlock(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const uint64_t never = g.ex.CallGuest(g.ex.AddImportTrampoline("kernel32.dll", "CreateEventW"), {0, 0, 0, 0});
+    g.Set(0x1400, Guest::kShared);
+    g.Set(0x1408, never);
+    g.Set(0x1418, 1);
+    // Whoever blocks last reports it: main as the result of its wait, another thread as the end of the run.
+    g.script = [](Guest& s) {
+        X64Thread& t = s.Start(Ping, Guest::kShared + 0x1400);
+        const auto r = s.ex.BlockCurrentThread([&] { return t.state == X64Thread::State::Finished; }, true, 0, "test: for ever");
+        CHECK(r == X64HybridExecutor::WaitResult::Deadlock);
+        s.Set(0x1500, 1);
+    };
+    g.ex.Cpu().gpr[X64CpuState::RCX] = Guest::kShared;
+    const auto r = g.ex.Run(g.Address(HostMain), 0);
+    CHECK(r.reason == X64StopReason::Deadlock || (r.reason == X64StopReason::Returned && g.Get(0x1500) == 1));
+}
+
+// Four threads of translated code take the time of about one.
+double Parallelism(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const uint64_t stop = 0x1800;
+    for (uint64_t i = 0; i < 4; ++i) g.Set(0x1000 + i * 0x80, Guest::kShared + stop);
+    uint64_t wall = 0;
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (uint64_t i = 0; i < 4; ++i) ts.push_back(&s.Start(Spin, Guest::kShared + 0x1000 + i * 0x80));
+        s.Pause(200000);
+        s.Set(stop, 1);
+        s.Join(ts);
+        wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from;
+    });
+    return static_cast<double>(g.ex.GetLockStats().native_ns) / static_cast<double>(wall);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    CHECK(argc > 1);
+    const int rounds = argc > 2 ? std::atoi(argv[2]) : 3;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("x64_concurrent_" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const Image im = BuildImage(dir);
+    std::ofstream(dir / "g.exe", std::ios::binary).write(reinterpret_cast<const char*>(im.pe.data()), static_cast<std::streamsize>(im.pe.size()));
+    const std::string module = (dir / "g.dylib").string();
+    CHECK(std::system((Quote(std::filesystem::absolute(argv[1])) + " " + Quote(dir / "g.exe") + " --jobs 2 --out " + Quote(module) + " > " + Quote(dir / "log") + " 2>&1").c_str()) == 0);
+
+    const Config configs[] = {{"concurrent, translated", module, X64ThreadMode::Concurrent, 1},
+                              {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
+                              {"serial, translated", module, X64ThreadMode::Serial, 1}};
+    struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
+        {"counters", Counters}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}};
+    for (int r = 0; r < rounds; ++r)
+        for (const Config& c : configs)
+            for (const auto& t : tests) {
+                if (std::getenv("VERBOSE")) std::fprintf(stderr, "round %d [%s] %s\n", r, c.name, t.name);
+                t.run(im, c);
+            }
+    const double p = Parallelism(im, configs[0]);
+    std::printf("[x64_concurrent] %d rounds of %zu tests in %zu modes OK; 4 busy threads: %.2f at once\n", rounds, std::size(tests), std::size(configs), p);
+CHECK(kSlow > 1 || p > 2.0);
+    std::filesystem::remove_all(dir);
+    return 0;
+}

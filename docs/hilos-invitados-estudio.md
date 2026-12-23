@@ -293,7 +293,7 @@ Disassembled by running them (their code is encrypted on disk) with an instructi
 - **Virtual clock in `serial`:** global steps / 100 = µs; if all are sleeping, it jumps to the nearest deadline. If nobody can wake anybody: `X64StopReason::Deadlock` (the main thread reports it; previously it was the "would block forever" stop).
 - **Thread exit** (`return`, `ExitThread`, `_endthreadex`, `RtlExitUserThread`, `NtTerminateThread` on itself): `DLL_THREAD_DETACH` to the TLS callbacks, signals the thread object with its exit code and abandons its mutexes. On creation: `DLL_THREAD_ATTACH`. `CREATE_SUSPENDED` and `NtResumeThread`/`ResumeThread`.
 - **Primitives that now really block:** `CRITICAL_SECTION`, SRW, `InitOnce`, `WaitFor*`/`NtWaitFor*`, Win32 condvars (`SleepConditionVariableSRW/CS`, `Wake*`) and msvcp140's (`_Mtx_*`, `_Cnd_*`, `_Thrd_sleep_for`, `_Thrd_yield`), with a ticket-based condvar model (`State::condvars`).
-- **`MACKY_THREADS=serial`** by default; `concurrent` is recognized but runs in `serial` with a warning.
+- **`MACKY_THREADS=serial`** by default; `concurrent`: section 12.
 - **Counters readable from another thread (relaxed atomics):** `StepsExecuted()` / `TotalSteps()`, `LastRip()`, `LastThreadId()` and `ProbeLive()` → `ProbeSnapshot{total_steps, last_rip, last_thread_id, live_threads}`.
 - **ThreadSanitizer:** `cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS=-fsanitize=thread` and `build-tsan/test_x64_hybrid threads` (only the thread tests, including a host probe that reads `ProbeLive()` while they run). It needs `libSDL3.dylib` next to the executable (`docs/sintomas.md`, the TSan and `sdl2-compat` row).
 - **`SetThreadsRunConcurrently(true)` stays off in `serial`:** the cross-thread `SendMessage` loop (`sm->Wait(5)`) and user32's `GetMessage` wait on host condvars *while holding the token*. It is turned on in step 8 (`concurrent`) or when those waits go through `BlockCurrentThread`.
@@ -365,6 +365,33 @@ The other lever is the speed of one thread: ~163 M x86 instructions/s, ~25 cycle
 - **Cost [M]:** in the FMOD mixer (probe, 64 instances, 5 runs each) about +4 % host instructions per guest instruction and between +1 % and +7 % cycles, inside the noise of the runs. In a copy loop, a barrier per vector was ~14 times slower than two ordered halves (17-18 ms against 1.25 ms), which decided the vector form. One module serves both modes.
 - **Known gap:** a locked operand that crosses 16 bytes (split lock) is not atomic. The interpreter runs it as a plain load and store.
 - **Tests:** `x64_memory_order` runs litmus tests over the module prelude, with the unordered build as a control that must fail. `x64_certify` compares every `LOCK` form with Rosetta.
+
+## 12. `MACKY_THREADS=concurrent` (stage C, lote 124)
+
+Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `serial` stays the default and takes none of these paths.
+
+### 12.1 How it works
+
+- **Executor lock** (`exec_lock_`, a futex with a short spin): held by whoever runs anything but translated code. The host holds it outside `Run`, so tests and the loader need no change.
+- **It is fair past 1 ms.** A sleeper takes microseconds to wake up and loses the lock again and again to threads that are awake: a 200 us sleep took over a second among four interpreted threads. A waiter that has waited 1 ms goes before all the others.
+- **`in_native`** is set only with the lock held (`EnterGuestCode`) and cleared at a safe point (`LeaveGuestCode`). **`StopNative`** sets `poke` and a zero budget and waits for every `in_native` to clear. Translated code re-reads the budget at every check (`MX_BUDGET`).
+- **Without the lock:** the code itself, its 8 windows, its second level of 4,096 windows (one table per thread) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call.
+- **A memory hook never sleeps on the lock**: it tries for a moment and otherwise gives the access to the step hook, which waits at a safe point.
+- **The code epoch is sampled before asking for the lock.** Another thread can rewrite the code while this one waits for it, and the frame below must then be abandoned. (`x64_concurrent` "rewritten code" fails without this.)
+- **Waits** (`BlockConcurrent`): the predicate runs under the lock. `WakeReady` looks at the waits after each syscall and import, except those that cannot satisfy one (`X64NeverWakes`), and wakes the threads whose wait is over. Each also looks again on its own every 20 ms; if that finds it ready, the counter `late_wakes` goes up: it means a missing wake, and it must stay at 0. Waits that the host ends are polled every 500 us, as in `serial`.
+- **Long stretches in the interpreter** give the lock away every ~1,000 instructions if somebody wants it, and wait until the other has it. Otherwise the same core wins it again.
+- **Clock:** real time. `Sleep` really sleeps, and nothing jumps.
+- **Suspend, terminate, end of run, shutdown** use `StopNative`. Threads still unwind one at a time.
+- **`[perf] x64 threads`** (with `MACKY_PERF_LOG`): threads at once in translated code, threads waiting for the lock, locks and shoot-downs per second.
+
+### 12.2 Known gaps
+
+- Split locks (11.4).
+- A function on a writable page that another thread rewrites with plain stores keeps running its old bytes until its next entry. On x86 that needs a serializing instruction too.
+
+### 12.3 Tests
+
+`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, and that four busy threads really run at once. The second argument is the number of rounds.
 
 ## Sources
 

@@ -96,12 +96,11 @@ struct X64HybridExecutor::NativeModules {
     std::vector<std::shared_ptr<NativeModule>> mods; // stable addresses: a DLL can load with native frames below
     // Bumped when a verified function (one translated code may be running through a direct call) loses its
     // verification because its page became writable: native frames below a hook must not resume after that.
-    uint64_t code_epoch = 0;
-    // A C++ exception (GuestResume, ThreadUnwind, ...) thrown under a hook. It never unwinds through the module's
-    // frames: the hook stores it and returns kX64Exit, every native frame returns, and EnterNative rethrows it.
-    // So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
-    std::exception_ptr pending;
-    NativeStats stats;
+    uint64_t code_epoch = 0; // changes only with every thread out of translated code (StopNative)
+    // A C++ exception (GuestResume, ThreadUnwind, ...) thrown under a hook never unwinds through the module's frames: the
+    // hook stores it (X64Thread::native_pending) and returns kX64Exit, every native frame returns, and EnterNative
+    // rethrows it. So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
+    NativeStats stats; // functions, entries, verified, disabled: the rest is counted per thread
     // Direct-mapped cache of the windows NativeTranslate built, by MiB of guest address and shared by every thread. The
     // code's own 8 windows cover few of the MiB a frame touches, and building one walks the region and guard trees.
     std::array<X64Window, 4096> windows{};
@@ -136,29 +135,37 @@ struct NativeHooks {
     static uint8_t* Translate(X64State* s, uint64_t va, uint64_t size, int write) {
         return static_cast<X64HybridExecutor*>(s->host)->NativeTranslate(*s, va, size, write != 0);
     }
-    // Step and Call are entered from module code: no exception may leave them (see NativeModule::pending).
-    static int Step(X64State* s, uint64_t next) {
-        auto* ex = static_cast<X64HybridExecutor*>(s->host);
+    // The part of a hook that needs the executor. It is entered from module code, so no exception may leave it, and with
+    // concurrent threads it is a safe point: the registers go to t.cpu, then the lock is taken, and given back at the end.
+    template <class F> static int Locked(X64HybridExecutor& ex, X64Thread& t, F&& body) {
+        X64State& s = *t.native;
+        for (int i = 0; i < 16; ++i) t.cpu.gpr[i] = s.gpr[i];
+        t.cpu.rflags = s.rflags;
+        t.cpu.rip = s.rip;
+        if (ex.concurrent_) ex.LeaveGuestCode(t);
+        int code = macky_x64::kX64Exit;
         try {
-            return ex->NativeStep(next);
+            if (ex.concurrent_) ex.CheckUnwind(t);
+            code = body();
         } catch (...) {
-            ex->native_->pending = std::current_exception();
-            return macky_x64::kX64Exit;
+            t.native_pending = std::current_exception();
         }
+        if (ex.concurrent_) ex.EnterGuestCode(t);
+        return code;
+    }
+    static int Step(X64State* s, uint64_t next) {
+        auto& ex = *static_cast<X64HybridExecutor*>(s->host);
+        const uint64_t epoch = ex.NativeCodeEpoch(); // before the lock: another thread may change code while this one waits for it
+        return Locked(ex, ex.T(), [&] { return ex.NativeStep(next, epoch); });
     }
     static int Call(X64State* s, uint64_t target, uint64_t ret, uint64_t frame_rsp) {
-        auto* ex = static_cast<X64HybridExecutor*>(s->host);
-        try {
-            return ex->NativeCall(target, ret, frame_rsp);
-        } catch (...) {
-            ex->native_->pending = std::current_exception();
-            return macky_x64::kX64Exit;
-        }
+        return static_cast<X64HybridExecutor*>(s->host)->NativeCall(target, ret, frame_rsp);
     }
 };
 
 namespace {
 constexpr uint64_t kWindow = 1ull << 20;
+constexpr uint64_t kConcurrentBudget = 200000; // instructions between two looks at the executor: about 1 ms
 
 uintptr_t HostStackGuard() {
     pthread_t self = pthread_self();
@@ -271,12 +278,13 @@ bool X64HybridExecutor::AttachNativeModule(std::shared_ptr<NativeModule> m, uint
         native_->profile = std::getenv("MACKY_X64_NATIVE_PROFILE") != nullptr;
         if (const char* from = std::getenv("MACKY_X64_NATIVE_PROFILE_FROM")) native_->profile_from = std::strtoull(from, nullptr, 0);
     }
+    if (concurrent_) StopNative(); // calls between modules look at `mods` without the lock
     native_->stats.functions += m->nfns;
     native_->stats.entries += m->nentries;
     auto& mods = native_->mods; // loaded again: the new one counts
     mods.erase(std::remove_if(mods.begin(), mods.end(), [&](const auto& old) { return old->base == m->base; }), mods.end());
     mods.push_back(std::move(m));
-    ++window_epoch_;
+    DropWindows();
     return true;
 }
 
@@ -298,6 +306,14 @@ std::string X64GuestDllModulePath(const std::string& dir, const std::string& dll
 
 X64HybridExecutor::NativeStats X64HybridExecutor::GetNativeStats() const {
     NativeStats s = native_ ? native_->stats : NativeStats{};
+    for (const auto& t : threads_) {
+        const auto& c = t->counts;
+        s.enters += c.enters; s.native_steps += c.native_steps; s.step_hooks += c.step_hooks; s.call_hooks += c.call_hooks;
+        s.direct_calls += c.direct_calls; s.abandoned += c.abandoned; s.writable_enters += c.writable_enters;
+        s.own_writes += c.own_writes; s.stale_exits += c.stale_exits; s.writable_mismatches += c.writable_mismatches;
+        s.rehashes += c.rehashes; s.translates += c.translates; s.window_walks += c.window_walks;
+        s.uncached_watch += c.uncached_watch; s.uncached_image += c.uncached_image; s.window_flushes += c.window_flushes;
+    }
     s.interp_steps = interp_steps_;
     return s;
 }
@@ -330,13 +346,14 @@ X64State& X64HybridExecutor::NativeState(X64Thread& t) {
 void X64HybridExecutor::NativeFlush(X64State& s) {
     if (s.icount) {
         steps_.store(steps_.load(std::memory_order_relaxed) + s.icount, std::memory_order_relaxed);
-        native_->stats.native_steps += s.icount;
+        T().counts.native_steps += s.icount;
+        if (concurrent_) T().steps += s.icount;
         s.icount = 0;
     }
 }
 
 void X64HybridExecutor::NoteNativeStep(uint64_t rip) {
-    ++native_->stats.step_hooks;
+    ++T().counts.step_hooks;
     if (native_->profile && StepsExecuted() >= native_->profile_from) ++native_->step_rips[rip];
 }
 
@@ -462,6 +479,7 @@ bool X64HybridExecutor::ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot
 
 void X64HybridExecutor::InvalidateNativeCode(uint64_t first, uint64_t last) {
     if (!native_ || last <= first) return;
+    if (concurrent_) StopNative();
     for (const auto& mod : native_->mods) {
         NativeModule& m = *mod;
         if (last <= m.base || first >= m.base + m.size) continue;
@@ -478,12 +496,12 @@ void X64HybridExecutor::InvalidateNativeCode(uint64_t first, uint64_t last) {
 }
 
 uint64_t X64HybridExecutor::NativeCodeEpoch() const { return native_->code_epoch; }
-void X64HybridExecutor::NoteStaleNativeExit() { ++native_->stats.stale_exits; }
+void X64HybridExecutor::NoteStaleNativeExit() { ++T().counts.stale_exits; }
 
 bool X64HybridExecutor::NativeFramesStale(uint64_t epoch_before) const {
     if (native_->code_epoch != epoch_before) return true;
     for (const X64ModuleFunction* fn : T().native_running) {
-        ++native_->stats.rehashes;
+        ++T().counts.rehashes;
         const X64ModuleFunction& f = *fn;
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (!bytes || X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) != f.hash) return true;
@@ -510,6 +528,11 @@ void X64HybridExecutor::NativeResume(X64Thread& t) {
     // limit. Translated blocks check it before running, so every one of those happens at the same step as
     // in the interpreter (same thread switches, same virtual clock).
     const uint64_t now = StepsExecuted();
+    if (concurrent_) { // nothing happens at an exact step: only far enough apart for the refresh and a requested stop
+        const uint64_t left = step_end_ == 0 ? kConcurrentBudget : step_end_ > now ? std::min(kConcurrentBudget, step_end_ - now) : 0;
+        __atomic_store_n(&s.budget, left, __ATOMIC_RELAXED);
+        return;
+    }
     uint64_t lim = last_refresh_step_ + 4096;
     if (step_end_ != 0) lim = std::min(lim, step_end_);
     lim = std::min(lim, quantum_end_);
@@ -524,7 +547,8 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     NativeModule& m = *mod;
     const int fi = m.Lookup(cpu.rip);
     if (fi < 0) return -1;
-    uint8_t& st = m.state[static_cast<size_t>(fi)];
+    uint8_t& state = m.state[static_cast<size_t>(fi)];
+    const uint8_t st = state;
     if (st == 2) return -1;
     const X64ModuleFunction& f = m.fns[fi];
     // On writable pages (the anti-tamper decrypting code) the function runs only if its bytes still match,
@@ -535,117 +559,151 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (bytes && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) {
             if (writable) {
-                ++all.stats.writable_enters;
+                ++t.counts.writable_enters;
             } else {
-                st = 1;
+                __atomic_store_n(&state, uint8_t{1}, __ATOMIC_RELAXED); // translated code reads it without the lock
                 ++all.stats.verified;
             }
         } else if (writable) {
             // Code on a writable page that does not match yet (still encrypted, about to be decrypted in place):
             // interpreted this time, checked again on the next entry. A module lifted from a decrypted snapshot
             // (macky_recomp --image-snapshot) matches once the protection has decrypted it.
-            ++all.stats.writable_mismatches;
+            ++t.counts.writable_mismatches;
             return -1;
         } else {
-            st = 2;
+            __atomic_store_n(&state, uint8_t{2}, __ATOMIC_RELAXED);
             ++all.stats.disabled;
             return -1;
         }
     }
     X64State& s = NativeState(t);
     NativeResume(t);
-    ++all.stats.enters;
+    ++t.counts.enters;
     if (writable) {
         t.native_running.push_back(&f);
     }
     const uint8_t* const caller_ok = s.fn_ok; // the native frame below may be another module's
     s.fn_ok = m.state.data();
+    if (concurrent_) {
+        ConcurrentTick(t);
+        EnterGuestCode(t);
+    }
     const int code = f.code(&s);
     s.fn_ok = caller_ok;
     if (writable) {
         t.native_running.pop_back();
     }
-    if (all.pending) {
+    // Before the lock: whoever suspended this thread reads (or replaces) its context while it waits there.
+    if (!t.native_pending) {
+        for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
+        cpu.rflags = s.rflags;
+        cpu.rip = s.rip;
+    }
+    if (concurrent_) LeaveGuestCode(t);
+    if (t.native_pending) {
         // Thrown under a hook (the guest CPU state is whatever the thrower left in cpu): every native frame has
         // returned, so it continues from here as it would from the interpreter.
-        std::exception_ptr e = all.pending;
-        all.pending = nullptr;
+        std::exception_ptr e = std::move(t.native_pending);
+        t.native_pending = nullptr;
         std::rethrow_exception(e);
     }
     NativeFlush(s);
-    for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
-    cpu.rflags = s.rflags;
-    cpu.rip = s.rip;
+    if (concurrent_) CheckUnwind(t);
     return code;
 }
 
 int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t frame_rsp) {
     X64Thread& t = T();
-    X64CpuState& cpu = t.cpu;
-    X64State& s = NativeState(t);
+    X64State& s = *t.native;
     NativeModules& all = *native_;
     t.prev_rip = s.rip; // the call/jmp that left native code (the emitter sets s.rip to it): import_caller_rip
-    ++all.stats.call_hooks;
+    ++t.counts.call_hooks;
     const uint64_t epoch = all.code_epoch;
     s.rip = target;
     // Straight into verified translated code: its state is already in s and it checks the budget itself, so every
     // event still happens at the same step. Whatever does not end in a plain return goes on in the executor below.
+    // With concurrent threads this part runs without the lock: what it reads only changes under StopNative.
     if (NativeModule* const mod = all.At(target); mod && target != return_rip && !(s.rflags & x64flags::TF)) {
         const int fi = mod->Lookup(target);
-        if (fi >= 0 && mod->state[static_cast<size_t>(fi)] == 1) {
-            ++all.stats.direct_calls;
+        if (fi >= 0 && __atomic_load_n(&mod->state[static_cast<size_t>(fi)], __ATOMIC_RELAXED) == 1) {
+            ++t.counts.direct_calls;
             const uint8_t* const caller_ok = s.fn_ok;
             s.fn_ok = mod->state.data();
             const int code = mod->fns[fi].code(&s);
             s.fn_ok = caller_ok;
-            if (code == macky_x64::kX64Stop || all.pending) return code; // native_stop_ / the exception wait for EnterNative
+            if (code == macky_x64::kX64Stop || t.native_pending) return code; // native_stop / the exception wait for EnterNative
             if (code == macky_x64::kX64Ret && s.rip == return_rip && s.gpr[X64CpuState::RSP] == frame_rsp) {
+                if (concurrent_ && all.code_epoch == epoch && !t.native_running.empty()) {
+                    return NativeHooks::Locked(*this, t, [&]() -> int { // the byte check walks the memory map
+                        const bool stale = NativeFramesStale(epoch);
+                        NativeResume(t);
+                        if (stale) NoteStaleNativeExit();
+                        return stale || t.cpu.rip != return_rip ? macky_x64::kX64Exit : 0;
+                    });
+                }
                 if (!NativeFramesStale(epoch)) return 0;
-                ++all.stats.stale_exits;
+                NoteStaleNativeExit();
                 return macky_x64::kX64Exit;
             }
         }
     }
-    NativeFlush(s);
-    for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
-    cpu.rflags = s.rflags;
-    cpu.rip = s.rip;
-    X64RunResult r;
-    const bool saved = nested_abandoned_;
-    nested_abandoned_ = false;
-    RunLoop(return_rip, r, frame_rsp);
-    const bool abandoned = nested_abandoned_;
-    nested_abandoned_ = saved;
-    NativeResume(t);
-    if (r.reason == X64StopReason::Returned) {
-        if (!NativeFramesStale(epoch)) return 0;
-        // The callee rewrote (or unprotected) code a native frame below is running: leave every native frame and
-        // continue in the executor at the return address, where the entry check sees the new bytes.
-        ++native_->stats.stale_exits;
-        return macky_x64::kX64Exit;
-    }
-    if (abandoned) {
-        ++native_->stats.abandoned;
-        return macky_x64::kX64Exit;
-    }
-    native_stop_ = r;
-    return macky_x64::kX64Stop;
+    return NativeHooks::Locked(*this, t, [&]() -> int {
+        NativeFlush(s);
+        X64RunResult r;
+        const bool saved = t.nested_abandoned;
+        t.nested_abandoned = false;
+        RunLoop(return_rip, r, frame_rsp);
+        const bool abandoned = t.nested_abandoned;
+        t.nested_abandoned = saved;
+        NativeResume(t);
+        if (r.reason == X64StopReason::Returned) {
+            if (!NativeFramesStale(epoch)) return 0;
+            // The callee rewrote (or unprotected) code a native frame below is running: leave every native frame and
+            // continue in the executor at the return address, where the entry check sees the new bytes.
+            NoteStaleNativeExit();
+            return macky_x64::kX64Exit;
+        }
+        if (abandoned) {
+            ++t.counts.abandoned;
+            return macky_x64::kX64Exit;
+        }
+        t.native_stop = r;
+        return macky_x64::kX64Stop;
+    });
 }
 
 uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size, bool write) {
     NativeModules& m = *native_;
-    ++m.stats.translates;
-    if (const uint64_t epoch = WindowEpoch(); m.window_epoch != epoch) {
-        m.windows.fill(X64Window{0, 0, nullptr});
-        m.window_epoch = epoch;
-        ++m.stats.window_flushes;
+    X64Thread& t = T();
+    ++t.counts.translates;
+    // One thread at a time: a cache for all of them. Concurrent: one each, looked up without the lock (the epoch only changes
+    // under StopNative).
+    X64Window* windows = m.windows.data();
+    uint64_t* windows_epoch = &m.window_epoch;
+    if (concurrent_) {
+        if (!t.windows) t.windows = std::make_unique<X64Window[]>(m.windows.size());
+        windows = t.windows.get();
+        windows_epoch = &t.windows_epoch;
     }
-    X64Window& slot = m.windows[NativeModules::WindowSlot(va)];
+    if (const uint64_t epoch = WindowEpoch(); *windows_epoch != epoch) {
+        std::fill_n(windows, m.windows.size(), X64Window{0, 0, nullptr});
+        *windows_epoch = epoch;
+        ++t.counts.window_flushes;
+    }
+    X64Window& slot = windows[NativeModules::WindowSlot(va)];
     if (const uint64_t off = va - slot.base; off < slot.size && size <= slot.size - off) {
         s.win[s.win_next++ & 7] = slot;
         return slot.host + off;
     }
-    ++m.stats.window_walks;
+    ++t.counts.window_walks;
+    struct Unlock {
+        X64HybridExecutor* ex;
+        ~Unlock() { if (ex) ex->UnlockExec(); }
+    } unlock{nullptr};
+    if (concurrent_) {
+        if (!LockInHook(t)) return nullptr; // to a safe point: the interpreter makes the access
+        unlock.ex = this;
+    }
     uint64_t sb = 0, ssz = 0;
     uint8_t* host = nullptr;
     if (!mem_.SegmentOf(va, sb, ssz, host)) return nullptr;
@@ -685,7 +743,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
                     we = std::min({we, hi, at->first + at->second.size});
                     cache = end <= we;
                 } else {
-                    ++m.stats.uncached_watch;
+                    ++t.counts.uncached_watch;
                 }
             } else {
                 for (auto it = at; it != vregions_.end() && it->first + it->second.size > wb;) {
@@ -712,7 +770,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
         for (uint64_t p = first_page; p <= last_page; p += kPageSize) own = own || m.NoCache(p);
         if (own) {
             cache = false;
-            ++m.stats.uncached_image;
+            ++t.counts.uncached_image;
         } else {
             uint64_t lo = first_page, hi = last_page + kPageSize;
             while (lo > wb && lo - kPageSize >= wb && !m.NoCache(lo - kPageSize)) lo -= kPageSize;
@@ -721,10 +779,10 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
             we = std::min(we, hi);
         }
     }
-    if (const auto& running = T().native_running; write && !running.empty() && m.AnyWritable(va, end)) {
+    if (const auto& running = t.native_running; write && !running.empty() && m.AnyWritable(va, end)) {
         for (const X64ModuleFunction* f : running) {
             if (va < f->end && end > f->begin) {
-                ++m.stats.own_writes;
+                ++t.counts.own_writes;
                 return nullptr;
             }
         }
@@ -738,13 +796,14 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
 
 void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect) {
     const bool w = Writable(protect);
+    if (concurrent_) StopNative();
     for (const auto& mod : native_->mods) {
         NativeModule& m = *mod;
         if (last <= m.base || first >= m.base + m.size) continue;
         for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
                                                                          p < m.page_writable.size();
              ++p) {
-            if (w && !m.page_writable[static_cast<size_t>(p)]) ++window_epoch_;
+            if (w && !m.page_writable[static_cast<size_t>(p)]) DropWindows();
             m.SetPageWritable(static_cast<size_t>(p), w);
             if (!w) continue;
             for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {

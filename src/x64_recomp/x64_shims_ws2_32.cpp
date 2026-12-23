@@ -974,7 +974,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
             int fd;
             if (err == ws2::kWsaeWouldBlock && st->Fd(e.Arg(0), fd)) {
                 pollfd pf{fd, POLLOUT, 0};
-                ::poll(&pf, 1, 1000);
+                e.RunMaybeSlow([&] { ::poll(&pf, 1, 1000); }, "WSASend");
                 ok = DoSend({*st, cpu, e}, e.Arg(0), d, I32(e.Arg(4)), to, tolen, sent);
             }
         }
@@ -1068,7 +1068,7 @@ void RegisterX64Ws2_32Shims(X64HybridExecutor& ex) {
                 if (r == X64HybridExecutor::WaitResult::Ready) break;
                 if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
                 pollfd pf{fd, POLLIN, 0};
-                ::poll(&pf, 1, 10);
+                e.RunMaybeSlow([&] { ::poll(&pf, 1, 10); }, "WSAGetOverlappedResult");
             }
             e.ReadU64(ov, internal);
         }

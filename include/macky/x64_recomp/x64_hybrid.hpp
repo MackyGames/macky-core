@@ -10,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -444,6 +447,17 @@ public:
     uint32_t CurrentThreadId() const;                   // = TEB.ClientId.UniqueThread (gs:[0x48])
     uint64_t Teb() const;                               // TEB of the current thread (gs base)
     X64ThreadMode ThreadMode() const { return thread_mode_; }
+    // Overrides MACKY_THREADS. Only before any guest thread or Run (tests).
+    void SetThreadMode(X64ThreadMode mode);
+    // Concurrent mode, since construction: how the executor lock behaved (docs/hilos-invitados-estudio.md, section 12).
+    struct LockStats {
+        uint64_t acquires = 0, contended = 0, wait_ns = 0; // times a guest thread took it, found it taken, and waited for it
+        uint64_t starved = 0, longest_wait_ns = 0;         // times one had to be put before all the others; the longest wait
+        uint64_t native_ns = 0;                            // time in translated code, all threads together
+        uint64_t shootdowns = 0, shootdown_ns = 0;         // times the others were made to leave translated code
+        uint64_t late_wakes = 0; // waits a thread found satisfied by looking again on its own: nobody woke it (a missing wake)
+    };
+    LockStats GetLockStats() const { return lock_stats_; }
     // Waits of the current guest thread. `ready` is called with the token held, only when the scheduler considers
     // this thread (deterministic order): it must check the condition and, when true, consume it (take the mutex,
     // reset the auto-reset event...) in one go. Ready: it returned true; Timeout: `micros` of virtual time passed
@@ -515,6 +529,7 @@ public:
     void SetStepsPerMicrosecond(uint64_t steps_per_us) {
         const uint64_t next = steps_per_us == 0 ? 1 : steps_per_us;
         if (next == steps_per_us_) return;
+        if (concurrent_) { steps_per_us_ = next; return; }
         const uint64_t now = VirtualNow();
         steps_per_us_ = next;
         const uint64_t base = StepsExecuted() / steps_per_us_;
@@ -536,8 +551,13 @@ public:
     // clock_sync::kIdleChunkUs) and the clock moves to min(deadline, wall); the caller loops and
     // re-checks its wake condition (input may arrive meanwhile). Returns VirtualNow().
     uint64_t IdleUntil(uint64_t deadline_us);
-    // The virtual clock without advancing it (what wait deadlines are measured against).
-    uint64_t VirtualNow() const { return std::max(StepsExecuted() / steps_per_us_ + clock_bump_, last_clock_us_); }
+    // The virtual clock without advancing it (what wait deadlines are measured against). Concurrent guest threads: real time
+    // (plus AdvanceVirtualClock), which every CPU of a machine shares; steps of parallel threads add up to no clock.
+    uint64_t VirtualNow() const {
+        if (concurrent_) return std::max(RealNanos() / 1000, last_clock_us_);
+        return std::max(StepsExecuted() / steps_per_us_ + clock_bump_, last_clock_us_);
+    }
+    uint64_t RealNanos() const { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - real_anchor_ns_ + clock_bump_ * 1000; }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
@@ -684,6 +704,7 @@ private:
         // FindHandler's answer, valid while handlers_gen_ is unchanged (no string building per call).
         mutable const ImportHandler* handler = nullptr;
         mutable uint64_t handler_gen = 0;
+        bool never_wakes = false; // cannot satisfy another thread's wait (NeverWakes in x64_concurrent.cpp)
     };
     struct Fault {
         X64StopReason reason;
@@ -702,13 +723,11 @@ private:
     // Checks the base and the code as loaded, and takes the module.
     bool AttachNativeModule(std::shared_ptr<NativeModule> m, uint64_t image_base, uint64_t image_size,
                             const std::vector<Pe64Section>& sections, std::string& error_out);
-    X64RunResult native_stop_{};          // a stop inside a hook, reported by the RunLoop that entered native code
-    bool nested_abandoned_ = false;       // RunLoop with stop_rsp: the guest left that frame without returning
     uint64_t interp_steps_ = 0;
     macky_x64::X64State& NativeState(X64Thread& t);
     bool NativeEntryBit(uint64_t rip) const;
     int EnterNative(X64Thread& t);        // -1: no runnable translated code at cpu.rip
-    int NativeStep(uint64_t next_rip);    // the step hook
+    int NativeStep(uint64_t next_rip, uint64_t epoch); // the step hook; epoch: NativeCodeEpoch() when translated code called it
     int NativeCall(uint64_t target, uint64_t return_rip, uint64_t frame_rsp); // the call hook
     // After a hook: true if a native frame below may be stale (a verified function lost its verification, or
     // a function running on a writable page no longer matches its lifted bytes).
@@ -725,6 +744,7 @@ private:
     // made clean again, an image page made writable, a new module.
     uint64_t WindowEpoch() const { return mem_.Epoch() + window_epoch_; }
     uint64_t window_epoch_ = 1;
+    void DropWindows(); // every change of window_epoch_: no thread is in translated code when it returns
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
     void WriteProcessParameters();
@@ -795,9 +815,40 @@ private:
         last_tid_.store(last_tid_cache_ = ThreadIdOf(t), std::memory_order_relaxed);
     }
     static uint32_t ThreadIdOf(const X64Thread& t);
-    void BumpStep() { steps_.store(steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+    void BumpStep(X64Thread& t); // one more executed step, of thread t
     X64ThreadMode thread_mode_ = X64ThreadMode::Serial;
+    // ---- MACKY_THREADS=concurrent (x64_concurrent.cpp, docs/hilos-invitados-estudio.md section 12) ----
+    // The executor lock: held by whoever runs anything but translated code (interpreter, shims, scheduler), and by the host
+    // while no Run is in progress. X64Thread::in_native is only set with it held, so the holder that waits for every other
+    // thread to clear it (StopNative) is alone with the guest's memory.
+    bool concurrent_ = false;
+    std::atomic<uint32_t> exec_lock_{0}; // 0 free, 1 taken, 2 taken and somebody sleeps on it
+    std::atomic<uint32_t> exec_waiters_{0};
+    std::atomic<uint32_t> exec_starving_{0}; // of them, those that have waited so long that nobody else may take it
+    X64Thread* kill_turn_ = nullptr;     // StopThreads: the one thread that may unwind now
+    uint64_t run_serial_ = 0;            // Run calls so far: a thread that stopped a run goes on in the next one
+    uint64_t real_anchor_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t last_refresh_ns_ = 0;
+    LockStats lock_stats_;
+    void LockExec();
+    void UnlockExec();
+    void AcquireExec(X64Thread& t);      // takes the lock once t may run (not suspended, run in progress, its turn to die)
+    void CheckUnwind(X64Thread& t);      // lock held: throws Kill or Abort when t must unwind
+    void Reacquire(X64Thread& t) { AcquireExec(t); CheckUnwind(t); }
+    void Unpark(X64Thread& t);
+    void ParkOn(X64Thread& t, uint32_t seen, uint64_t max_ns);
+    void StopNative(X64Thread* only = nullptr); // lock held: they leave translated code and stay out until it is released
+    void EnterGuestCode(X64Thread& t);   // lock held -> released, t in translated code
+    void LeaveGuestCode(X64Thread& t);   // t.cpu complete -> safe point, lock held
+    bool LockInHook(X64Thread& t);       // from translated code without leaving it; false: t must leave it first
+    void WakeReady(X64Thread& cur);      // evaluates the waits something may have satisfied
+    bool OnlyWaitersLeft();
+    void ReportDeadlock(X64Thread& t);
+    void ConcurrentTick(X64Thread& t);   // shared data, perf line, every kTickNs
+    void GiveWay(X64Thread& t);          // a long stretch in the interpreter: lets a waiting thread have the lock
+    WaitResult BlockConcurrent(X64Thread& t, const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
     std::vector<std::unique_ptr<X64Thread>> threads_; // [0] = main
+    X64Thread* main_ = nullptr;                       // threads_[0]: readable while another thread is being added
     std::mutex sched_mu_;
     X64Thread* running_ = nullptr;                    // token holder (sched_mu_)
     bool shutdown_ = false;                           // sched_mu_
@@ -831,7 +882,7 @@ private:
     uint64_t image_base_ = 0;
     uint64_t entry_point_ = 0;
     uint64_t stack_top_ = 0;
-    std::vector<Trampoline> trampolines_;
+    std::deque<Trampoline> trampolines_; // stable elements: a shim runs with a reference to its own while others are added
     std::unordered_map<std::string, uint64_t> trampoline_by_key_; // "dll!func" -> VA
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
     size_t pe_import_first_ = 0, pe_import_end_ = 0; // trampolines_ range bound by LoadPe
@@ -937,6 +988,14 @@ private:
  * import / syscall in flight), plus its TEB, stack, TLS and scheduling state. Owned by the executor; finished threads
  * stay until Reset (their handles may still be waited on).
  */
+// A counter one thread writes and any thread may read.
+struct X64RelaxedCount {
+    std::atomic<uint64_t> v{0};
+    void operator+=(uint64_t n) { v.store(v.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
+    void operator++() { *this += 1; }
+    operator uint64_t() const { return v.load(std::memory_order_relaxed); }
+};
+
 struct X64Thread {
     X64HybridExecutor* owner = nullptr;
     uint32_t id = 0;
@@ -994,6 +1053,28 @@ struct X64Thread {
     // when it resumes.
     std::vector<const macky_x64::X64ModuleFunction*> native_running;
     uint64_t native_window_epoch = 0;            // WindowEpoch() its windows were taken under
+    // A C++ exception thrown under a hook of this thread, until EnterNative rethrows it (x64_native.cpp).
+    std::exception_ptr native_pending;
+    X64RunResult native_stop{};      // a stop inside a hook, reported by the RunLoop that entered native code
+    bool nested_abandoned = false;   // RunLoop with stop_rsp: the guest left that frame without returning
+    struct NativeCounters {          // its share of X64HybridExecutor::NativeStats
+        X64RelaxedCount enters, native_steps, step_hooks, call_hooks, direct_calls, abandoned, writable_enters, own_writes, stale_exits,
+            writable_mismatches, rehashes, translates, window_walks, uncached_watch, uncached_image, window_flushes;
+    } counts;
+
+    // Concurrent mode (X64HybridExecutor::exec_lock_).
+    std::atomic<bool> in_native{false}; // running translated code or a lock-free hook: touches guest memory without the lock
+    std::atomic<bool> poke{false};      // the lock holder waits for it to leave translated code
+    std::atomic<uint32_t> park{0};      // what it sleeps on; bumped by Unpark
+    uint64_t held_run = 0;              // it stopped the run with this serial: waits for the next one
+    uint64_t native_since_ns = 0;
+    std::unique_ptr<macky_x64::X64Window[]> windows; // its own second-level window cache
+    uint64_t windows_epoch = 0;
 };
+
+inline void X64HybridExecutor::BumpStep(X64Thread& t) {
+    steps_.store(steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    if (concurrent_) ++t.steps; // serial: accounted at every token handoff
+}
 
 } // namespace macky
