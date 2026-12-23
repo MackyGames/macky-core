@@ -230,7 +230,11 @@ private:
     bool lock_ = false, retry_ = false;
     uint64_t locked_value_ = 0;
     X64CpuState locked_state_;
-    void BeginLocked() { lock_ = true; locked_state_ = cpu_; }
+    void BeginLocked() {
+        std::atomic_thread_fence(std::memory_order_seq_cst); // a full barrier on both sides: earlier stores before what it reads (Step has the other)
+        lock_ = true;
+        locked_state_ = cpu_;
+    }
 
     // ---- instruction state ----
     uint64_t start_ = 0;
