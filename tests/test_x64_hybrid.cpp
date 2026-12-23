@@ -5577,6 +5577,10 @@ void TestAomRetoldPrologue() {
     assert(pe.EntryPointVa() == 0x14370df80ull);
 
     X64HybridExecutor ex;
+    // Playing in a window: several guest threads at once unless MACKY_THREADS says otherwise (docs/hilos-invitados-estudio.md,
+    // 12.2b). Headless runs keep the deterministic mode.
+    if (const char* t = std::getenv("MACKY_THREADS"); (!t || !*t) && std::getenv("MACKY_X64_AOM_WINDOW"))
+        ex.SetThreadMode(macky::X64ThreadMode::Concurrent);
     assert(ex.LoadPe(pe));
     if (const char* d = std::getenv("MACKY_X64_AOM_D3D12"); d && *d && std::strcmp(d, "0") != 0)
         ex.SetGuestDllDirectory(std::filesystem::path(path).parent_path().string());
