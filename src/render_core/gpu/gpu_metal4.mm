@@ -44,6 +44,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -436,6 +437,15 @@ struct GpuComputePipeline {
 
 struct RingPool;
 
+// MACKY_GPU_TRACE_SLOW=<ms>: what each list drew and dispatched, printed when it takes longer on the GPU or fails. 0: off.
+uint64_t TraceSlowNs() {
+    static const uint64_t ns = [] {
+        const char* e = std::getenv("MACKY_GPU_TRACE_SLOW");
+        return e ? static_cast<uint64_t>(std::atof(e) * 1e6) : 0;
+    }();
+    return ns;
+}
+
 struct GpuDevice::Impl {
     id<MTLDevice> device;
     id<MTL4CommandQueue> queue;
@@ -460,7 +470,6 @@ struct GpuDevice::Impl {
     uint64_t resident_bytes = 0;              // allocatedSize of everything in `residency`
     bool working_set_warned = false;
 
-    MTL4CommitOptions* commit_options;        // feedback handler: GPU time + errors
     struct FeedbackCounters {
         std::atomic<uint64_t> completed{0}, errors{0}, ns_last{0}, ns_total{0};
     };
@@ -504,6 +513,32 @@ struct GpuDevice::Impl {
     std::vector<GpuTimeline> query_done;      // timeline that ends each query; kQueryPending = not yet
 
     GpuTimeline Completed() const { return event.signaledValue; }
+
+    // GPU feedback of one commit (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a handler a GPU
+    // fault on this path is invisible). A set of options reports once: each commit needs its own. The handler runs on a
+    // Metal thread.
+    MTL4CommitOptions* CommitOptions(GpuTimeline t, std::string work) {
+        MTL4CommitOptions* o = [MTL4CommitOptions new];
+        std::shared_ptr<FeedbackCounters> counters = fb;
+        [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            const double s = f.GPUEndTime - f.GPUStartTime;
+            const uint64_t ns = s > 0 ? static_cast<uint64_t>(s * 1e9) : 0;
+            counters->ns_last.store(ns, std::memory_order_relaxed);
+            counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
+            counters->completed.fetch_add(1, std::memory_order_relaxed);
+            if (f.error) {
+                const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 16 || (n & (n - 1)) == 0)
+                    std::fprintf(stderr, "[gpu] command buffer %llu failed on the GPU after %.1f ms (%llu so far): %s (%s %ld)\n",
+                                 static_cast<unsigned long long>(t), s * 1e3, static_cast<unsigned long long>(n),
+                                 f.error.localizedDescription.UTF8String, f.error.domain.UTF8String, static_cast<long>(f.error.code));
+            }
+            if (TraceSlowNs() && (f.error || ns > TraceSlowNs()))
+                std::fprintf(stderr, "[gpu] slow list %llu: %.1f ms, from %.4f to %.4f%s%s\n", static_cast<unsigned long long>(t), s * 1e3,
+                             f.GPUStartTime, f.GPUEndTime, f.error ? ", failed" : "", work.c_str());
+        }];
+        return o;
+    }
 
     void AddResident(id<MTLAllocation> a) {
         [residency addAllocation:a];
@@ -1635,6 +1670,16 @@ struct GpuCommandList::Impl {
     std::vector<uint32_t> ended_queries;     // get their timeline at Submit
     id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
     double drawable_min_duration = 0.0;      // presentAfterMinimumDuration (SyncInterval >= 2)
+    std::string work;                        // MACKY_GPU_TRACE_SLOW: passes and dispatches of this list
+
+    void Note(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        char b[256];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        if (work.size() < 60000) work += b;
+    }
 
     void OpenBarrier(id<MTL4CommandEncoder> enc, MTLStages before) {
         // Conservative: wait for all prior queue work before this encoder's stages.
@@ -1751,6 +1796,11 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
         L.render = [L.cb renderCommandEncoderWithDescriptor:rp];
         assert(L.render && "renderCommandEncoderWithDescriptor failed");
     }
+    if (TraceSlowNs()) {
+        const GpuTexture* t = d.color_count && d.color[0].tex ? d.color[0].tex : d.depth_stencil;
+        L.Note("\n  pass %s %ux%u colors %u depth %d", t ? static_cast<const TextureImpl*>(t)->tex.label.UTF8String : "none",
+               t ? t->desc.width : 0, t ? t->desc.height : 0, d.color_count, d.depth_stencil != nullptr);
+    }
     L.OpenBarrier(L.render, MTLStageVertex | MTLStageFragment);
     [L.render setArgumentTable:L.vtable atStages:MTLRenderStageVertex];
     [L.render setArgumentTable:L.ftable atStages:MTLRenderStageFragment];
@@ -1836,6 +1886,7 @@ void GpuCommandList::SetSampler(uint8_t stages, uint32_t slot, const GpuSampler*
 
 void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, uint32_t base_instance) {
     assert(impl_->render && impl_->pipeline && !impl_->pipeline->mesh);
+    if (TraceSlowNs()) impl_->Note("\n    draw %u x%u vs:%016llx fs:%016llx", count, instances, impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawPrimitives:impl_->pipeline->primitive
                       vertexStart:first
                       vertexCount:count
@@ -1846,6 +1897,7 @@ void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, ui
 void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
                                  uint32_t instances, uint32_t base_instance) {
     assert(impl_->render && impl_->pipeline);
+    if (TraceSlowNs()) impl_->Note("\n    indexed %u x%u vs:%016llx fs:%016llx", count, instances, impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
                               indexCount:count
                                indexType:index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -1858,11 +1910,13 @@ void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t 
 
 void GpuCommandList::DrawIndirect(uint64_t args) {
     assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    if (TraceSlowNs()) impl_->Note("\n    indirect vs:%016llx fs:%016llx", impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawPrimitives:impl_->pipeline->primitive indirectBuffer:args];
 }
 
 void GpuCommandList::DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args) {
     assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    if (TraceSlowNs()) impl_->Note("\n    indexed indirect vs:%016llx fs:%016llx", impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
                                indexType:index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                              indexBuffer:index_address
@@ -1881,6 +1935,7 @@ void GpuCommandList::Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t gro
     if (!L.compute || !groups_x || !groups_y || !groups_z) return;
     L.EnsureDispatch(L.compute);
     const uint32_t* t = L.compute->threads;
+    if (TraceSlowNs()) L.Note("\n  dispatch %ux%ux%u of %ux%ux%u cs:%016llx", groups_x, groups_y, groups_z, t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
            threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
 }
@@ -1891,6 +1946,7 @@ void GpuCommandList::DispatchIndirect(uint64_t args) {
     if (!L.compute) return;
     L.EnsureDispatch(L.compute);
     const uint32_t* t = L.compute->threads;
+    if (TraceSlowNs()) L.Note("\n  dispatch indirect of %ux%ux%u cs:%016llx", t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroupsWithIndirectBuffer:args threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
 }
 
@@ -2658,26 +2714,6 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
         I.event.signaledValue = 0;
         I.event.label = @"macky.gpu.timeline";
 
-        // GPU feedback (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a
-        // handler a GPU fault on this path is invisible). The handler runs on a Metal thread.
-        I.commit_options = [MTL4CommitOptions new];
-        {
-            std::shared_ptr<Impl::FeedbackCounters> counters = I.fb;
-            [I.commit_options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                const double s = fb.GPUEndTime - fb.GPUStartTime;
-                const uint64_t ns = s > 0 ? static_cast<uint64_t>(s * 1e9) : 0;
-                counters->ns_last.store(ns, std::memory_order_relaxed);
-                counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
-                counters->completed.fetch_add(1, std::memory_order_relaxed);
-                if (fb.error) {
-                    const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (n <= 16 || (n & (n - 1)) == 0)
-                        std::fprintf(stderr, "[gpu] command buffer failed on the GPU (%llu so far): %s\n",
-                                     static_cast<unsigned long long>(n), fb.error.localizedDescription.UTF8String);
-                }
-            }];
-        }
-
         // Memory line at start (VIvid glue.rs L231-262): what Metal recommends vs what the Mac has.
         {
             uint64_t memsize = 0;
@@ -3287,7 +3323,8 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     id<MTL4CommandBuffer> bufs[1] = {L.cb};
     if (L.drawable) [I.queue waitForDrawable:L.drawable];
-    [I.queue commit:bufs count:1 options:I.commit_options];
+    [I.queue commit:bufs count:1 options:I.CommitOptions(I.submitted + 1, std::move(L.work))];
+    L.work.clear();
     if (L.drawable) {
         [I.queue signalDrawable:L.drawable];
         if (L.drawable_min_duration > 0.0) [L.drawable presentAfterMinimumDuration:L.drawable_min_duration];

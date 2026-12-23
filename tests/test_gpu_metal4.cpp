@@ -845,6 +845,16 @@ int main() {
                     double(macky::dxgi::ProcessPhysFootprint()) / MiB);
     }
 
+    {
+        // Every commit reports: with one set of options for all of them only the first did, and GPU errors were invisible.
+        for (int i = 0; i < 8; ++i) dev->Submit(dev->BeginCommandList());
+        dev->Wait(dev->SubmittedValue());
+        for (int i = 0; i < 400 && dev->GetFeedback().completed < dev->SubmittedValue(); ++i) usleep(5000);
+        const GpuDevice::Feedback fb = dev->GetFeedback();
+        assert(fb.completed == dev->SubmittedValue() && fb.errors == 0);
+        std::printf("[test_gpu_metal4] GPU feedback of every submission OK (%llu)\n", static_cast<unsigned long long>(fb.completed));
+    }
+
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));
     return 0;
 }
