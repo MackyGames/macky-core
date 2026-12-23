@@ -1,6 +1,6 @@
 // ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint / Float on a real Metal 4 GPU (headless):
 // the bytes left in textures (R32_FLOAT, R8G8B8A8_UNORM, R32_UINT, a TYPELESS resource seen as
-// R32_UINT, a mip / array slice of a 2D array, depth slices of a 3D texture) and in a raw buffer,
+// R32_UINT, a mip / array slice of a 2D array, depth slices of a 3D texture) and in raw and typed buffers,
 // partial rects, recording order against copies, and the descriptor bookkeeping
 // (CopyDescriptorsSimple carries the view; another view in the slot drops it). The value
 // conversion (D3D12UavClearValue) is checked without a GPU first.
@@ -335,6 +335,85 @@ void TestRawBuffer(Ctx& c) {
     std::printf("[test_d3d12_uav_clear] raw buffer (whole view, rect, float skipped, copy order) OK\n");
 }
 
+// Typed buffer views (RWBuffer<T>): the element range of the view gets the value in the view's
+// format; the bytes around it stay. Every element size, a start that is not word aligned, rects.
+void TestTypedBuffer(Ctx& c) {
+    constexpr uint32_t kBytes = 1024;
+    auto upload = Committed(c, D3D12_HEAP_TYPE_UPLOAD, BufferDesc(kBytes), D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto* up = static_cast<uint8_t*>(upload->Buffer()->cpu);
+    for (uint32_t i = 0; i < kBytes; ++i) up[i] = uint8_t(i * 7 + 3);
+    struct Case {
+        uint32_t format, element, first, count;
+        bool is_float;
+        uint32_t raw[4];
+        uint8_t want[16];   // one element
+        bool cleared;
+    };
+    const Case cases[] = {
+        {42, 4, 5, 40, false, {0x12345678u, 9, 9, 9}, {0x78, 0x56, 0x34, 0x12}, true},              // R32_UINT
+        {42, 4, 0, 64, false, {0, 0, 0, 0}, {0, 0, 0, 0}, true},                                     // zero (blit)
+        {41, 4, 7, 11, true, {Bits(1.5f), 0, 0, 0}, {0, 0, 0xC0, 0x3F}, true},                       // R32_FLOAT
+        {57, 2, 3, 21, false, {0xABCD1234u, 0, 0, 0}, {0x34, 0x12}, true},                           // R16_UINT, odd start
+        {54, 2, 1, 5, true, {Bits(1.0f), 0, 0, 0}, {0x00, 0x3C}, true},                              // R16_FLOAT
+        {62, 1, 5, 13, false, {0x1FFu, 0, 0, 0}, {0xFF}, true},                                      // R8_UINT
+        {61, 1, 8, 16, true, {Bits(0.5f), 0, 0, 0}, {128}, true},                                    // R8_UNORM, word path
+        {28, 4, 2, 6, true, {Bits(1.0f), Bits(0.5f), Bits(-1.0f), Bits(0.25f)}, {255, 128, 0, 64}, true},
+        {87, 4, 2, 6, true, {Bits(1.0f), Bits(0.5f), Bits(0.0f), Bits(0.25f)}, {0, 128, 255, 64}, true},   // BGRA order
+        {24, 4, 1, 3, false, {1, 2, 3, 1}, {0x01, 0x08, 0x30, 0x40}, true},                          // R10G10B10A2
+        {26, 4, 1, 3, true, {Bits(1.0f), Bits(2.0f), Bits(0.5f), 0}, {0xC0, 0x03, 0x20, 0x70}, true},   // R11G11B10
+        {17, 8, 2, 7, false, {1, 2, 0, 0}, {1, 0, 0, 0, 2, 0, 0, 0}, true},                          // R32G32_UINT
+        {10, 8, 1, 4, true, {Bits(1.0f), Bits(-2.0f), 0, Bits(0.5f)}, {0, 0x3C, 0, 0xC0, 0, 0, 0, 0x38}, true},
+        {2, 16, 1, 3, true, {Bits(1.0f), Bits(2.0f), 0, Bits(-1.0f)},
+         {0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0x80, 0xBF}, true},                     // RGBA32_FLOAT
+        {42, 4, 0, 8, true, {Bits(1.0f), 0, 0, 0}, {}, false},                                       // Float on UINT: dropped
+    };
+    for (const Case& k : cases) {
+        auto buf = Committed(c, D3D12_HEAP_TYPE_DEFAULT, BufferDesc(kBytes), D3D12_RESOURCE_STATE_COPY_DEST);
+        auto readback = Committed(c, D3D12_HEAP_TYPE_READBACK, BufferDesc(kBytes), D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+        d.Format = static_cast<DXGI_FORMAT>(k.format);
+        d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        d.u[0] = k.first;
+        d.u[2] = k.count;
+        const auto h = c.cpu_heap->GetCPUDescriptorHandleForHeapStart();
+        for (const bool rect : {false, true}) {
+            c.dev->CreateUnorderedAccessView(buf.get(), &d, h);
+            const D3D12_RECT r{1, 0, 3, 1};
+            c.Begin();
+            c.list->CopyBufferRegion(buf.get(), 0, upload.get(), 0, kBytes);
+            const auto to_uav = D3D12_RESOURCE_BARRIER::MakeTransition(buf.get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            c.list->ResourceBarrier(1, &to_uav);
+            if (k.is_float) {
+                float v[4];
+                std::memcpy(v, k.raw, sizeof(v));
+                c.list->ClearUnorderedAccessViewFloat({}, h, buf.get(), v, rect, rect ? &r : nullptr);
+            } else {
+                c.list->ClearUnorderedAccessViewUint({}, h, buf.get(), k.raw, rect, rect ? &r : nullptr);
+            }
+            const auto to_copy = D3D12_RESOURCE_BARRIER::MakeTransition(buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                         D3D12_RESOURCE_STATE_COPY_SOURCE);
+            c.list->ResourceBarrier(1, &to_copy);
+            c.list->CopyBufferRegion(readback.get(), 0, buf.get(), 0, kBytes);
+            const auto back = D3D12_RESOURCE_BARRIER::MakeTransition(buf.get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                                      D3D12_RESOURCE_STATE_COPY_DEST);
+            c.list->ResourceBarrier(1, &back);
+            c.Submit();
+            const auto* out = static_cast<const uint8_t*>(readback->Buffer()->cpu);
+            const uint32_t from = (k.first + (rect ? 1 : 0)) * k.element;
+            const uint32_t to = (k.first + (rect ? 3 : k.count)) * k.element;
+            for (uint32_t i = 0; i < kBytes; ++i) {
+                const uint8_t want = k.cleared && i >= from && i < to ? k.want[(i - from) % k.element] : up[i];
+                if (out[i] != want) {
+                    std::fprintf(stderr, "format %u rect %d byte %u = %02x, want %02x\n", k.format, rect, i, out[i], want);
+                    assert(false);
+                }
+            }
+        }
+    }
+    std::printf("[test_d3d12_uav_clear] typed buffers (1 to 16 byte elements, Uint / Float, rects) OK\n");
+}
+
 void TestBookkeeping(Ctx& c) {
     // A slot that gets another view no longer clears as the old UAV.
     auto tex = Committed(c, D3D12_HEAP_TYPE_DEFAULT,
@@ -376,6 +455,7 @@ int main() {
     Ctx c{device.get(), queue.get(), alloc.get(), list.get(), fence.get(), heap.get()};
     TestTextures(c);
     TestRawBuffer(c);
+    TestTypedBuffer(c);
     TestBookkeeping(c);
     std::printf("[test_d3d12_uav_clear] OK\n");
     return 0;

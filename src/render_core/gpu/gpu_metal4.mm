@@ -1977,6 +1977,19 @@ struct FillBuf {
 kernel void macky_fill_buffer(constant FillBuf& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
     if (gid < p.words) p.dst[gid] = p.value;
 }
+struct FillElem {
+    device uchar* dst;
+    uint count;
+    uint bytes;
+    uint4 value;
+};
+kernel void macky_fill_elements(constant FillElem& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) return;
+    if (p.bytes == 1) { p.dst[gid] = uchar(p.value.x); return; }
+    if (p.bytes == 2) { ((device ushort*)p.dst)[gid] = ushort(p.value.x); return; }
+    const uint n = p.bytes / 4;
+    for (uint i = 0; i < n; ++i) ((device uint*)p.dst)[gid * n + i] = p.value[i];
+}
 #define FILL_GUARD if (g.x >= p.w || g.y >= p.h || g.z >= p.slices) return; const uint2 c = uint2(p.x + g.x, p.y + g.y);
 kernel void macky_fill_2d_f(texture2d<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
                             uint3 g [[thread_position_in_grid]]) {
@@ -2084,6 +2097,47 @@ void GpuCommandList::FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern) {
             threadsPerThreadgroup:MTLSizeMake(kFillBufferThreads, 1, 1)];
     }
     [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+}
+
+void GpuCommandList::FillBufferElements(uint64_t dst, uint32_t count, uint32_t element_bytes, const uint32_t pattern[4]) {
+    Impl& L = *impl_;
+    assert(element_bytes == 1 || element_bytes == 2 || element_bytes == 4 || element_bytes == 8 || element_bytes == 16);
+    assert(!(dst % std::min(element_bytes, 4u)));
+    if (!count) return;
+    // One repeated 32-bit word over a word-aligned range is FillBuffer's case (blit for a zero clear).
+    uint32_t word = pattern[0];
+    if (element_bytes == 1) word = (word & 0xFFu) * 0x01010101u;
+    if (element_bytes == 2) word = (word & 0xFFFFu) * 0x00010001u;
+    bool one_word = true;
+    for (uint32_t i = 1; i < element_bytes / 4; ++i) one_word = one_word && pattern[i] == word;
+    const uint64_t bytes = uint64_t(count) * element_bytes;
+    if (one_word && !((dst | bytes) & 3)) return FillBuffer(dst, static_cast<size_t>(bytes), word);
+    const uint32_t threads[3] = {kFillBufferThreads, 1, 1};
+    GpuComputePipeline* p = FillPipeline(*L.dev->compiler, 7, "macky_fill_elements", threads);
+    assert(p && "FillBufferElements: internal kernel failed to build");
+    if (!p) return;
+    struct Params {
+        uint64_t dst;
+        uint32_t count, bytes;
+        uint32_t value[4];
+    };
+    const Params prm{dst, count, element_bytes, {pattern[0], pattern[1], pattern[2], pattern[3]}};
+    GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+    std::memcpy(a.cpu, &prm, sizeof(prm));
+    L.OpenCompute();
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [L.itable setAddress:a.gpu_address atIndex:0];
+    [L.blit setArgumentTable:L.itable];
+    [L.blit setComputePipelineState:p->pso];
+    [L.blit dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(kFillBufferThreads, 1, 1)];
+    [L.blit barrierAfterEncoderStages:MTLStageDispatch
                   beforeEncoderStages:MTLStageBlit | MTLStageDispatch
                     visibilityOptions:MTL4VisibilityOptionDevice];
     L.encoder_work = 0;
@@ -3087,11 +3141,17 @@ uint64_t GpuDevice::GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, Gpu
     for (const auto& v : b->tb_views)
         if (v.offset == aligned && v.width == width && v.format == format) return v.tex.gpuResourceID._impl;
     @autoreleasepool {
+        // Interlocked* on an RWBuffer<uint> becomes an atomic on the texture buffer.
+        // The BGR orders and the shared exponent are read-only as texture buffers (Metal validation).
+        const bool read_only = pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGR10A2Unorm || pf == MTLPixelFormatRGB9E5Float;
+        MTLTextureUsage usage = MTLTextureUsageShaderRead;
+        if (!read_only) usage |= MTLTextureUsageShaderWrite;
+        if (pf == MTLPixelFormatR32Uint || pf == MTLPixelFormatR32Sint) usage |= MTLTextureUsageShaderAtomic;
         MTLTextureDescriptor* td = [MTLTextureDescriptor
             textureBufferDescriptorWithPixelFormat:pf
                                              width:width
                                    resourceOptions:b->buf.resourceOptions
-                                             usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+                                             usage:usage];
         id<MTLTexture> tex = [b->buf newTextureWithDescriptor:td offset:aligned bytesPerRow:AlignUp(uint64_t(width) * bpe, align)];
         if (!tex) return 0;
         b->tb_views.push_back({aligned, width, format, tex});

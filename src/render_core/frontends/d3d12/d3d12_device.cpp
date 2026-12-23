@@ -1207,6 +1207,31 @@ bool D3D12UavClearValue(DXGI_FORMAT view_format, GpuFormat storage, const uint32
     return true;
 }
 
+uint32_t D3D12UavClearElement(DXGI_FORMAT view_format, const uint32_t raw[4], bool is_float, uint32_t out[4],
+                              const char** why) {
+    const ChLayout v = ViewLayout(view_format);
+    if (!v.n) {
+        *why = "view format a UAV clear does not handle (typeless, sRGB, depth, packed 16-bit or compressed)";
+        return 0;
+    }
+    uint32_t ch[4] = {};
+    for (uint8_t i = 0; i < v.n; ++i) {
+        if (is_float && (v.kind[i] == ChKind::kUint || v.kind[i] == ChKind::kSint)) {
+            *why = "ClearUnorderedAccessViewFloat on an integer view format (invalid in D3D12; dropped like DXVK)";
+            return 0;
+        }
+        ch[i] = is_float ? EncodeFloat(v.kind[i], v.bits[i], BitsF32(raw[i])) : raw[i] & Mask(v.bits[i]);
+    }
+    if (view_format == dxgi::DXGI_FORMAT_B8G8R8A8_UNORM) std::swap(ch[0], ch[2]);   // memory order
+    out[0] = out[1] = out[2] = out[3] = 0;
+    uint32_t bit = 0;   // channels are packed from the low bits up; none straddles a 32-bit word
+    for (uint8_t i = 0; i < v.n; ++i) {
+        out[bit / 32] |= ch[i] << (bit % 32);
+        bit += v.bits[i];
+    }
+    return bit / 8;
+}
+
 void D3D12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                                             D3D12Resource* resource, const uint32_t values[4],
                                                             uint32_t num_rects, const D3D12_RECT* rects) {
@@ -1249,28 +1274,41 @@ void D3D12GraphicsCommandList::ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Re
     if (GpuBuffer* b = resource->Buffer()) {
         uint64_t va = entry->gpu_va, bytes = entry->metadata & 0xFFFFFFFFu;
         uint32_t stride = 4;
+        bool typed = entry->metadata >> 63;
         if (desc) {
             if (desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return skip("buffer with a texture view");
             const bool is_raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
             stride = is_raw ? 4u : desc->BufferStride();
-            if (!stride) return skip("typed buffer views (pending: not implemented in CreateUnorderedAccessView)");
+            typed = !stride;
         }
         if (!va || !bytes) return skip("empty buffer view");
         if (va < b->gpu_address || va + bytes > b->gpu_address + b->size) return skip("buffer view outside the resource");
+        // Elements a rect list selects (left / right, clamped to the view).
+        auto each_range = [&](uint64_t elements, auto&& fill) {
+            if (!num_rects || !rects) return fill(uint64_t(0), elements);
+            for (uint32_t i = 0; i < num_rects; ++i) {
+                const uint64_t l = static_cast<uint64_t>(std::max<int32_t>(0, rects[i].left));
+                const uint64_t r = std::min<uint64_t>(elements, static_cast<uint64_t>(std::max<int32_t>(0, rects[i].right)));
+                if (l < r) fill(l, r);
+            }
+        };
+        if (typed) {
+            if (!desc) return skip("typed buffer view whose description is not known");
+            uint32_t element[4];
+            const char* why = nullptr;
+            const uint32_t size = D3D12UavClearElement(desc->Format, raw, is_float, element, &why);
+            if (!size) return skip(why);
+            if (va % std::min(size, 4u)) return skip("typed buffer view not aligned to its element");
+            each_range(bytes / size, [&](uint64_t first, uint64_t last) {
+                list_->FillBufferElements(va + first * size, static_cast<uint32_t>(last - first), size, element);
+            });
+            return;
+        }
         if (is_float) return skip("float clear of a raw / structured buffer (no format: invalid, as in vkd3d-proton)");
         if ((va | bytes | stride) & 3) return skip("buffer view not 4-byte aligned");
-        const uint64_t elements = bytes / stride;
-        auto fill = [&](uint64_t first, uint64_t last) {
-            if (first >= last) return;
+        each_range(bytes / stride, [&](uint64_t first, uint64_t last) {
             list_->FillBuffer(va + first * stride, static_cast<size_t>((last - first) * stride), raw[0]);
-        };
-        if (!num_rects || !rects) {
-            fill(0, elements);
-        } else {
-            for (uint32_t i = 0; i < num_rects; ++i)
-                fill(static_cast<uint64_t>(std::max<int32_t>(0, rects[i].left)),
-                     std::min<uint64_t>(elements, static_cast<uint64_t>(std::max<int32_t>(0, rects[i].right))));
-        }
+        });
         return;
     }
 
@@ -2815,7 +2853,7 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
         return;
     }
     WriteUnorderedAccessView(resource, desc, e);
-    // Recorded even when the entry could not be filled (typed buffers): the clear then says why.
+    // Recorded even when the entry could not be filled (refused format): the clear then says why.
     D3D12UavView& v = uav_views_[dest.ptr];
     v.resource = resource;
     v.has_desc = desc != nullptr;

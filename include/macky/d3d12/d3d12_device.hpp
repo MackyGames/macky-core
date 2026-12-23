@@ -299,6 +299,12 @@ using D3D12UavViews = std::unordered_map<size_t, D3D12UavView>;
 bool D3D12UavClearValue(DXGI_FORMAT view_format, gpu::GpuFormat storage, const uint32_t raw[4], bool is_float,
                         uint32_t out[4], const char** why);
 
+// The same for a typed buffer view, which has no storage format of its own: the element of
+// `view_format` as it lies in memory (`out`, little endian). Returns its size in bytes, 0 with `why`
+// when refused (same rules).
+uint32_t D3D12UavClearElement(DXGI_FORMAT view_format, const uint32_t raw[4], bool is_float, uint32_t out[4],
+                              const char** why);
+
 // RTV / DSV heaps hold D3D12Descriptor slots (CPU handles are their addresses). CBV_SRV_UAV and
 // SAMPLER heaps hold D3D12GpuDescriptor entries (increment 24): a shader-visible one keeps them in
 // a CPU-visible GPU buffer, so the CPU handle is the entry's mapped address and the GPU handle its
@@ -526,7 +532,8 @@ public:
     // order with the other commands: a compute fill (gpu::FillTexture / FillBuffer) of the view's
     // mip and slices, limited to `rects` (x / y in texels; for buffers x is the element range).
     // Raw and structured buffers take values[0] for every 32-bit word (Uint only: a Float clear of
-    // a buffer without a format is invalid and skipped, as vkd3d-proton does). What cannot be
+    // a buffer without a format is invalid and skipped, as vkd3d-proton does); typed buffer views
+    // take the value in the view's format (D3D12UavClearElement). What cannot be
     // cleared is logged once per reason and skipped.
     void ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                       D3D12Resource* resource, const uint32_t values[4], uint32_t num_rects,
@@ -830,7 +837,7 @@ public:
     // Shader-visible views, written as D3D12GpuDescriptor entries at `dest` (a CBV_SRV_UAV or
     // SAMPLER heap handle). `desc` may be null where D3D12 allows it (SRV/UAV: whole resource with
     // its format); a null resource writes a null descriptor. What the gpu core cannot express yet
-    // (typed buffers, mip / array subsets, swizzles) is approximated and logged once per reason.
+    // (3D depth-slice ranges, swizzles) is approximated and logged once per reason.
     void CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
     void CreateShaderResourceView(D3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
