@@ -2815,6 +2815,16 @@ void X64HybridExecutor::MaybeReportPerf() {
                      k(n.abandoned, was.abandoned), k(n.inline_imports, was.inline_imports), k(n.direct_calls, was.direct_calls));
         was = n;
         imports = imports_dispatched_;
+        if (WakeTrace()) {
+            static WakeStats before;
+            const WakeStats& w = wake_stats_;
+            const auto ms = [&](uint64_t a, uint64_t b) { return static_cast<double>(a - b) / 1e6 / dt; };
+            std::fprintf(stderr, "[perf] x64 wake scan: per second: lock held %.0f ms; %.1fk scans, %.0fk waits asked, %.1f ms; of it sockets: %.1fk polls, "
+                                 "%.1fk recvmsg, %.1f ms\n",
+                         ms(w.held_ns, before.held_ns), k(w.scans, before.scans), k(w.asked, before.asked), ms(w.scan_ns, before.scan_ns),
+                         k(w.socket_polls, before.socket_polls), k(w.socket_calls, before.socket_calls), ms(w.socket_ns, before.socket_ns));
+            before = w;
+        }
     }
     std::fprintf(stderr,
                  "[perf] x64 step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM virt/wall=%.3f native=%.1f%% "
@@ -2893,6 +2903,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     real_anchor_ns_ = HostNs();
     last_refresh_ns_ = 0;
     lock_stats_ = LockStats{};
+    wake_stats_ = WakeStats{};
     wall_anchor_us_ = clock_sync::HostMicros(); // virtual 0 = now (the policy itself survives Reset)
     last_query_host_us_ = 0;
     clock_sync_stats_ = ClockSyncStats{};

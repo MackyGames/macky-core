@@ -550,7 +550,13 @@ bool TryRecv(State& st, X64HybridExecutor& e, const State::PendingRecv& p, uint3
 
 // The wait poller: completes every pending receive that has a datagram (or an error) now.
 void PumpPending(State& st, X64HybridExecutor& e) {
+    struct Note { // MACKY_X64_WAKE_TRACE
+        X64HybridExecutor& e;
+        uint64_t calls = 0, from = X64HybridExecutor::WakeTrace() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+        ~Note() { if (from) e.NoteSocketPoll(calls, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from); }
+    } note{e};
     for (size_t i = 0; i < st.pending.size();) {
+        ++note.calls;
         uint32_t wsa, flags;
         size_t got;
         if (!TryRecv(st, e, st.pending[i], wsa, got, flags)) { ++i; continue; }

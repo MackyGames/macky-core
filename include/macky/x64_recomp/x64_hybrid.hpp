@@ -478,6 +478,20 @@ public:
         uint64_t late_wakes = 0; // waits a thread found satisfied by looking again on its own: nobody woke it (a missing wake)
     };
     LockStats GetLockStats() const { return lock_stats_; }
+    // MACKY_X64_WAKE_TRACE=1 (off by default: it reads the clock at every lock): what the executor lock is held for, in the
+    // [perf] x64 wake scan line of MACKY_PERF_LOG. Everything here changes with the lock held.
+    struct WakeStats {
+        uint64_t held_ns = 0;                                    // the lock, by guest threads, whatever for
+        uint64_t scans = 0, asked = 0, scan_ns = 0;              // WakeReady: calls, waits it evaluated, time
+        uint64_t socket_polls = 0, socket_calls = 0, socket_ns = 0; // pending overlapped receives: passes over them, recvmsg calls, time
+    };
+    static bool WakeTrace();
+    void NoteSocketPoll(uint64_t calls, uint64_t ns) {
+        ++wake_stats_.socket_polls;
+        wake_stats_.socket_calls += calls;
+        wake_stats_.socket_ns += ns;
+    }
+    WakeStats GetWakeStats() const { return wake_stats_; }
     // Waits of the current guest thread. `ready` is called with the token held, only when the scheduler considers
     // this thread (deterministic order): it must check the condition and, when true, consume it (take the mutex,
     // reset the auto-reset event...) in one go. Ready: it returned true; Timeout: `micros` of virtual time passed
@@ -870,6 +884,8 @@ private:
     uint64_t real_anchor_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last_refresh_ns_ = 0;
     LockStats lock_stats_;
+    WakeStats wake_stats_;
+    uint64_t held_since_ns_ = 0; // WakeTrace(): when its holder took the lock
     void LockExec();
     bool TryLockExec();
     void QueueLock();

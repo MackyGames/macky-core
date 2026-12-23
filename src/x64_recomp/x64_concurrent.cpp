@@ -131,12 +131,25 @@ void X64HybridExecutor::LockExec() {
         lock_stats_.longest_wait_ns = std::max(lock_stats_.longest_wait_ns, waited);
     }
     ++lock_stats_.acquires;
+    if (WakeTrace()) held_since_ns_ = NowNs();
     // The Windows primitives behind the shims are full barriers: a guest store before the call is visible before a guest
     // load after it.
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+bool X64HybridExecutor::WakeTrace() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACKY_X64_WAKE_TRACE");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
 void X64HybridExecutor::UnlockExec() {
+    if (WakeTrace() && held_since_ns_) {
+        wake_stats_.held_ns += NowNs() - held_since_ns_;
+        held_since_ns_ = 0;
+    }
     uint32_t c = 1;
     if (exec_lock_.compare_exchange_strong(c, 0, std::memory_order_release)) return;
     QueueLock();
@@ -218,6 +231,7 @@ bool X64HybridExecutor::LockInHook(X64Thread& t) {
         else return false; // a long hold: wait for it at a safe point
     }
     ++lock_stats_.acquires;
+    if (WakeTrace()) held_since_ns_ = NowNs();
     if (!t.poke.load(std::memory_order_acquire)) return true;
     UnlockExec();
     return false;
@@ -277,10 +291,18 @@ void X64HybridExecutor::GiveWay(X64Thread& t) {
 
 void X64HybridExecutor::WakeReady(X64Thread& cur) {
     const size_t n = threads_.size();
+    const uint64_t from = WakeTrace() ? NowNs() : 0;
+    uint64_t asked = 0;
     for (size_t k = 1; k < n; ++k) {
         X64Thread& t = *threads_[(cur.index + k) % n];
         if (t.state != X64Thread::State::Blocked || t.host_wait || t.wait_key) continue; // the host ends that one, and it looks by itself
+        ++asked;
         if (Eligible(t)) Unpark(t);
+    }
+    if (from) {
+        ++wake_stats_.scans;
+        wake_stats_.asked += asked;
+        wake_stats_.scan_ns += NowNs() - from;
     }
 }
 
