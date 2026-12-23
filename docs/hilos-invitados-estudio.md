@@ -408,7 +408,7 @@ Menu, online and complete. Same module, profile copy, 3024x1964 window and built
 | 12 | `serial` | battery | 4.23 | 131 | 234 ms | 424 ms | 0 |
 | 13 | `concurrent` | battery | 7.28 | 201 | 121 ms | 584 ms | **0** |
 
-(a) Before time-critical threads went first for the lock; nothing else differs. The clock follows the mode (`serial` deterministic, `concurrent` real time), so the same second of the camera tour is not the same frame.
+(a) Before time-critical threads went first for the lock; nothing else differs. The clock follows the mode (`serial` deterministic, `concurrent` real time), so the same second of the camera tour is not the same frame. The scene turns violet and back on its own cycle: `serial` gets there too, about 5 minutes after the menu appears.
 
 - **`concurrent` is about 70 % faster than `serial`** on either power source. `serial` stays the default until a match has been tried in `concurrent`.
 - What turned it around, against lote 124 (3.2-3.4 frames/s, without a display): the instructions still stepped (each one a lock), the jumps between the chunks of a split function (each one abandoned every native frame), and the clock read under the lock.
