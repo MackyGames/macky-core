@@ -2718,6 +2718,42 @@ uint64_t X64HybridExecutor::IdleUntil(uint64_t deadline_us) {
     return VirtualNow();
 }
 
+// MACKY_X64_WAIT_TRACE=<s>: every guest thread, what it waits for and the image addresses on top of its stack.
+void X64HybridExecutor::MaybeReportWaits() {
+    static const double every_s = [] {
+        const char* e = std::getenv("MACKY_X64_WAIT_TRACE");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if (every_s <= 0.0) return;
+    static uint64_t last = HostNs();
+    if (static_cast<double>(HostNs() - last) < every_s * 1e9) return;
+    last = HostNs();
+    std::string out = "[x64 waits] t=" + std::to_string(VirtualNow() / 1000) + " ms\n";
+    for (const auto& t : threads_) {
+        if (t->state == X64Thread::State::Finished) continue;
+        char line[256];
+        std::snprintf(line, sizeof line, "  0x%x start 0x%llx %s%s steps %lluM rip 0x%llx", t->id, (unsigned long long)t->start,
+                      t->state == X64Thread::State::Blocked ? "blocked" : t->state == X64Thread::State::Halted ? "halted" : "runnable",
+                      t->suspend_count ? " suspended" : "", (unsigned long long)(t->steps / 1000000), (unsigned long long)t->cpu.rip);
+        out += line;
+        if (t->state == X64Thread::State::Blocked) out += (t->wait_infinite ? " forever: " : " timed: ") + t->wait_what;
+        out += " |";
+        if (!t->in_native) {
+            int found = 0;
+            for (uint64_t i = 0, v = 0; i < 400 && found < 8 && ReadU64(t->cpu.gpr[X64CpuState::RSP] + i * 8, v); ++i) {
+                uint8_t before[7];
+                if (v - image_base_ - 8 >= image_size_ || !ReadMem(v - 7, before, 7)) continue;
+                if (before[2] != 0xE8 && before[1] != 0xFF && before[4] != 0xFF && before[5] != 0xFF) continue; // not after a call
+                std::snprintf(line, sizeof line, " %llx", (unsigned long long)v);
+                out += line;
+                ++found;
+            }
+        }
+        out += "\n";
+    }
+    std::fputs(out.c_str(), stderr);
+}
+
 void X64HybridExecutor::MaybeReportPerf() {
     static const double every_s = [] {
         const char* e = std::getenv("MACKY_PERF_LOG");
@@ -3350,6 +3386,14 @@ void X64HybridExecutor::RegisterImport(const std::string& name, ImportHandler ha
     std::string key = bang == std::string::npos ? name : Lower(name.substr(0, bang)) + name.substr(bang);
     handlers_[key] = std::move(handler);
     ++handlers_gen_;
+    if (inline_by_name_.erase(key) && inline_table_)
+        for (size_t i = 0; i < kInlineSlots; ++i) inline_table_[i].store(nullptr, std::memory_order_relaxed); // set again by FindHandler
+}
+
+void X64HybridExecutor::SetInlineImport(const std::string& name, InlineImport fn) {
+    if (!handlers_.count(name)) return;
+    inline_by_name_[name] = fn;
+    ++handlers_gen_;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3514,6 +3558,11 @@ const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Tra
     if (it == handlers_.end()) it = handlers_.find(t.function);
     t.handler = it != handlers_.end() ? &it->second : nullptr; // unordered_map nodes are stable
     t.handler_gen = handlers_gen_;
+    if (inline_table_ && it != handlers_.end()) {
+        const auto in = inline_by_name_.find(it->first);
+        const size_t idx = static_cast<size_t>((trampoline_by_key_.at(ImportKey(t.dll, t.function)) - kTrampolineBase) / kTrampolineStride);
+        if (in != inline_by_name_.end() && idx < kInlineSlots) inline_table_[idx].store(in->second, std::memory_order_release);
+    }
     return t.handler;
 }
 
@@ -3632,8 +3681,11 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
                          static_cast<unsigned long long>(T().cpu.gpr[X64CpuState::RDX]));
     }
     const uint64_t import_from = token_trace_ns_ ? HostNs() : 0;
+    static const bool lock_trace = std::getenv("MACKY_X64_LOCK_TRACE") != nullptr;
+    const uint64_t from = lock_trace ? HostNs() : 0;
     const bool ok = (*h)(T().cpu, *this);
     if (concurrent_ && !t.never_wakes) WakeReady(T());
+    if (lock_trace) NoteImportHold(t, HostNs() - from);
     if (token_trace_ns_) {
         // Its last stretch: a shim that waited or called the guest passed scheduling points on the way.
         const uint64_t ns = HostNs() - std::max(import_from, token_point_ns_);
@@ -3847,6 +3899,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
             if (WallSync()) SyncToWall(); // KUSER_SHARED_DATA readers see the wall too (rules 1 and 3)
             RefreshSharedData();
             MaybeReportPerf();
+            MaybeReportWaits();
             PublishProgress(th, cpu.rip);
             if (StopRequested()) {
                 result.reason = X64StopReason::HostStop;
@@ -4508,14 +4561,14 @@ void X64HybridExecutor::QuantumYield(X64Thread& cur) {
 }
 
 X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::function<bool()>& ready, bool infinite,
-                                                                   uint64_t micros, const std::string& what) {
+                                                                   uint64_t micros, const std::string& what, uint64_t key) {
     X64Thread& t = T();
     if (ready()) return WaitResult::Ready;
     if (!infinite && micros == 0) return WaitResult::Timeout;
     // kWallSync: a busy lead (rule 3) is not part of the wait: drop it before fixing the deadline, or the
     // waiter would sit the lead out on top of what it asked.
     if (WallSync()) HoldLeadToWall(WallVirtualMicros());
-    if (concurrent_) return BlockConcurrent(t, ready, infinite, micros, what);
+    if (concurrent_) return BlockConcurrent(t, ready, infinite, micros, what, key);
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
         if (!WallSync() && HostWakeable(t)) {
             const uint64_t from = HostNs();

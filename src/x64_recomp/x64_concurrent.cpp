@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <unordered_set>
 
 namespace macky {
@@ -22,9 +23,9 @@ namespace {
 
 constexpr uint64_t kTickNs = 500000;            // KUSER_SHARED_DATA refresh, requested stop
 constexpr uint64_t kHostWaitSliceNs = 500000;   // a wait a host event ends without telling anybody (AddHostWakeSource)
-constexpr uint64_t kSelfCheckNs = 20000000;     // any other wait looks again on its own this often (LockStats::late_wakes)
+constexpr uint64_t kSelfCheckNs = 100000000;    // any other wait looks again on its own this often (LockStats::late_wakes)
 constexpr uint64_t kGiveWayNs = 100000;         // the most GiveWay waits for the thread it gives way to
-constexpr uint64_t kStarveNs = 1000000;          // a wait for the lock this long goes before all the others
+constexpr uint64_t kStarveNs = 1000000;          // a thread that has waited this long is given the lock before those that are awake
 constexpr int kSpins = 200;                     // tries before sleeping on the lock: most holds last under a microsecond
 
 uint64_t NowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -43,6 +44,12 @@ void X64HybridExecutor::SetThreadMode(X64ThreadMode mode) {
     const uint64_t now = VirtualNow();
     thread_mode_ = mode;
     concurrent_ = mode == X64ThreadMode::Concurrent;
+    static const bool inline_off = [] { // Diagnostic: MACKY_X64_INLINE_IMPORTS=0 makes every import take the lock
+        const char* v = std::getenv("MACKY_X64_INLINE_IMPORTS");
+        return v && *v == '0';
+    }();
+    if (concurrent_ && !inline_table_ && !inline_off) inline_table_ = std::make_unique<std::atomic<InlineImport>[]>(kInlineSlots);
+    ++handlers_gen_;
     exec_lock_.store(concurrent_ ? 1 : 0, std::memory_order_relaxed); // the host holds it outside Run
     if (concurrent_) {
         clock_bump_ = now;
@@ -55,47 +62,60 @@ void X64HybridExecutor::SetThreadMode(X64ThreadMode mode) {
 // ---------------------------------------------------------------------------------------------
 // The lock
 
+// Bit 0: taken. Bit 1: threads sleep in the queue. The queue (exec_first_ .. exec_last_) and bit 1 change under exec_queue_.
+// A release wakes one thread: the oldest. It has to win the lock against those that are awake, which costs them nothing,
+// until it has waited kStarveNs: then the release gives it the lock directly.
+struct X64HybridExecutor::LockWaiter {
+    std::atomic<uint32_t> go{0}; // 1: try again, 2: the lock is yours
+    uint64_t since = 0;
+    LockWaiter* next = nullptr;
+};
+
+bool X64HybridExecutor::TryLockExec() {
+    uint32_t c = exec_lock_.load(std::memory_order_relaxed);
+    return !(c & 1) && exec_lock_.compare_exchange_strong(c, c | 1, std::memory_order_acquire);
+}
+
 void X64HybridExecutor::LockExec() {
-    uint32_t c = 0;
-    if (exec_starving_.load(std::memory_order_relaxed) != 0 || !exec_lock_.compare_exchange_strong(c, 1, std::memory_order_acquire)) {
-        const uint64_t from = NowNs();
+    if (!TryLockExec()) {
+        LockWaiter w;
+        w.since = NowNs();
         exec_waiters_.fetch_add(1, std::memory_order_relaxed);
-        bool mine = false;
+        bool mine = false, slept = false;
         for (int i = 0; i < kSpins && !mine; ++i) {
             Pause();
-            c = 0;
-            mine = exec_starving_.load(std::memory_order_relaxed) == 0 && exec_lock_.load(std::memory_order_relaxed) == 0 &&
-                   exec_lock_.compare_exchange_strong(c, 1, std::memory_order_acquire);
+            mine = TryLockExec();
         }
-        // A sleeper takes microseconds to wake and loses the lock to whoever is awake, over and over. One that has waited
-        // kStarveNs is starving: until it has the lock, the others do not take it.
-        bool starving = false;
         while (!mine) {
-            if (!starving) {
-                if (const uint32_t others = exec_starving_.load(std::memory_order_acquire)) {
-                    // The wake that brought this thread here may have been theirs: pass it on.
-                    os_sync_wake_by_address_any(&exec_lock_, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
-                    os_sync_wait_on_address(&exec_starving_, others, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-                    continue;
-                }
+            QueueLock();
+            uint32_t c = exec_lock_.load(std::memory_order_relaxed);
+            for (;;) { // take it, or make sure that whoever has it sees the queue
+                if (exec_lock_.compare_exchange_weak(c, c & 1 ? 3 : c | 1, std::memory_order_acquire)) break;
             }
-            if (exec_lock_.exchange(2, std::memory_order_acquire) == 0) break;
-            const uint64_t waited = NowNs() - from;
-            if (!starving && waited >= kStarveNs) {
-                starving = true;
-                exec_starving_.fetch_add(1, std::memory_order_release);
+            if (!(c & 1)) {
+                QueueUnlock();
+                break;
             }
-            if (starving) os_sync_wait_on_address(&exec_lock_, 2, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-            else os_sync_wait_on_address_with_timeout(&exec_lock_, 2, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, kStarveNs - waited);
-        }
-        if (starving) {
-            exec_starving_.fetch_sub(1, std::memory_order_release);
-            os_sync_wake_by_address_all(&exec_starving_, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
-            ++lock_stats_.starved;
+            w.go.store(0, std::memory_order_relaxed);
+            if (slept) { // it keeps its place
+                w.next = exec_first_;
+                exec_first_ = &w;
+                if (!exec_last_) exec_last_ = &w;
+            } else {
+                w.next = nullptr;
+                (exec_last_ ? exec_last_->next : exec_first_) = &w;
+                exec_last_ = &w;
+            }
+            QueueUnlock();
+            slept = true;
+            uint32_t go;
+            while ((go = w.go.load(std::memory_order_acquire)) == 0) os_sync_wait_on_address(&w.go, 0, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            mine = go == 2 || TryLockExec();
+            if (go == 2) ++lock_stats_.starved;
         }
         exec_waiters_.fetch_sub(1, std::memory_order_relaxed);
         ++lock_stats_.contended;
-        const uint64_t waited = NowNs() - from;
+        const uint64_t waited = NowNs() - w.since;
         lock_stats_.wait_ns += waited;
         lock_stats_.longest_wait_ns = std::max(lock_stats_.longest_wait_ns, waited);
     }
@@ -106,8 +126,29 @@ void X64HybridExecutor::LockExec() {
 }
 
 void X64HybridExecutor::UnlockExec() {
-    if (exec_lock_.exchange(0, std::memory_order_release) == 2) os_sync_wake_by_address_any(&exec_lock_, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    uint32_t c = 1;
+    if (exec_lock_.compare_exchange_strong(c, 0, std::memory_order_release)) return;
+    QueueLock();
+    LockWaiter* const w = exec_first_;
+    exec_first_ = w->next;
+    if (!exec_first_) exec_last_ = nullptr;
+    const bool give = NowNs() - w->since >= kStarveNs;
+    exec_lock_.store((exec_first_ ? 2 : 0) | (give ? 1 : 0), std::memory_order_release);
+    QueueUnlock();
+    // w is gone as soon as it sees `go`: from here on only its address is used (a wake on a dead address is harmless).
+    std::atomic<uint32_t>* const go = &w->go;
+    go->store(give ? 2 : 1, std::memory_order_release);
+    os_sync_wake_by_address_any(go, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
+
+void X64HybridExecutor::QueueLock() {
+    for (int i = 0; exec_queue_.exchange(true, std::memory_order_acquire); ++i) {
+        if (i < 1000) Pause();
+        else sched_yield(); // its holder lost its core
+    }
+}
+
+void X64HybridExecutor::QueueUnlock() { exec_queue_.store(false, std::memory_order_release); }
 
 void X64HybridExecutor::ParkOn(X64Thread& t, uint32_t seen, uint64_t max_ns) {
     if (max_ns == ~0ull) os_sync_wait_on_address(&t.park, seen, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
@@ -161,9 +202,7 @@ void X64HybridExecutor::LeaveGuestCode(X64Thread& t) {
 bool X64HybridExecutor::LockInHook(X64Thread& t) {
     for (int i = 0;; ++i) {
         if (t.poke.load(std::memory_order_acquire)) return false; // the holder waits for this thread: sleeping here would hang both
-        uint32_t c = 0;
-        if (exec_starving_.load(std::memory_order_relaxed) == 0 && exec_lock_.load(std::memory_order_relaxed) == 0 &&
-            exec_lock_.compare_exchange_strong(c, 1, std::memory_order_acquire)) break;
+        if (TryLockExec()) break;
         if (i < kSpins) Pause();
         else return false; // a long hold: wait for it at a safe point
     }
@@ -209,6 +248,7 @@ void X64HybridExecutor::ConcurrentTick(X64Thread& t) {
     last_refresh_ns_ = now;
     RefreshSharedData();
     MaybeReportPerf();
+    MaybeReportWaits();
     PublishProgress(t, t.cpu.rip);
 }
 
@@ -217,7 +257,7 @@ void X64HybridExecutor::GiveWay(X64Thread& t) {
     UnlockExec();
     // Until a sleeper has it: the kernel takes a few microseconds to wake one, and this core would win it again and again.
     const uint64_t until = NowNs() + kGiveWayNs;
-    while (exec_lock_.load(std::memory_order_relaxed) == 0 && NowNs() < until) Pause();
+    while (!(exec_lock_.load(std::memory_order_relaxed) & 1) && NowNs() < until) Pause();
     Reacquire(t);
 }
 
@@ -228,7 +268,8 @@ void X64HybridExecutor::WakeReady(X64Thread& cur) {
     const size_t n = threads_.size();
     for (size_t k = 1; k < n; ++k) {
         X64Thread& t = *threads_[(cur.index + k) % n];
-        if (t.state == X64Thread::State::Blocked && Eligible(t)) Unpark(t);
+        if (t.state != X64Thread::State::Blocked || t.host_wait || t.wait_key) continue; // the host ends that one, and it looks by itself
+        if (Eligible(t)) Unpark(t);
     }
 }
 
@@ -259,21 +300,42 @@ void X64HybridExecutor::ReportDeadlock(X64Thread& t) {
     Unpark(*threads_[0]);
 }
 
+void X64HybridExecutor::WakeKey(uint64_t key) {
+    if (!concurrent_) return; // the scheduler looks at every wait
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (key_waiters_[KeySlot(key)].load(std::memory_order_seq_cst) == 0) return;
+    const size_t n = threads_.size(), from = T().index;
+    for (size_t k = 1; k < n; ++k) {
+        X64Thread& t = *threads_[(from + k) % n];
+        if (t.state == X64Thread::State::Blocked && t.wait_key == key && Eligible(t)) Unpark(t);
+    }
+}
+
 X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, const std::function<bool()>& ready, bool infinite,
-                                                                 uint64_t micros, const std::string& what) {
+                                                                 uint64_t micros, const std::string& what, uint64_t key) {
     t.wait_ready = ready;
     t.wait_infinite = infinite;
     t.wait_deadline = micros >= UINT64_MAX - VirtualNow() ? UINT64_MAX : VirtualNow() + micros;
     t.wait_what = what;
+    t.wait_key = key;
     t.state = X64Thread::State::Blocked;
     struct Done { // also when the thread unwinds: the predicate holds references into the frames that go away
+        X64HybridExecutor& ex;
         X64Thread& t;
         ~Done() {
             t.wait_ready = nullptr;
+            t.host_wait = false;
+            if (t.wait_key) ex.key_waiters_[KeySlot(t.wait_key)].fetch_sub(1, std::memory_order_relaxed);
+            t.wait_key = 0;
             if (t.state == X64Thread::State::Blocked) t.state = X64Thread::State::Runnable;
         }
-    } done{t};
+    } done{*this, t};
     WakeReady(t); // what the calling shim signalled before it waits
+    if (key) { // freed without the lock since the caller looked?
+        key_waiters_[KeySlot(key)].fetch_add(1, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        Eligible(t);
+    }
     while (t.state == X64Thread::State::Blocked) {
         if (infinite && OnlyWaitersLeft()) {
             if (t.index == 0) return WaitResult::Deadlock; // the caller reports it
@@ -288,7 +350,7 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, c
             run_stop_pending_ = true;
             CheckUnwind(t);
         }
-        const bool host = HostWakeable(t);
+        const bool host = t.host_wait = !key && HostWakeable(t);
         uint64_t sleep = host ? kHostWaitSliceNs : kSelfCheckNs;
         if (!infinite) {
             const uint64_t now = VirtualNow();
@@ -303,6 +365,30 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, c
     }
     ConcurrentTick(t);
     return t.wait_result;
+}
+
+void X64HybridExecutor::NoteImportHold(const Trampoline& t, uint64_t ns) {
+    auto& h = import_holds_[&t];
+    ++h.first;
+    h.second += ns;
+    static const double every_s = std::atof(std::getenv("MACKY_X64_LOCK_TRACE"));
+    static uint64_t last = NowNs();
+    const uint64_t now = NowNs();
+    if (static_cast<double>(now - last) < every_s * 1e9) return;
+    const double s = static_cast<double>(now - last) / 1e9;
+    last = now;
+    std::vector<std::pair<const Trampoline*, std::pair<uint64_t, uint64_t>>> top(import_holds_.begin(), import_holds_.end());
+    import_holds_.clear();
+    for (int by = 0; by < 2; ++by) {
+        std::sort(top.begin(), top.end(), [by](const auto& a, const auto& b) { return by ? a.second.second > b.second.second : a.second.first > b.second.first; });
+        std::string out = by ? "[x64 lock] ms/s held:" : "[x64 lock] calls/s:";
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 16); ++i) {
+            char n[32];
+            std::snprintf(n, sizeof n, by ? " %.1f" : " %.0f", static_cast<double>(by ? top[i].second.second : top[i].second.first) / s / (by ? 1e6 : 1));
+            out += " " + top[i].first->function + n;
+        }
+        std::fprintf(stderr, "%s\n", out.c_str());
+    }
 }
 
 // Imports that change nothing another guest thread can be waiting for. Whatever is not here counts as a possible wake: a missing
@@ -321,13 +407,18 @@ bool X64NeverWakes(const std::string& function) {
         "_finite", "_isnan", "rand", "srand", "TlsGetValue", "TlsSetValue", "FlsGetValue", "FlsSetValue", "GetLastError", "SetLastError",
         "GetCurrentThread", "GetCurrentThreadId", "GetCurrentProcess", "GetCurrentProcessId", "GetCurrentProcessorNumber", "QueryPerformanceCounter",
         "QueryPerformanceFrequency", "GetTickCount", "GetTickCount64", "timeGetTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime",
-        "EnterCriticalSection", "TryEnterCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSection",
+        // These free a lock: WakeKey.
+        "LeaveCriticalSection", "ReleaseSRWLockExclusive", "ReleaseSRWLockShared", "_Mtx_unlock", "_Mtx_clear_owner", "_Mtx_reset_owner",
+        "_Mtx_current_owns", "EnterCriticalSection", "TryEnterCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSection",
         "InitializeCriticalSectionEx", "AcquireSRWLockExclusive", "AcquireSRWLockShared", "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared",
         "_Mtx_lock", "_Mtx_trylock", "_Mtx_init_in_situ", "_Cnd_init_in_situ", "_Query_perf_counter", "_Query_perf_frequency", "_Xtime_get_ticks",
         "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList", "InitializeSListHead", "EncodePointer", "DecodePointer",
         "IsProcessorFeaturePresent", "__CxxFrameHandler3", "__CxxFrameHandler4", "__C_specific_handler", "VirtualQuery", "GetProcAddress",
         "GetModuleHandleW", "GetModuleHandleA", "MultiByteToWideChar", "WideCharToMultiByte",
     };
+    // Recording commands and making objects or views; whatever ends a wait goes through a queue, a fence or a swap chain.
+    if (function.rfind("ID3D12GraphicsCommandList", 0) == 0 || function.rfind("ID3D12DescriptorHeap::", 0) == 0) return true;
+    if (function.rfind("ID3D12Device", 0) == 0) return function.find("::Create") != std::string::npos || function.find("::Get") != std::string::npos;
     return names.count(function) != 0;
 }
 

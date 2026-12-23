@@ -182,6 +182,22 @@ struct X64CpuException {
     uint64_t params[2]{};      // ExceptionInformation[0..1]
 };
 
+// A call of translated code to an import that runs without the executor lock (MACKY_THREADS=concurrent, x64_shims_inline.cpp).
+// Guest memory goes through At, under the rules of translated code itself (NativeTranslate): null means the access is not a
+// plain one, and the function must return false.
+class X64HybridExecutor;
+struct X64InlineCall {
+    X64HybridExecutor& ex;
+    macky_x64::X64State& s;
+    uint32_t tid;
+    uint64_t freed = 0;
+    uint64_t Arg(int i) const; // 0..3: RCX RDX R8 R9
+    void Ret(uint64_t v);
+    uint8_t* At(uint64_t va, uint64_t size, bool write);
+    bool Waited(uint64_t lock) const;     // a thread waits for this lock (BlockCurrentThread's key)
+    void Freed(uint64_t lock) { freed = lock; } // after the release
+};
+
 class X64HybridExecutor {
 public:
     using ImportHandler = std::function<bool(X64CpuState& cpu, X64HybridExecutor& exec)>;
@@ -275,6 +291,10 @@ public:
     // "Func" matches that function in any DLL; "dll.dll!Func" only in that DLL (case-insensitive
     // DLL name). Ordinals: "dll.dll!#12". Handlers read arguments with Arg() and set cpu.gpr[RAX].
     void RegisterImport(const std::string& name, ImportHandler handler);
+    // A second implementation of an import registered under exactly this name, for concurrent threads (X64InlineCall). False: the
+    // handler makes the call. A later RegisterImport of the name removes it.
+    using InlineImport = bool (*)(X64InlineCall&);
+    void SetInlineImport(const std::string& name, InlineImport fn);
     // New trampoline for (dll, function) outside any PE (synthetic tests, GetProcAddress results).
     uint64_t AddImportTrampoline(const std::string& dll, const std::string& function);
     // Data imports (an `__imp_` slot the image reads as the ADDRESS of an object, e.g. std::locale::id): rewrites every IAT
@@ -464,7 +484,10 @@ public:
     // (infinite = false); Deadlock: no thread could ever satisfy it (the caller stops as it did single-threaded).
     // micros == 0 with !infinite polls once without giving up the token.
     enum class WaitResult { Ready, Timeout, Deadlock };
-    WaitResult BlockCurrentThread(const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
+    // `key`: the address of the guest lock (critical section, SRW lock, mutex) that `ready` tries to take, and depends on nothing
+    // else. Whoever frees that lock calls WakeKey(key), and no other call has to look at this wait. 0: any import may end it.
+    WaitResult BlockCurrentThread(const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what, uint64_t key = 0);
+    void WakeKey(uint64_t key);
     // Waits a host thread can end (an audio device's callback): `wakeable(tid)` says whether guest thread `tid` is waiting for
     // one now. When nobody can run and the nearest deadline (or an infinite wait) is such a thread's, the host sleeps in short
     // slices and re-checks the waits, up to the wait's real duration, instead of jumping the clock or reporting a deadlock.
@@ -639,6 +662,7 @@ public:
         if (has_write_watch_) MarkWriteWatch(va, size);
         return mem_.Write(va, src, size);
     }
+    void NoteGuestWrite(uint64_t va, size_t size) { if (has_write_watch_) MarkWriteWatch(va, size); } // before one through a host pointer
     bool ReadU32(uint64_t va, uint32_t& out) const { return mem_.Read(va, &out, 4); }
     bool WriteU32(uint64_t va, uint32_t v) { return WriteMem(va, &v, 4); }
     bool ReadU64(uint64_t va, uint64_t& out) const { return mem_.Read(va, &out, 8); }
@@ -662,6 +686,7 @@ public:
         uint64_t enters = 0;                     // the executor entered translated code
         uint64_t native_steps = 0;               // instructions counted by translated code (step hooks included)
         uint64_t step_hooks = 0;                 // single instructions run by the interpreter for translated code
+        uint64_t inline_imports = 0;             // of them, imports made without the executor lock
         uint64_t call_hooks = 0;                 // calls / tail jumps translated code made through the executor
         uint64_t direct_calls = 0;               // ... that went straight into verified translated code
         uint64_t abandoned = 0;                  // ... whose frame the guest left without returning
@@ -754,6 +779,7 @@ private:
     // MACKY_PERF_LOG=<seconds>: one [perf] line per window on stderr (steps, virtual/wall rate, share run by
     // translated code, clock policy and its catch-up / idle-wait / held time), like the x86 executor's.
     void MaybeReportPerf();
+    void MaybeReportWaits();
     // Interpreter loop shared by Run and CallGuest: runs until rip == stop_rip (Returned) or
     // another stop; respects the absolute step budget step_end_ (0 = unlimited).
     void RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_t stop_rsp = ~0ull);
@@ -822,15 +848,20 @@ private:
     // while no Run is in progress. X64Thread::in_native is only set with it held, so the holder that waits for every other
     // thread to clear it (StopNative) is alone with the guest's memory.
     bool concurrent_ = false;
-    std::atomic<uint32_t> exec_lock_{0}; // 0 free, 1 taken, 2 taken and somebody sleeps on it
-    std::atomic<uint32_t> exec_waiters_{0};
-    std::atomic<uint32_t> exec_starving_{0}; // of them, those that have waited so long that nobody else may take it
+    struct LockWaiter;
+    std::atomic<uint32_t> exec_lock_{0};
+    std::atomic<bool> exec_queue_{false};
+    LockWaiter *exec_first_ = nullptr, *exec_last_ = nullptr;
+    std::atomic<uint32_t> exec_waiters_{0}; // awake or asleep
     X64Thread* kill_turn_ = nullptr;     // StopThreads: the one thread that may unwind now
     uint64_t run_serial_ = 0;            // Run calls so far: a thread that stopped a run goes on in the next one
     uint64_t real_anchor_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last_refresh_ns_ = 0;
     LockStats lock_stats_;
     void LockExec();
+    bool TryLockExec();
+    void QueueLock();
+    void QueueUnlock();
     void UnlockExec();
     void AcquireExec(X64Thread& t);      // takes the lock once t may run (not suspended, run in progress, its turn to die)
     void CheckUnwind(X64Thread& t);      // lock held: throws Kill or Abort when t must unwind
@@ -841,12 +872,25 @@ private:
     void EnterGuestCode(X64Thread& t);   // lock held -> released, t in translated code
     void LeaveGuestCode(X64Thread& t);   // t.cpu complete -> safe point, lock held
     bool LockInHook(X64Thread& t);       // from translated code without leaving it; false: t must leave it first
-    void WakeReady(X64Thread& cur);      // evaluates the waits something may have satisfied
+    void WakeReady(X64Thread& cur);      // evaluates the waits something may have satisfied (not those with a key)
+    // Threads that wait with a key, by its hash. A waiter counts itself before its last look at the lock, and who frees a lock looks
+    // here after freeing it, both sequentially consistent: one of the two sees the other.
+    static constexpr size_t kKeySlots = 256;
+    static size_t KeySlot(uint64_t key) { return (key >> 3 ^ key >> 11 ^ key >> 19) & (kKeySlots - 1); }
+    std::atomic<uint32_t> key_waiters_[kKeySlots] = {};
+    // Trampoline index -> its inline implementation; a table of its own because translated code reads it without the lock.
+    static constexpr size_t kInlineSlots = 16384;
+    std::unique_ptr<std::atomic<InlineImport>[]> inline_table_;
+    std::unordered_map<std::string, InlineImport> inline_by_name_;
+    bool RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code);
+    friend struct X64InlineCall;
     bool OnlyWaitersLeft();
+    void NoteImportHold(const Trampoline& t, uint64_t ns); // MACKY_X64_LOCK_TRACE=<s>: imports by calls and by time
+    std::map<const Trampoline*, std::pair<uint64_t, uint64_t>> import_holds_;
     void ReportDeadlock(X64Thread& t);
     void ConcurrentTick(X64Thread& t);   // shared data, perf line, every kTickNs
     void GiveWay(X64Thread& t);          // a long stretch in the interpreter: lets a waiting thread have the lock
-    WaitResult BlockConcurrent(X64Thread& t, const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
+    WaitResult BlockConcurrent(X64Thread& t, const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what, uint64_t key);
     std::vector<std::unique_ptr<X64Thread>> threads_; // [0] = main
     X64Thread* main_ = nullptr;                       // threads_[0]: readable while another thread is being added
     std::mutex sched_mu_;
@@ -1059,13 +1103,15 @@ struct X64Thread {
     bool nested_abandoned = false;   // RunLoop with stop_rsp: the guest left that frame without returning
     struct NativeCounters {          // its share of X64HybridExecutor::NativeStats
         X64RelaxedCount enters, native_steps, step_hooks, call_hooks, direct_calls, abandoned, writable_enters, own_writes, stale_exits,
-            writable_mismatches, rehashes, translates, window_walks, uncached_watch, uncached_image, window_flushes;
+            writable_mismatches, rehashes, translates, window_walks, uncached_watch, uncached_image, window_flushes, inline_imports;
     } counts;
 
     // Concurrent mode (X64HybridExecutor::exec_lock_).
     std::atomic<bool> in_native{false}; // running translated code or a lock-free hook: touches guest memory without the lock
     std::atomic<bool> poke{false};      // the lock holder waits for it to leave translated code
     std::atomic<uint32_t> park{0};      // what it sleeps on; bumped by Unpark
+    uint64_t wait_key = 0;              // BlockCurrentThread's key
+    bool host_wait = false;             // blocked on something the host ends: it polls
     uint64_t held_run = 0;              // it stopped the run with this serial: waits for the next one
     uint64_t native_since_ns = 0;
     std::unique_ptr<macky_x64::X64Window[]> windows; // its own second-level window cache

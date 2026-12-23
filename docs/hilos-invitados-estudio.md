@@ -372,16 +372,20 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 
 ### 12.1 How it works
 
-- **Executor lock** (`exec_lock_`, a futex with a short spin): held by whoever runs anything but translated code. The host holds it outside `Run`, so tests and the loader need no change.
-- **It is fair past 1 ms.** A sleeper takes microseconds to wake up and loses the lock again and again to threads that are awake: a 200 us sleep took over a second among four interpreted threads. A waiter that has waited 1 ms goes before all the others.
+- **Executor lock** (`exec_lock_`, a word plus a queue of sleepers, with a short spin): held by whoever runs anything but translated code. The host holds it outside `Run`, so tests and the loader need no change.
+- **It is fair past 1 ms.** A sleeper takes microseconds to wake up and loses the lock again and again to threads that are awake: a 200 us sleep took over a second among four interpreted threads. A release therefore wakes only the oldest sleeper, and gives it the lock directly once it has waited 1 ms. (A first version made everybody else stand back instead and woke them all at each release: with 40 threads it fell to 3,000 locks per second and the game stood still.)
 - **`in_native`** is set only with the lock held (`EnterGuestCode`) and cleared at a safe point (`LeaveGuestCode`). **`StopNative`** sets `poke` and a zero budget and waits for every `in_native` to clear. Translated code re-reads the budget at every check (`MX_BUDGET`).
-- **Without the lock:** the code itself, its 8 windows, its second level of 4,096 windows (one table per thread) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call.
+- **Without the lock:** the code itself, its 8 windows, its second level of 4,096 windows (one table per thread) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call. Writable pages of the image have a small cache of their own (1,024 pages per thread), because each write there is also compared with the functions the thread is running.
+- **Inline imports** (`x64_shims_inline.cpp`, `X64InlineCall`): pure functions (libm, `towlower`, string and memory primitives, `GetCurrentThreadId`) and the uncontended path of `CRITICAL_SECTION`, `SRWLOCK` and `_Mtx` run from the call hook without the lock, reaching guest memory under the rules of translated code. One that cannot be sure of the shim's answer returns false before any side effect and the shim makes the call. `MACKY_X64_INLINE_IMPORTS=0` turns them off.
+- **Guest lock words** change only through `x64_guest_locks.hpp`, in shims and inline alike: one atomic operation decides the owner.
+- **Waits for a guest lock carry its address** (`BlockCurrentThread(..., key)`); who frees it calls `WakeKey`, and nothing else looks at them. A waiter counts itself in `key_waiters_` before its last look, and who frees looks there afterwards, both sequentially consistent, so no wake is lost. Before this, every `LeaveCriticalSection` evaluated some 40 waits (475 ms of lock per second in AoM after its splash).
 - **A memory hook never sleeps on the lock**: it tries for a moment and otherwise gives the access to the step hook, which waits at a safe point.
 - **The code epoch is sampled before asking for the lock.** Another thread can rewrite the code while this one waits for it, and the frame below must then be abandoned. (`x64_concurrent` "rewritten code" fails without this.)
-- **Waits** (`BlockConcurrent`): the predicate runs under the lock. `WakeReady` looks at the waits after each syscall and import, except those that cannot satisfy one (`X64NeverWakes`), and wakes the threads whose wait is over. Each also looks again on its own every 20 ms; if that finds it ready, the counter `late_wakes` goes up: it means a missing wake, and it must stay at 0. Waits that the host ends are polled every 500 us, as in `serial`.
+- **Waits** (`BlockConcurrent`): the predicate runs under the lock. `WakeReady` looks at the waits after each syscall and import, except those that cannot satisfy one (`X64NeverWakes`), and wakes the threads whose wait is over. Each also looks again on its own every 100 ms; if that finds it ready, the counter `late_wakes` goes up: it means a missing wake, and it must stay at 0. Waits that the host ends are polled every 500 us, as in `serial`.
 - **Long stretches in the interpreter** give the lock away every ~1,000 instructions if somebody wants it, and wait until the other has it. Otherwise the same core wins it again.
 - **Clock:** real time. `Sleep` really sleeps, and nothing jumps.
 - **Suspend, terminate, end of run, shutdown** use `StopNative`. Threads still unwind one at a time.
+- **Diagnostics:** `MACKY_X64_WAIT_TRACE=<s>` prints each thread, what it waits for and return addresses on its stack (both modes). `MACKY_X64_LOCK_TRACE=<s>` prints the imports that take the lock, by calls and by time (the time includes waits inside the import).
 - **`[perf] x64 threads`** (with `MACKY_PERF_LOG`): threads at once in translated code, threads waiting for the lock, locks and shoot-downs per second.
 
 ### 12.2 Known gaps
@@ -389,9 +393,19 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 - Split locks (11.4).
 - A function on a writable page that another thread rewrites with plain stores keeps running its old bytes until its next entry. On x86 that needs a serializing instruction too.
 
+### 12.2b Measured in AoM Retold (2026-12-23, stage D not finished)
+
+- `concurrent` boots, passes the anti-tamper, shows the splash and closes with exit 0. After it, it goes on to what should be the menu: the same steps, frame cost and log messages as `serial` there. **No capture shows that menu yet** (one image every 4,000 frames was too few), so what it draws is not verified.
+- **It is slower than `serial` in that phase: 3.2-3.4 frames/s against about 5**, so `serial` stays the default. Not strictly comparable: the diagnostics were on, and the Mac had its lid closed.
+- Sound is not verified either: that night the Mac's output took no samples from any program (`afplay` hung too).
+- In that phase about 1.8 threads run translated code at once and 3.6 wait for the executor lock: 390,000 locks per second, 36 % contended, about 34 M guest steps per frame (the same as `serial`). The lock is the limit, not the cores.
+- Imports are about 65,000 of those locks. The rest are transitions: re-entering translated code, and single instructions the translator leaves to the interpreter.
+- Profile of 15e9 steps from there (`MACKY_X64_NATIVE_PROFILE`): 10.4 M single steps at only 957 addresses. The ones at the top are `MOVMSKPS`, `PEXTRD/Q`, `DPPS`, `SQRTPS`, `EXTRACTPS`, `MOVNTPS`, `SHRD`, `RSQRTPS` and `RDTSC`. Also 1.79 M exceptions of the anti-tamper, each some 100 interpreted instructions.
+- **Next step:** translate those instructions (with their certifier cases) and rebuild the module; then give inline versions to `QueryPerformanceCounter` (30,000 calls per second, each waits for the next microsecond with the lock held) and the descriptor handle getters. Measure again before anything else.
+
 ### 12.3 Tests
 
-`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, and that four busy threads really run at once. The second argument is the number of rounds.
+`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
 
 ## Sources
 

@@ -93,6 +93,7 @@ struct X64HybridExecutor::NativeModule {
 // The modules of a process: the exe's and one per guest DLL that has one. A call from one to another leaves through the
 // call hook, like any call out of a module, so each only knows its own functions (X64State::fn_ok is set at every entry).
 struct X64HybridExecutor::NativeModules {
+    static constexpr size_t kPageSlots = 1024;
     std::vector<std::shared_ptr<NativeModule>> mods; // stable addresses: a DLL can load with native frames below
     // Bumped when a verified function (one translated code may be running through a direct call) loses its
     // verification because its page became writable: native frames below a hook must not resume after that.
@@ -105,6 +106,7 @@ struct X64HybridExecutor::NativeModules {
     // code's own 8 windows cover few of the MiB a frame touches, and building one walks the region and guard trees.
     std::array<X64Window, 4096> windows{};
     uint64_t window_epoch = 0;
+    std::array<X64Window, kPageSlots> pages{}; // the same for single pages that no window may cover: writable image pages
     static size_t WindowSlot(uint64_t va) { return static_cast<size_t>((va >> 20) ^ (va >> 32)) & 4095; }
     bool profile = false;
     uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
@@ -308,7 +310,7 @@ X64HybridExecutor::NativeStats X64HybridExecutor::GetNativeStats() const {
     NativeStats s = native_ ? native_->stats : NativeStats{};
     for (const auto& t : threads_) {
         const auto& c = t->counts;
-        s.enters += c.enters; s.native_steps += c.native_steps; s.step_hooks += c.step_hooks; s.call_hooks += c.call_hooks;
+        s.enters += c.enters; s.native_steps += c.native_steps; s.step_hooks += c.step_hooks; s.call_hooks += c.call_hooks; s.inline_imports += c.inline_imports;
         s.direct_calls += c.direct_calls; s.abandoned += c.abandoned; s.writable_enters += c.writable_enters;
         s.own_writes += c.own_writes; s.stale_exits += c.stale_exits; s.writable_mismatches += c.writable_mismatches;
         s.rehashes += c.rehashes; s.translates += c.translates; s.window_walks += c.window_walks;
@@ -555,7 +557,9 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     // checked on every entry; it stays unverified (0), so translated code never calls it directly, and
     // NativeTranslate leaves writes into its bytes to the interpreter while it runs.
     const bool writable = st == 0 && m.AnyWritable(f.begin, f.end);
-    if (st == 0) {
+    const uint8_t* late_check = nullptr; // concurrent: compared below, without the lock (it is most of the anti-tamper's time)
+    if (writable && concurrent_ && (late_check = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin)))) {
+    } else if (st == 0) {
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (bytes && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) {
             if (writable) {
@@ -587,6 +591,15 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     if (concurrent_) {
         ConcurrentTick(t);
         EnterGuestCode(t);
+        if (late_check && X64Lifter::HashBytes(late_check, static_cast<size_t>(f.end - f.begin)) != f.hash) {
+            LeaveGuestCode(t);
+            s.fn_ok = caller_ok;
+            t.native_running.pop_back();
+            ++t.counts.writable_mismatches;
+            CheckUnwind(t);
+            return -1;
+        }
+        if (late_check) ++t.counts.writable_enters;
     }
     const int code = f.code(&s);
     s.fn_ok = caller_ok;
@@ -633,20 +646,15 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
             s.fn_ok = caller_ok;
             if (code == macky_x64::kX64Stop || t.native_pending) return code; // native_stop / the exception wait for EnterNative
             if (code == macky_x64::kX64Ret && s.rip == return_rip && s.gpr[X64CpuState::RSP] == frame_rsp) {
-                if (concurrent_ && all.code_epoch == epoch && !t.native_running.empty()) {
-                    return NativeHooks::Locked(*this, t, [&]() -> int { // the byte check walks the memory map
-                        const bool stale = NativeFramesStale(epoch);
-                        NativeResume(t);
-                        if (stale) NoteStaleNativeExit();
-                        return stale || t.cpu.rip != return_rip ? macky_x64::kX64Exit : 0;
-                    });
-                }
-                if (!NativeFramesStale(epoch)) return 0;
+                // Every hook below has already compared the bytes of the frames that run on writable pages, and translated
+                // code cannot write into them (NativeTranslate): only the epoch can have moved.
+                if (all.code_epoch == epoch) return 0;
                 NoteStaleNativeExit();
                 return macky_x64::kX64Exit;
             }
         }
     }
+    if (int code = 0; concurrent_ && target >= kTrampolineBase && RunInlineImport(t, target, return_rip, frame_rsp, epoch, code)) return code;
     return NativeHooks::Locked(*this, t, [&]() -> int {
         NativeFlush(s);
         X64RunResult r;
@@ -672,6 +680,42 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     });
 }
 
+uint64_t X64InlineCall::Arg(int i) const {
+    static constexpr uint8_t kReg[4] = {1, 2, 8, 9};
+    return s.gpr[kReg[i]];
+}
+void X64InlineCall::Ret(uint64_t v) { s.gpr[X64CpuState::RAX] = v; }
+uint8_t* X64InlineCall::At(uint64_t va, uint64_t size, bool write) { return ex.NativeTranslate(s, va, size, write); }
+bool X64InlineCall::Waited(uint64_t lock) const { return ex.key_waiters_[X64HybridExecutor::KeySlot(lock)].load(std::memory_order_seq_cst) != 0; }
+
+// From NativeCall, in translated code: true when the import has been made (its frame is popped and `code` is NativeCall's answer).
+bool X64HybridExecutor::RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code) {
+    X64State& s = *t.native;
+    const uint64_t off = target - kTrampolineBase, idx = off / kTrampolineStride;
+    if (!inline_table_ || idx >= kInlineSlots || off % kTrampolineStride || (s.rflags & x64flags::TF)) return false;
+    const InlineImport fn = inline_table_[idx].load(std::memory_order_acquire);
+    if (!fn || s.gpr[X64CpuState::RSP] + 8 != frame_rsp) return false;
+    X64InlineCall call{*this, s, t.id};
+    if (!fn(call)) return false;
+    ++t.counts.inline_imports;
+    s.rip = return_rip;
+    s.gpr[X64CpuState::RSP] = frame_rsp;
+    code = 0;
+    if (!call.freed) return true;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!call.Waited(call.freed)) return true;
+    code = NativeHooks::Locked(*this, t, [&]() -> int { // a thread began to wait for it just now
+        NativeFlush(s);
+        WakeKey(call.freed);
+        NativeResume(t);
+        if (s.rip != return_rip || s.gpr[X64CpuState::RSP] != frame_rsp) return macky_x64::kX64Exit; // its context was replaced
+        if (!NativeFramesStale(epoch)) return 0;
+        NoteStaleNativeExit();
+        return macky_x64::kX64Exit;
+    });
+    return true;
+}
+
 uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size, bool write) {
     NativeModules& m = *native_;
     X64Thread& t = T();
@@ -679,14 +723,17 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     // One thread at a time: a cache for all of them. Concurrent: one each, looked up without the lock (the epoch only changes
     // under StopNative).
     X64Window* windows = m.windows.data();
+    X64Window* pages = m.pages.data();
     uint64_t* windows_epoch = &m.window_epoch;
     if (concurrent_) {
-        if (!t.windows) t.windows = std::make_unique<X64Window[]>(m.windows.size());
+        if (!t.windows) t.windows = std::make_unique<X64Window[]>(m.windows.size() + m.kPageSlots);
         windows = t.windows.get();
+        pages = windows + m.windows.size();
         windows_epoch = &t.windows_epoch;
     }
     if (const uint64_t epoch = WindowEpoch(); *windows_epoch != epoch) {
         std::fill_n(windows, m.windows.size(), X64Window{0, 0, nullptr});
+        std::fill_n(pages, m.kPageSlots, X64Window{0, 0, nullptr});
         *windows_epoch = epoch;
         ++t.counts.window_flushes;
     }
@@ -695,6 +742,19 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
         s.win[s.win_next++ & 7] = slot;
         return slot.host + off;
     }
+    // No translated write into the bytes of a function that this thread is running: the interpreter makes it.
+    auto own_write = [&] {
+        if (!write || t.native_running.empty() || !m.AnyWritable(va, va + size)) return false;
+        for (const X64ModuleFunction* f : t.native_running) {
+            if (va < f->end && va + size > f->begin) {
+                ++t.counts.own_writes;
+                return true;
+            }
+        }
+        return false;
+    };
+    X64Window& page = pages[(va >> 12) & (m.kPageSlots - 1)];
+    if (const uint64_t off = va - page.base; off < page.size && size <= page.size - off) return own_write() ? nullptr : page.host + off;
     ++t.counts.window_walks;
     struct Unlock {
         X64HybridExecutor* ex;
@@ -716,7 +776,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
         }
     }
     // The window: the part of va's MiB, inside its segment, that translated code may read and write on its own. A guard
-    // page, a watched page not written yet and a writable image page stay out: it ends at the nearest one on each side.
+    // page, a watched page not written yet and a writable image page (it has a cache of its own, `pages`) stay out: it ends at the nearest one on each side.
     uint64_t wb = std::max(sb, va & ~(kWindow - 1));
     uint64_t we = std::min(sb + ssz, (va & ~(kWindow - 1)) + kWindow);
     bool cache = true;
@@ -771,6 +831,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
         if (own) {
             cache = false;
             ++t.counts.uncached_image;
+            if (first_page == last_page && first_page >= sb && first_page + kPageSize <= sb + ssz) page = X64Window{first_page, kPageSize, host + (first_page - sb)};
         } else {
             uint64_t lo = first_page, hi = last_page + kPageSize;
             while (lo > wb && lo - kPageSize >= wb && !m.NoCache(lo - kPageSize)) lo -= kPageSize;
@@ -779,14 +840,7 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
             we = std::min(we, hi);
         }
     }
-    if (const auto& running = t.native_running; write && !running.empty() && m.AnyWritable(va, end)) {
-        for (const X64ModuleFunction* f : running) {
-            if (va < f->end && end > f->begin) {
-                ++t.counts.own_writes;
-                return nullptr;
-            }
-        }
-    }
+    if (own_write()) return nullptr;
     if (cache) {
         slot = X64Window{wb, we - wb, host + (wb - sb)};
         s.win[s.win_next++ & 7] = slot;

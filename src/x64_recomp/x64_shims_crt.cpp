@@ -48,6 +48,7 @@
 
 #include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
+#include "x64_guest_locks.hpp"
 
 #include <algorithm>
 #include <ctime>
@@ -393,6 +394,13 @@ uint64_t AllocInt(X64HybridExecutor& ex, uint32_t v) {
 }
 
 void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(ex.Teb() + kTebLastError, code); }
+
+// Host address of the words of a guest lock (x64_guest_locks.hpp); null when unmapped or not aligned as Windows requires.
+uint8_t* LockWords(X64HybridExecutor& ex, uint64_t va, size_t size) {
+    ex.NoteGuestWrite(va, size);
+    uint8_t* p = ex.Memory().Translate(va, size);
+    return GuestLockFits(p) ? p : nullptr;
+}
 
 // Copies n bytes guest -> guest, through host pointers when both ranges sit in one segment.
 bool GuestMove(X64HybridExecutor& ex, uint64_t dst, uint64_t src, uint64_t n) {
@@ -2248,7 +2256,7 @@ X64HybridExecutor::WaitResult WaitObjects(X64HybridExecutor& e, const std::vecto
 // can take the lock back. Ready = woken, Timeout = timed out (lock taken back in both cases).
 X64HybridExecutor::WaitResult CondSleep(State& st, X64HybridExecutor& e, uint64_t cv, bool infinite, uint64_t micros,
                                         const std::function<void()>& release, const std::function<bool()>& relock,
-                                        const std::string& what) {
+                                        const std::string& what, uint64_t lock) {
     State::CondVar& c = st.condvars[cv];
     const uint64_t ticket = c.next_ticket++;
     c.waiting.push_back(ticket);
@@ -2269,7 +2277,7 @@ X64HybridExecutor::WaitResult CondSleep(State& st, X64HybridExecutor& e, uint64_
         }
     }
     if (!relock()) {
-        const auto rr = e.BlockCurrentThread(relock, true, 0, what + " (taking the lock back)");
+        const auto rr = e.BlockCurrentThread(relock, true, 0, what + " (taking the lock back)", lock);
         if (rr != X64HybridExecutor::WaitResult::Ready) return rr;
     }
     return r;
@@ -2818,6 +2826,8 @@ bool X64SetEventHandleState(X64HybridExecutor& ex, uint64_t handle, bool signale
     it->second->signaled = signaled;
     return true;
 }
+
+void RegisterX64InlineImports(X64HybridExecutor& ex); // x64_shims_inline.cpp
 
 void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimConfig& config) {
     auto st = std::make_shared<State>();
@@ -3827,15 +3837,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // constexpr-constructed mutex (count 0) needs no init call. _Thrd_result: 0 success, 2 timed out, 3 busy.
     constexpr uint64_t kMtxOwner = 0x48, kMtxCount = 0x4C;
     auto mtx_try = [](X64HybridExecutor& e, uint64_t m, uint32_t tid, bool lock_call) {
-        uint32_t type = 0, owner = 0, count = 0;
-        e.ReadU32(m, type);
-        e.ReadU32(m + kMtxOwner, owner);
-        e.ReadU32(m + kMtxCount, count);
-        if (count != 0 && owner != tid) return false;
-        if (count != 0 && !(type & 0x100) && !lock_call) return false; // try_lock of a plain mutex it already owns
-        e.WriteU32(m + kMtxOwner, tid);
-        e.WriteU32(m + kMtxCount, count + 1);
-        return true;
+        uint8_t* p = LockWords(e, m, kMtxBytes);
+        return p && GuestMtxTry(p, tid, lock_call);
     };
     // Microseconds from now until the absolute UTC time in a _timespec64 / xtime {int64 sec; long nsec}.
     auto until = [](X64HybridExecutor& e, uint64_t ts) -> uint64_t {
@@ -3861,7 +3864,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 0);
         if (mtx_try(e, m, tid, true)) return true;
         return e.BlockCurrentThread([&e, m, tid, mtx_try] { return mtx_try(e, m, tid, true); }, true, 0,
-                                    "_Mtx_lock " + Hex(m)) == X64HybridExecutor::WaitResult::Ready;
+                                    "_Mtx_lock " + Hex(m), m) == X64HybridExecutor::WaitResult::Ready;
     });
     reg("_Mtx_trylock", [mtx_try](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, mtx_try(e, e.Arg(0), e.CurrentThreadId(), false) ? 0 : 3);
@@ -3871,16 +3874,13 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const uint64_t m = e.Arg(0);
         const uint32_t tid = e.CurrentThreadId();
         const auto r = e.BlockCurrentThread([&e, m, tid, mtx_try] { return mtx_try(e, m, tid, true); }, false,
-                                            until(e, e.Arg(1)), "_Mtx_timedlock " + Hex(m));
+                                            until(e, e.Arg(1)), "_Mtx_timedlock " + Hex(m), m);
         Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 0 : 2);
         return true;
     });
     reg("_Mtx_unlock", [](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t m = e.Arg(0);
-        uint32_t count = 0;
-        e.ReadU32(m + kMtxCount, count);
-        if (count != 0 && --count == 0) e.WriteU32(m + kMtxOwner, 0xFFFFFFFFu);
-        e.WriteU32(m + kMtxCount, count);
+        if (uint8_t* p = LockWords(e, m, kMtxBytes); p && GuestMtxUnlock(p)) e.WakeKey(m);
         Ret(cpu, 0);
         return true;
     });
@@ -3896,16 +3896,18 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("_Mtx_clear_owner", [](X64CpuState&, X64HybridExecutor& e) {
-        uint32_t count = 0;
-        e.ReadU32(e.Arg(0) + kMtxCount, count);
-        e.WriteU32(e.Arg(0) + kMtxOwner, 0xFFFFFFFFu);
-        return e.WriteU32(e.Arg(0) + kMtxCount, count ? count - 1 : 0);
+        uint8_t* p = LockWords(e, e.Arg(0), kMtxBytes);
+        if (!p) return false;
+        const uint32_t count = GuestMtxCount(p);
+        __atomic_store_n(guest_lock::W64(p, kMtxOwner), uint64_t{count ? count - 1 : 0} << 32 | 0xFFFFFFFFu, __ATOMIC_SEQ_CST);
+        e.WakeKey(e.Arg(0));
+        return true;
     });
     reg("_Mtx_reset_owner", [](X64CpuState&, X64HybridExecutor& e) {
-        uint32_t count = 0;
-        e.ReadU32(e.Arg(0) + kMtxCount, count);
-        e.WriteU32(e.Arg(0) + kMtxOwner, e.CurrentThreadId());
-        return e.WriteU32(e.Arg(0) + kMtxCount, count + 1);
+        uint8_t* p = LockWords(e, e.Arg(0), kMtxBytes);
+        if (!p) return false;
+        __atomic_store_n(guest_lock::W64(p, kMtxOwner), uint64_t{GuestMtxCount(p) + 1} << 32 | e.CurrentThreadId(), __ATOMIC_SEQ_CST);
+        return true;
     });
     // _Cnd_t: 0x48 bytes of storage the shims do not use (the state lives in State::condvars).
     reg("_Cnd_init_in_situ", [st](X64CpuState&, X64HybridExecutor& e) {
@@ -3928,21 +3930,15 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     auto cnd_wait = [st](X64CpuState& cpu, X64HybridExecutor& e, bool infinite, uint64_t micros, const char* what) {
         const uint64_t cv = e.Arg(0), m = e.Arg(1);
         const uint32_t tid = e.CurrentThreadId();
-        uint32_t count = 0;
-        e.ReadU32(m + kMtxCount, count);
-        auto release = [&e, m] {
-            e.WriteU32(m + kMtxOwner, 0xFFFFFFFFu);
-            e.WriteU32(m + kMtxCount, 0);
-        };
+        uint8_t* p = LockWords(e, m, kMtxBytes);
+        if (!p) return false;
+        const uint32_t count = GuestMtxCount(p);
+        auto release = [&e, m, p, count] { if (GuestMtxUnlock(p, count)) e.WakeKey(m); };
         auto relock = [&e, m, tid, count] {
-            uint32_t c = 0;
-            e.ReadU32(m + kMtxCount, c);
-            if (c != 0) return false;
-            e.WriteU32(m + kMtxOwner, tid);
-            e.WriteU32(m + kMtxCount, count ? count : 1);
-            return true;
+            uint8_t* q = LockWords(e, m, kMtxBytes);
+            return q && GuestMtxCount(q) == 0 && GuestMtxTry(q, tid, true, count ? count : 1);
         };
-        const auto r = CondSleep(*st, e, cv, infinite, micros, release, relock, std::string(what) + " " + Hex(cv));
+        const auto r = CondSleep(*st, e, cv, infinite, micros, release, relock, std::string(what) + " " + Hex(cv), m);
         if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
         Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 0 : 2);
         return true;
@@ -4524,28 +4520,15 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("DeleteCriticalSection", [](X64CpuState&, X64HybridExecutor& e) { return GuestFill(e, e.Arg(0), 0, 40); });
     // Takes the section for `tid` if it is free or already its own; false when another thread owns it.
     auto try_cs = [](X64HybridExecutor& e, uint64_t cs, uint32_t tid) {
-        uint32_t rec = 0, lock = 0;
-        uint64_t owner = 0;
-        e.ReadU32(cs + 8, lock);
-        e.ReadU32(cs + 12, rec);
-        e.ReadU64(cs + 16, owner);
-        if (owner == tid) {
-            e.WriteU32(cs + 12, rec + 1);
-        } else if (owner == 0 || rec == 0) {
-            e.WriteU64(cs + 16, tid);
-            e.WriteU32(cs + 12, 1);
-        } else {
-            return false;
-        }
-        e.WriteU32(cs + 8, lock + 1);
-        return true;
+        uint8_t* p = LockWords(e, cs, kCsBytes);
+        return p && GuestCsTry(p, tid);
     };
     reg("EnterCriticalSection", [try_cs](X64CpuState&, X64HybridExecutor& e) {
         const uint64_t cs = e.Arg(0);
         const uint32_t tid = e.CurrentThreadId();
         if (try_cs(e, cs, tid)) return true;
         const auto r = e.BlockCurrentThread([&e, cs, tid, try_cs] { return try_cs(e, cs, tid); }, true, 0,
-                                            "EnterCriticalSection " + Hex(cs));
+                                            "EnterCriticalSection " + Hex(cs), cs);
         return r == X64HybridExecutor::WaitResult::Ready; // a deadlock stops the run (ShimFailed)
     });
     reg("TryEnterCriticalSection", [try_cs](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -4554,62 +4537,37 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     reg("LeaveCriticalSection", [](X64CpuState&, X64HybridExecutor& e) {
         const uint64_t cs = e.Arg(0);
-        uint32_t rec = 0, lock = 0;
-        e.ReadU32(cs + 8, lock);
-        e.ReadU32(cs + 12, rec);
-        if (rec == 0) return true;
-        if (--rec == 0) e.WriteU64(cs + 16, 0);
-        e.WriteU32(cs + 12, rec);
-        e.WriteU32(cs + 8, lock - 1);
+        if (uint8_t* p = LockWords(e, cs, kCsBytes); p && GuestCsLeave(p)) e.WakeKey(cs);
         return true;
     });
     // SRWLOCK: one pointer. Exclusive owner = 1; shared owners counted in steps of 0x10.
     reg("InitializeSRWLock", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
-    reg("AcquireSRWLockExclusive", [](X64CpuState&, X64HybridExecutor& e) {
-        const uint64_t lk = e.Arg(0);
-        auto take = [&e, lk] {
-            uint64_t v = 0;
-            e.ReadU64(lk, v);
-            if (v != 0) return false;
-            e.WriteU64(lk, 1);
-            return true;
-        };
-        if (take()) return true;
-        return e.BlockCurrentThread(take, true, 0, "AcquireSRWLockExclusive " + Hex(lk)) == X64HybridExecutor::WaitResult::Ready;
-    });
-    reg("ReleaseSRWLockExclusive", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
-    reg("TryAcquireSRWLockExclusive", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        uint64_t v = 0;
-        e.ReadU64(e.Arg(0), v);
-        Ret(cpu, v == 0 ? 1 : 0);
-        if (v == 0) e.WriteU64(e.Arg(0), 1);
+    auto srw_try = [](X64HybridExecutor& e, uint64_t lk, bool shared) {
+        uint8_t* p = LockWords(e, lk, 8);
+        return p && (shared ? GuestSrwTryShared(p) : GuestSrwTryExclusive(p));
+    };
+    auto srw_release = [](X64HybridExecutor& e, uint64_t lk, bool shared) {
+        uint8_t* p = LockWords(e, lk, 8);
+        if (!p) return false;
+        if (shared) GuestSrwReleaseShared(p);
+        else GuestSrwReleaseExclusive(p);
+        e.WakeKey(lk);
         return true;
-    });
-    reg("AcquireSRWLockShared", [](X64CpuState&, X64HybridExecutor& e) {
-        const uint64_t lk = e.Arg(0);
-        auto take = [&e, lk] {
-            uint64_t v = 0;
-            e.ReadU64(lk, v);
-            if (v & 1) return false; // held exclusively
-            e.WriteU64(lk, v + 0x10);
+    };
+    for (const bool shared : {false, true}) {
+        const std::string kind = shared ? "Shared" : "Exclusive";
+        reg(("AcquireSRWLock" + kind).c_str(), [srw_try, shared, kind](X64CpuState&, X64HybridExecutor& e) {
+            const uint64_t lk = e.Arg(0);
+            if (srw_try(e, lk, shared)) return true;
+            return e.BlockCurrentThread([&e, lk, srw_try, shared] { return srw_try(e, lk, shared); }, true, 0,
+                                        "AcquireSRWLock" + kind + " " + Hex(lk), lk) == X64HybridExecutor::WaitResult::Ready;
+        });
+        reg(("ReleaseSRWLock" + kind).c_str(), [srw_release, shared](X64CpuState&, X64HybridExecutor& e) { return srw_release(e, e.Arg(0), shared); });
+        reg(("TryAcquireSRWLock" + kind).c_str(), [srw_try, shared](X64CpuState& cpu, X64HybridExecutor& e) {
+            Ret(cpu, srw_try(e, e.Arg(0), shared) ? 1 : 0);
             return true;
-        };
-        if (take()) return true;
-        return e.BlockCurrentThread(take, true, 0, "AcquireSRWLockShared " + Hex(lk)) == X64HybridExecutor::WaitResult::Ready;
-    });
-    reg("ReleaseSRWLockShared", [](X64CpuState&, X64HybridExecutor& e) {
-        uint64_t v = 0;
-        e.ReadU64(e.Arg(0), v);
-        return e.WriteU64(e.Arg(0), v >= 0x10 ? v - 0x10 : 0);
-    });
-    reg("TryAcquireSRWLockShared", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        uint64_t v = 0;
-        e.ReadU64(e.Arg(0), v);
-        const bool ok = (v & 1) == 0;
-        if (ok) e.WriteU64(e.Arg(0), v + 0x10);
-        Ret(cpu, ok ? 1 : 0);
-        return true;
-    });
+        });
+    }
     reg("InitializeConditionVariable", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
     reg("WakeAllConditionVariable", [st](X64CpuState&, X64HybridExecutor& e) {
         CondWake(*st, e.Arg(0), true);
@@ -4620,24 +4578,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     // SleepConditionVariableSRW(cv, srw, ms, flags): CONDITION_VARIABLE_LOCKMODE_SHARED (1) = held shared.
-    reg("SleepConditionVariableSRW", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+    reg("SleepConditionVariableSRW", [st, srw_try, srw_release](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t cv = e.Arg(0), lk = e.Arg(1);
         const uint32_t ms = static_cast<uint32_t>(e.Arg(2));
         const bool shared = (e.Arg(3) & 1) != 0;
-        auto release = [&e, lk, shared] {
-            uint64_t v = 0;
-            e.ReadU64(lk, v);
-            e.WriteU64(lk, shared ? (v >= 0x10 ? v - 0x10 : 0) : 0);
-        };
-        auto relock = [&e, lk, shared] {
-            uint64_t v = 0;
-            e.ReadU64(lk, v);
-            if (shared ? (v & 1) != 0 : v != 0) return false;
-            e.WriteU64(lk, shared ? v + 0x10 : 1);
-            return true;
-        };
+        auto release = [&e, lk, shared, srw_release] { srw_release(e, lk, shared); };
+        auto relock = [&e, lk, shared, srw_try] { return srw_try(e, lk, shared); };
         const auto r = CondSleep(*st, e, cv, ms == 0xFFFFFFFFu, uint64_t{ms} * 1000, release, relock,
-                                 "SleepConditionVariableSRW " + Hex(cv));
+                                 "SleepConditionVariableSRW " + Hex(cv), lk);
         if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
         if (r == X64HybridExecutor::WaitResult::Timeout) SetLastError(e, 1460); // ERROR_TIMEOUT
         Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 1 : 0);
@@ -4648,29 +4596,16 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const uint64_t cv = e.Arg(0), cs = e.Arg(1);
         const uint32_t ms = static_cast<uint32_t>(e.Arg(2));
         const uint32_t tid = e.CurrentThreadId();
-        uint32_t rec = 0;
-        e.ReadU32(cs + 12, rec);
-        auto release = [&e, cs, rec] {
-            uint32_t lock = 0;
-            e.ReadU32(cs + 8, lock);
-            e.WriteU32(cs + 8, lock - rec);
-            e.WriteU32(cs + 12, 0);
-            e.WriteU64(cs + 16, 0);
-        };
+        uint8_t* p = LockWords(e, cs, kCsBytes);
+        if (!p) return false;
+        const uint32_t rec = GuestCsRecursion(p);
+        auto release = [&e, cs, p, rec] { if (GuestCsLeave(p, rec)) e.WakeKey(cs); };
         auto relock = [&e, cs, rec, tid] {
-            uint32_t r2 = 0, lock = 0;
-            uint64_t owner = 0;
-            e.ReadU32(cs + 12, r2);
-            e.ReadU64(cs + 16, owner);
-            if (owner != 0 && r2 != 0) return false;
-            e.ReadU32(cs + 8, lock);
-            e.WriteU32(cs + 8, lock + rec);
-            e.WriteU32(cs + 12, rec);
-            e.WriteU64(cs + 16, tid);
-            return true;
+            uint8_t* q = LockWords(e, cs, kCsBytes);
+            return q && GuestCsTry(q, tid, rec ? rec : 1);
         };
         const auto r = CondSleep(*st, e, cv, ms == 0xFFFFFFFFu, uint64_t{ms} * 1000, release, relock,
-                                 "SleepConditionVariableCS " + Hex(cv));
+                                 "SleepConditionVariableCS " + Hex(cv), cs);
         if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
         if (r == X64HybridExecutor::WaitResult::Timeout) SetLastError(e, 1460); // ERROR_TIMEOUT
         Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 1 : 0);
@@ -7623,6 +7558,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         RegisterX64MsxmlSaxShims(ex, *com_registry, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // SAXXMLReader60 / 40 / 30
         RegisterX64WicShims(*com_registry); // WICImagingFactory 1 / 2: PNG, JPEG, BMP... decoding
     }
+    RegisterX64InlineImports(ex); // last: registering a name again drops its inline version
 }
 
 } // namespace macky

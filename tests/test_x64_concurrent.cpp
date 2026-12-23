@@ -37,7 +37,7 @@ constexpr uint64_t kBase = 0x140000000ull;
 constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
 
 // Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
-enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, kFns };
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, kFns };
 const char* const kAsm = R"(
 .intel_syntax noprefix
 .text
@@ -49,7 +49,7 @@ base:
 .long entry-base, entry_e-base, host_main-base, host_main_e-base, atomics-base, atomics_e-base, section-base, section_e-base
 .long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
 .long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
-.long stepper-base, stepper_e-base
+.long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base
 fn entry
   ret
 entry_e:
@@ -251,6 +251,65 @@ fn stepper                    # as victim, after an instruction the interpreter 
   pop rdi
   ret
 stepper_e:
+fn locks                      # an SRW lock (exclusive, then shared) and a std::mutex, each around plain counters
+  push rbx
+  push rsi
+  push rdi
+  sub rsp, 0x20
+  mov rbx, rcx
+  mov rsi, [rbx]
+1: lea rcx, [rbx+0x600]
+  call qword ptr [rbx+0x240]
+  inc qword ptr [rbx+0x608]
+  inc qword ptr [rbx+0x610]
+  lea rcx, [rbx+0x600]
+  call qword ptr [rbx+0x248]
+  lea rcx, [rbx+0x640]
+  call qword ptr [rbx+0x250]
+  inc qword ptr [rbx+0x6C0]
+  lea rcx, [rbx+0x640]
+  call qword ptr [rbx+0x258]
+  lea rcx, [rbx+0x600]
+  call qword ptr [rbx+0x260]
+  mov rdi, [rbx+0x610]
+  cmp rdi, [rbx+0x608]        # nobody writes while it is held shared
+  je 2f
+  lock inc qword ptr [rbx+0x180]
+2: lea rcx, [rbx+0x600]
+  call qword ptr [rbx+0x268]
+  mov ecx, 200                # outside every lock: often there is nobody waiting
+3: dec ecx
+  jnz 3b
+  dec rsi
+  jnz 1b
+  add rsp, 0x20
+  pop rdi
+  pop rsi
+  pop rbx
+  ret
+locks_e:
+fn table                      # calls a list of imports: {function, 3 arguments, xmm0, xmm1, result, xmm0 after}
+  push rbx
+  push rsi
+  sub rsp, 0x28
+  mov rbx, [rcx]
+  mov rsi, [rcx+8]
+1: mov rcx, [rbx+8]
+  mov rdx, [rbx+16]
+  mov r8, [rbx+24]
+  movsd xmm0, qword ptr [rbx+32]
+  movsd xmm1, qword ptr [rbx+40]
+  call qword ptr [rbx]
+  mov [rbx+48], rax
+  movups [rbx+56], xmm0
+  add rbx, 72
+  dec rsi
+  jnz 1b
+  add rsp, 0x28
+  pop rsi
+  pop rbx
+  ret
+table_e:
 )";
 
 struct Image {
@@ -322,7 +381,8 @@ struct Guest {
         macky::RegisterX64CrtAndKernelBaseShims(ex);
         ex.RegisterImport("ConcurrentTestScript", [this](X64CpuState&, X64HybridExecutor&) { script(*this); return true; });
         const char* const imports[] = {"ConcurrentTestScript", "EnterCriticalSection", "LeaveCriticalSection", "VirtualAlloc", "VirtualFree",
-                                       "WaitForSingleObject", "SetEvent", "GetCurrentThreadId"};
+                                       "WaitForSingleObject", "SetEvent", "GetCurrentThreadId", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                                       "_Mtx_lock", "_Mtx_unlock", "AcquireSRWLockShared", "ReleaseSRWLockShared"};
         for (size_t i = 0; i < std::size(imports); ++i) Set(0x200 + 8 * i, ex.AddImportTrampoline("kernel32.dll", imports[i]));
     }
     uint64_t Address(Fn f) const { return kBase + im.at[f][0]; }
@@ -370,6 +430,121 @@ void Counters(const Image& im, const Config& c) {
         if (g.Get(off) != kThreads * n) std::fprintf(stderr, "[%s] counter 0x%llx: %llu of %llu\n", c.name, (unsigned long long)off, (unsigned long long)g.Get(off), (unsigned long long)(kThreads * n));
         CHECK(g.Get(off) == kThreads * n);
     }
+}
+
+// Many more threads than cores, all after the executor lock: it must not get slower with the length of its queue.
+void Crowd(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    constexpr uint64_t kThreads = 48;
+    const uint64_t n = 2000 / (c.scale > 1 ? 4 : 1) / kSlow;
+    g.Set(0, n);
+    g.ex.CallGuest(g.ex.AddImportTrampoline("kernel32.dll", "InitializeCriticalSection"), {Guest::kShared + 0x300});
+    const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (uint64_t i = 0; i < kThreads; ++i) ts.push_back(&s.Start(Section));
+        s.Join(ts);
+    });
+    const double took = static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1e9;
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %.2f s, %.0fk locks/s, longest wait %.1f ms\n", took, static_cast<double>(g.ex.GetLockStats().acquires) / took / 1e3, static_cast<double>(g.ex.GetLockStats().longest_wait_ns) / 1e6);
+    CHECK(g.Get(0x140) == kThreads * n);
+    CHECK(took < 4 * static_cast<double>(kSlow));
+}
+
+// Locks taken and given back without the executor lock while other threads wait for them in their shims: nobody gets in twice
+// and no wake is lost (one costs 100 ms, and is counted).
+void InlineLocks(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    constexpr uint64_t kThreads = 6;
+    const uint64_t n = 20000 / c.scale / kSlow;
+    g.Set(0, n);
+    g.ex.CallGuest(g.ex.AddImportTrampoline("msvcp140.dll", "_Mtx_init_in_situ"), {Guest::kShared + 0x640, 1});
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (uint64_t i = 0; i < kThreads; ++i) ts.push_back(&s.Start(Locks));
+        s.Join(ts);
+    });
+    if (std::getenv("VERBOSE"))
+        std::fprintf(stderr, "  %llu of %llu imports without the lock, %llu late wakes\n", static_cast<unsigned long long>(g.ex.GetNativeStats().inline_imports),
+                     static_cast<unsigned long long>(kThreads * n * 6), static_cast<unsigned long long>(g.ex.GetLockStats().late_wakes));
+    CHECK(g.Get(0x608) == kThreads * n && g.Get(0x610) == kThreads * n && g.Get(0x6C0) == kThreads * n);
+    CHECK(g.Get(0x180) == 0 && g.Get(0x600) == 0 && g.Get(0x688) == 0xFFFFFFFFull);
+    CHECK(g.ex.GetLockStats().late_wakes == 0);
+}
+
+// Every import with an inline version gives what its shim gives.
+void InlineAnswers(const Image& im, const Config& c) {
+    constexpr uint64_t kText8 = Guest::kShared + 0x8000, kList = Guest::kShared + 0x2000;
+    struct Call { const char* name; uint64_t a, b, c; double x, y; bool one_float; };
+    std::vector<Call> calls;
+    for (const char* f : {"sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "log10", "log2", "sqrt", "ceil", "floor", "round", "atan2", "pow", "fmod"})
+        for (double x : {0.75, -2.5, 0.0}) calls.push_back({f, 0, 0, 0, x, 1.5, false});
+    for (const char* f : {"sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "expf", "exp2f", "logf", "log2f", "sqrtf", "ceilf", "floorf", "roundf", "atan2f", "powf", "fmodf"})
+        for (double x : {0.75, -2.5, 0.0}) calls.push_back({f, 0, 0, 0, x, 1.5, true});
+    for (const char* f : {"towlower", "tolower"})
+        for (uint64_t ch : {'A', 'Z', '[', 'z', '@'}) calls.push_back({f, ch, 0, 0, 0, 0, false});
+    calls.push_back({"GetCurrentThreadId", 0, 0, 0, 0, 0, false});
+    // Strings at +0, +0x40... of each block; the last pair lies across a page.
+    const std::vector<std::string> text = {"Hello World", "hello world", "Hello", "", "hellp", "HELLO WORLD!", "Z[", "z{"};
+    const uint64_t narrow = kText8, wide = kText8 + 0x800, across = kText8 + 0x1000 - 6, scratch = kText8 + 0x2000;
+    for (size_t i = 0; i < text.size(); ++i)
+        for (size_t j = 0; j < text.size(); ++j) {
+            for (const char* f : {"_stricmp", "_strnicmp"}) calls.push_back({f, narrow + 64 * i, narrow + 64 * j, 5, 0, 0, false});
+            for (const char* f : {"wcscmp", "wcsncmp", "_wcsicmp", "_wcsnicmp"}) calls.push_back({f, wide + 64 * i, wide + 64 * j, 5, 0, 0, false});
+            calls.push_back({"memcmp", narrow + 64 * i, narrow + 64 * j, 7, 0, 0, false});
+        }
+    for (uint64_t n : {0ull, 3ull, 9ull}) {
+        calls.push_back({"_wcsnicmp", wide, across, n, 0, 0, false});
+        calls.push_back({"wcsncmp", across, wide, n, 0, 0, false});
+        calls.push_back({"memcmp", wide, across, n, 0, 0, false});
+        calls.push_back({"memcpy", scratch + 0x100 * n, across, 2 * n, 0, 0, false});
+        calls.push_back({"memset", scratch + 0x1000 - 4, 0x5A + n, 3 * n, 0, 0, false});
+        calls.push_back({"memmove", scratch + 0x103, scratch + 0x100, n, 0, 0, false});
+    }
+    CHECK(calls.size() * 72 < 0x6000 + 0x20000);
+    const size_t per = 0x5F00 / 72; // the list goes in pieces
+    auto run = [&](X64ThreadMode mode, uint64_t& inlined) {
+        Guest g(im, c.module, mode);
+        std::vector<uint8_t> out;
+        auto str = [&](uint64_t at, const std::string& t, size_t w) {
+            for (size_t i = 0; i <= t.size(); ++i) { const uint16_t ch = i < t.size() ? static_cast<uint8_t>(t[i]) : 0; CHECK(g.ex.WriteMem(at + i * w, &ch, w)); }
+        };
+        for (size_t i = 0; i < text.size(); ++i) { str(narrow + 64 * i, text[i], 1); str(wide + 64 * i, text[i], 2); }
+        str(across, text[0], 2);
+        for (size_t from = 0; from < calls.size(); from += per) {
+            const size_t n = std::min(per, calls.size() - from);
+            for (size_t i = 0; i < n; ++i) {
+                const Call& k = calls[from + i];
+                uint64_t w[9] = {g.ex.AddImportTrampoline("ucrtbase.dll", k.name), k.a, k.b, k.c};
+                const float fx = static_cast<float>(k.x), fy = static_cast<float>(k.y);
+                std::memcpy(&w[4], k.one_float ? static_cast<const void*>(&fx) : &k.x, k.one_float ? 4 : 8);
+                std::memcpy(&w[5], k.one_float ? static_cast<const void*>(&fy) : &k.y, k.one_float ? 4 : 8);
+                CHECK(g.ex.WriteMem(kList + 72 * i, w, sizeof w));
+            }
+            g.Set(0, kList);
+            g.Set(8, n);
+            for (int twice = 0; twice < 2; ++twice) { // the first call of a name always goes through its shim
+                g.ex.CallGuest(g.Address(Table), {Guest::kShared});
+                CHECK(!g.ex.GuestCallFailed());
+                const size_t at = out.size();
+                out.resize(at + 72 * n);
+                CHECK(g.ex.ReadMem(kList, out.data() + at, 72 * n));
+            }
+        }
+        const size_t at = out.size();
+        out.resize(at + 0x2000);
+        CHECK(g.ex.ReadMem(scratch, out.data() + at, 0x2000));
+        inlined = g.ex.GetNativeStats().inline_imports;
+        return out;
+    };
+    uint64_t got = 0, none = 0;
+    const std::vector<uint8_t> a = run(c.mode, got), b = run(X64ThreadMode::Serial, none);
+    CHECK(a.size() == b.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i]) { std::fprintf(stderr, "difference at %zu (record %zu, byte %zu)\n", i, i / 72, i % 72); CHECK(false); }
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %llu of %zu calls inline\n", static_cast<unsigned long long>(got), calls.size() * 2);
+    CHECK(none == 0);
+    if (c.mode == X64ThreadMode::Concurrent && !c.module.empty()) CHECK(got > calls.size());
 }
 
 void Messages(const Image& im, const Config& c) {
@@ -553,7 +728,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"inline locks", InlineLocks}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}};
     for (int r = 0; r < rounds; ++r)
         for (const Config& c : configs)

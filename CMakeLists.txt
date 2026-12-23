@@ -127,6 +127,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_lifter.cpp
     src/x64_recomp/x64_native.cpp
     src/x64_recomp/x64_concurrent.cpp
+    src/x64_recomp/x64_shims_inline.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_imagehlp.cpp
