@@ -472,6 +472,7 @@ struct GpuDevice::Impl {
 
     struct FeedbackCounters {
         std::atomic<uint64_t> completed{0}, errors{0}, ns_last{0}, ns_total{0};
+        std::atomic<GpuTimeline> last_failed{0};
     };
     // Shared with the handler block: feedback may arrive after the device is gone.
     std::shared_ptr<FeedbackCounters> fb = std::make_shared<FeedbackCounters>();
@@ -512,7 +513,44 @@ struct GpuDevice::Impl {
     id<MTLBuffer> visibility;                 // kMaxOcclusionQueries uint64 counters (Shared)
     std::vector<GpuTimeline> query_done;      // timeline that ends each query; kQueryPending = not yet
 
-    GpuTimeline Completed() const { return event.signaledValue; }
+    // After too many GPU hangs macOS revokes the process's access (MTL4CommandQueueErrorAccessRevoked): from then on every
+    // submission fails and no signal of the queue lands, so a wait for one never ends. A single failed submission still
+    // signals right after, hence the time.
+    static constexpr uint64_t kLostNs = 2000000000;
+    mutable std::atomic<bool> lost{false};
+    mutable std::atomic<uint64_t> stuck_since{0};
+    mutable std::atomic<GpuTimeline> stuck_at{0};
+    bool lose_for_test = false;               // SimulateLossForTest: submissions fail without reaching the GPU
+
+    // The timeline the GPU is past. Everything submitted, once the device is lost: nothing runs any more.
+    GpuTimeline Completed() const {
+        if (lost.load(std::memory_order_relaxed)) return submitted;
+        const GpuTimeline done = event.signaledValue;
+        if (fb->last_failed.load(std::memory_order_relaxed) <= done) return done;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (stuck_since.load(std::memory_order_relaxed) == 0 || stuck_at.load(std::memory_order_relaxed) != done) {
+            stuck_at.store(done, std::memory_order_relaxed);
+            stuck_since.store(now, std::memory_order_relaxed);
+            return done;
+        }
+        if (now - stuck_since.load(std::memory_order_relaxed) < kLostNs) return done;
+        if (!lost.exchange(true))
+            std::fprintf(stderr, "[gpu] device lost: macOS stopped this process's GPU work after repeated GPU hangs "
+                                 "(completed %llu of %llu, %llu failed)\n",
+                         static_cast<unsigned long long>(done), static_cast<unsigned long long>(submitted),
+                         static_cast<unsigned long long>(fb->errors.load(std::memory_order_relaxed)));
+        return submitted;
+    }
+
+    // Blocks until the GPU is past `t`, or the device is lost.
+    void WaitFor(GpuTimeline t, const char* who) const {
+        for (int i = 1; Completed() < t; ++i) {
+            if ([event waitUntilSignaledValue:t timeoutMS:500]) return;
+            if (i % 10 == 0)
+                std::fprintf(stderr, "[gpu] %s: still waiting for timeline %llu (completed %llu)\n", who,
+                             static_cast<unsigned long long>(t), static_cast<unsigned long long>(Completed()));
+        }
+    }
 
     // GPU feedback of one commit (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a handler a GPU
     // fault on this path is invisible). A set of options reports once: each commit needs its own. The handler runs on a
@@ -527,6 +565,7 @@ struct GpuDevice::Impl {
             counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
             counters->completed.fetch_add(1, std::memory_order_relaxed);
             if (f.error) {
+                counters->last_failed.store(t, std::memory_order_relaxed);
                 const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (n <= 16 || (n & (n - 1)) == 0)
                     std::fprintf(stderr, "[gpu] command buffer %llu failed on the GPU after %.1f ms (%llu so far): %s (%s %ld)\n",
@@ -2661,12 +2700,7 @@ void GpuDevice::Impl::BeginFrame() {
     if (frame_started) slot = (slot + 1) % kFramesInFlight;
     frame_started = true;
     const GpuTimeline fence = slot_fence[slot];
-    if (fence > Completed()) {
-        while (![event waitUntilSignaledValue:fence timeoutMS:5000]) {
-            std::fprintf(stderr, "[gpu] BeginFrame: still waiting for timeline %llu\n",
-                         static_cast<unsigned long long>(fence));
-        }
-    }
+    WaitFor(fence, "BeginFrame");
     ProcessCompleted();
     CollectIdleAllocator();
 }
@@ -3383,7 +3417,12 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     id<MTL4CommandBuffer> bufs[1] = {L.cb};
     if (L.drawable) [I.queue waitForDrawable:L.drawable];
-    [I.queue commit:bufs count:1 options:I.CommitOptions(I.submitted + 1, std::move(L.work))];
+    if (I.lose_for_test) {
+        I.fb->errors.fetch_add(1, std::memory_order_relaxed);
+        I.fb->last_failed.store(I.submitted + 1, std::memory_order_relaxed);
+    } else {
+        [I.queue commit:bufs count:1 options:I.CommitOptions(I.submitted + 1, std::move(L.work))];
+    }
     L.work.clear();
     if (L.drawable) {
         [I.queue signalDrawable:L.drawable];
@@ -3393,7 +3432,7 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
         L.drawable_min_duration = 0.0;
     }
     const GpuTimeline t = ++I.submitted;
-    [I.queue signalEvent:I.event value:t];
+    if (!I.lose_for_test) [I.queue signalEvent:I.event value:t];
     for (uint32_t q : L.ended_queries) I.query_done[q] = t;
     L.ended_queries.clear();
     I.slot_fence[I.slot] = t;
@@ -3413,16 +3452,15 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
 }
 
 GpuTimeline GpuDevice::CompletedValue() const { return impl_->Completed(); }
+bool GpuDevice::Lost() const { return impl_->Completed(), impl_->lost.load(std::memory_order_relaxed); }
+void GpuDevice::SimulateLossForTest() { impl_->lose_for_test = true; }
 GpuTimeline GpuDevice::SubmittedValue() const { return impl_->submitted; }
 
 void GpuDevice::Wait(GpuTimeline t) {
     Impl& I = *impl_;
     assert(t <= I.submitted && "Wait on a timeline value that was never submitted");
     if (t > I.submitted) t = I.submitted;
-    while (![I.event waitUntilSignaledValue:t timeoutMS:5000]) {
-        std::fprintf(stderr, "[gpu] Wait: still waiting for timeline %llu (completed %llu)\n",
-                     static_cast<unsigned long long>(t), static_cast<unsigned long long>(I.Completed()));
-    }
+    I.WaitFor(t, "Wait");
     I.ProcessCompleted();
 }
 

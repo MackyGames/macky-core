@@ -434,6 +434,10 @@ public:
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
     GpuTimeline SubmittedValue() const;          // timeline of the last Submit
     void Wait(GpuTimeline t);                    // readback and tests only
+    // macOS revoked this process's GPU access after repeated hangs: nothing submitted runs any more. CompletedValue()
+    // then answers SubmittedValue(), so no wait hangs. There is no way back within the process.
+    bool Lost() const;
+    void SimulateLossForTest();                  // submissions from here on fail, as after a revocation
 
     std::string Name() const;
     uint64_t RecommendedWorkingSet() const;

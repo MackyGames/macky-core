@@ -1742,7 +1742,10 @@ Impl Bridge::DeviceImpl() {
     BaseUnknown(m);
     BaseD3D12Object(m);
     m["GetNodeCount"] = [](X64HybridExecutor&) -> uint64_t { return 1; };
-    m["GetDeviceRemovedReason"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };
+    m["GetDeviceRemovedReason"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        return d && d->dev && d->dev->Gpu().Lost() ? static_cast<uint32_t>(dxgi::DXGI_ERROR_DEVICE_HUNG) : kOk;
+    };
     // Committed resources of this slice are always resident (unified memory, residency managed by
     // the gpu core): MakeResident / SetResidencyPriority / EnqueueMakeResident are satisfied and Evict is a hint.
     m["MakeResident"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };

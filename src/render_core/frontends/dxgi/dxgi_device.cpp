@@ -496,6 +496,7 @@ void PublishGpuCounters(gpu::GpuDevice& device) {
 }  // namespace
 
 HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuCommandList* list) {
+    if (device_.Lost()) return DXGI_ERROR_DEVICE_REMOVED;
     if (sync_interval > 4) return DXGI_ERROR_INVALID_CALL;
     if ((flags & DXGI_PRESENT_ALLOW_TEARING) &&
         (sync_interval != 0 || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))

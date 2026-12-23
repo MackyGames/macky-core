@@ -513,11 +513,13 @@ void D3D12Fence::Update() {
 }
 
 uint64_t D3D12Fence::GetCompletedValue() {
+    if (device_.Lost()) return UINT64_MAX;   // as D3D12 does with every fence of a removed device
     Update();
     return value_;
 }
 
 bool D3D12Fence::Reaches(uint64_t value) {
+    if (device_.Lost()) return true;
     Update();
     if (value_ >= value) return true;
     for (const auto& p : pending_)
@@ -535,6 +537,7 @@ HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
 }
 
 HRESULT D3D12Fence::WaitForValue(uint64_t value) {
+    if (device_.Lost()) return S_OK;
     Update();
     if (value_ >= value) return S_OK;
     for (const auto& p : pending_) {
