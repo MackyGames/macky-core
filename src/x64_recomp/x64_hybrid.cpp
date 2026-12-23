@@ -2851,6 +2851,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     mem_.Clear();
     trampolines_.clear();
     trampoline_by_key_.clear();
+    DropInlineTable(); // its slots are the trampolines'
     pe_iat_slots_.clear();
     data_import_patches_.clear();
     guest_dll_dir_.clear();
@@ -3390,14 +3391,22 @@ void X64HybridExecutor::RegisterImport(const std::string& name, ImportHandler ha
     std::string key = bang == std::string::npos ? name : Lower(name.substr(0, bang)) + name.substr(bang);
     handlers_[key] = std::move(handler);
     ++handlers_gen_;
-    if (inline_by_name_.erase(key) && inline_table_)
-        for (size_t i = 0; i < kInlineSlots; ++i) inline_table_[i].store(nullptr, std::memory_order_relaxed); // set again by FindHandler
+    inline_by_name_.erase(key);
+    DropInlineTable(); // also when only one DLL's `name` changes: its trampolines ran the inline version of the generic one
+}
+
+// RunInlineImport uses the table without asking FindHandler, which fills it again as each import goes through its handler.
+void X64HybridExecutor::DropInlineTable() {
+    if (!inline_table_ || !inline_table_used_) return;
+    for (size_t i = 0; i < kInlineSlots; ++i) inline_table_[i].store(nullptr, std::memory_order_relaxed);
+    inline_table_used_ = false;
 }
 
 void X64HybridExecutor::SetInlineImport(const std::string& name, InlineImport fn) {
     if (!handlers_.count(name)) return;
     inline_by_name_[name] = fn;
     ++handlers_gen_;
+    DropInlineTable();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3562,10 +3571,12 @@ const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Tra
     if (it == handlers_.end()) it = handlers_.find(t.function);
     t.handler = it != handlers_.end() ? &it->second : nullptr; // unordered_map nodes are stable
     t.handler_gen = handlers_gen_;
-    if (inline_table_ && it != handlers_.end()) {
-        const auto in = inline_by_name_.find(it->first);
+    if (inline_table_) {
+        const auto in = it != handlers_.end() ? inline_by_name_.find(it->first) : inline_by_name_.end();
+        const InlineImport fn = in != inline_by_name_.end() ? in->second : nullptr;
         const size_t idx = static_cast<size_t>((trampoline_by_key_.at(ImportKey(t.dll, t.function)) - kTrampolineBase) / kTrampolineStride);
-        if (in != inline_by_name_.end() && idx < kInlineSlots) inline_table_[idx].store(in->second, std::memory_order_release);
+        if (idx < kInlineSlots) inline_table_[idx].store(fn, std::memory_order_release);
+        if (fn) inline_table_used_ = true;
     }
     return t.handler;
 }

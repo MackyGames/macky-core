@@ -881,6 +881,8 @@ private:
     // Trampoline index -> its inline implementation; a table of its own because translated code reads it without the lock.
     static constexpr size_t kInlineSlots = 16384;
     std::unique_ptr<std::atomic<InlineImport>[]> inline_table_;
+    mutable bool inline_table_used_ = false; // something in it (exec_lock_)
+    void DropInlineTable();
     std::unordered_map<std::string, InlineImport> inline_by_name_;
     bool RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code);
     friend struct X64InlineCall;
