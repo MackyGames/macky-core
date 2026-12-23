@@ -109,15 +109,20 @@ bool ParseRootSignature(const uint8_t* data, size_t size, RootSignatureDesc& out
 // at buffer(2) (kIRArgumentBufferBindPoint), holding the root arguments in root parameter order
 // (manual 4.0 p. 4, 27): 32-bit constants as N x 4 bytes (4-byte aligned), root CBV/SRV/UAV as an
 // 8-byte GPU address, descriptor tables as the 8-byte GPU address of their first
-// IRDescriptorTableEntry (8-byte aligned). Static samplers take no space. The offsets are the ones
-// IRRootSignatureGetResourceLocations reports (checked by test_d3d12_msc for MSC 4.0.3).
+// IRDescriptorTableEntry (8-byte aligned). When the root signature has static samplers, one more
+// 8-byte GPU address follows the last parameter: a table of sampler entries, one per static sampler
+// in description order, that the engine must fill (the converter does not embed them; with a null
+// pointer samples come back as nearest + clamp to edge, without an error). The offsets are the ones IRRootSignatureGetResourceLocations reports
+// (checked by test_d3d12_msc for MSC 4.0.3).
 struct RootArgumentLayout {
     struct Param {
         uint32_t type = kRootParamDescriptorTable;   // RootParameterType
         uint32_t offset = 0;                         // bytes from the start of the buffer
         uint32_t size = 0;                           // bytes
     };
+    static constexpr uint32_t kNoStaticSamplers = 0xFFFFFFFFu;
     std::vector<Param> params;
+    uint32_t static_samplers = kNoStaticSamplers;   // offset of the static sampler table's address
     uint32_t size = 0;   // whole buffer, rounded up to 8 bytes
     bool operator==(const RootArgumentLayout& o) const;
     bool operator!=(const RootArgumentLayout& o) const { return !(*this == o); }

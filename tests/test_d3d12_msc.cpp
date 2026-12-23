@@ -688,16 +688,29 @@ std::unique_ptr<D3D12Resource> UploadBuffer(D3D12Device& dev, size_t bytes, void
     return r;
 }
 
-void TestRootBinding() {
+void TestRootBinding(bool static_sampler) {
     const char* dir = MACKY_D3D12_ROOT_BINDING_DIR;
     const std::vector<uint8_t> vs = ReadFile(std::string(dir) + "/root_binding_vs.dxil");
     const std::vector<uint8_t> ps = ReadFile(std::string(dir) + "/root_binding_ps.dxil");
     assert(!vs.empty() && !ps.empty());
-    const RootSignatureDesc rsd = BindingRootSignature();
+    RootSignatureDesc rsd = BindingRootSignature();
+    if (static_sampler) {
+        // The same s0 as a static sampler, second of two: the table goes by position, not by
+        // register, and the first one (s1, linear) would blend the two texels.
+        rsd.params.pop_back();
+        StaticSampler linear, point;
+        linear.filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        linear.shader_register = 1;
+        point.filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        point.max_lod = 3.402823466e+38f;
+        rsd.samplers = {linear, point};
+    }
     // Our layout is the converter's (IRRootSignatureGetResourceLocations): 0 / 16 / 24 / 32.
     const RootArgumentLayout layout = ComputeRootArgumentLayout(rsd);
-    assert(layout.params.size() == 4 && layout.params[1].offset == 16 && layout.params[3].offset == 32 &&
-           layout.size == 40);
+    assert(layout.params[1].offset == 16 && layout.size == 40);
+    assert(static_sampler ? layout.params.size() == 3 && layout.static_samplers == 32
+                          : layout.params.size() == 4 && layout.params[3].offset == 32 &&
+                                layout.static_samplers == RootArgumentLayout::kNoStaticSamplers);
     RootSignatureDesc odd = BindingRootSignature(3);   // 3 constants: the CBV still starts at 16
     assert(ComputeRootArgumentLayout(odd).params[1].offset == 16);
     if (!MetalShaderConverterLinked()) {
@@ -758,7 +771,11 @@ void TestRootBinding() {
     const uint32_t two[2] = {0xFF0000FFu, 0xFF00FF00u};   // R8G8B8A8 in memory: red, green
     std::memcpy(p, two, sizeof(two));
     auto vb = UploadBuffer(*dev, 6 * 16, &p);
-    const float quad[6][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {0, 1, 0, 0}, {1, 0, 1, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+    float quad[6][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {0, 1, 0, 0}, {1, 0, 1, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+    // One texture width further: only a wrapping sampler still gives red | green. A null sampler (what
+    // Metal uses when the static table is missing) is nearest + clamp, so u in 0..1 would hide it.
+    if (static_sampler)
+        for (auto& v : quad) v[2] += 1.0f;
     std::memcpy(p, quad, sizeof(quad));
     auto cb = UploadBuffer(*dev, 512, &p);
     const float xform[2][4] = {{-1, -1, 1, 2}, {0, -1, 1, 2}};   // xy offset, zw scale: left / right half
@@ -836,7 +853,8 @@ void TestRootBinding() {
     list->SetGraphicsRoot32BitConstants(0, 4, white, 0);
     list->SetGraphicsRootConstantBufferView(1, cb->GetGPUVirtualAddress());
     list->SetGraphicsRootDescriptorTable(2, {views->GetGPUDescriptorHandleForHeapStart().ptr + 1 * inc});
-    list->SetGraphicsRootDescriptorTable(3, {samplers->GetGPUDescriptorHandleForHeapStart().ptr + 24});
+    if (!static_sampler)
+        list->SetGraphicsRootDescriptorTable(3, {samplers->GetGPUDescriptorHandleForHeapStart().ptr + 24});
     list->DrawInstanced(6, 1, 0, 0);   // left half, tint 1
     // Second draw: half red and the other CBV. The first keeps the arguments it was recorded with.
     const float half = 0.5f;
@@ -869,13 +887,15 @@ void TestRootBinding() {
             assert(near);
         }
     assert(dev->Gpu().GetFeedback().errors == 0);
-    std::printf("[test_d3d12_msc] root binding: constants, root CBV, SRV table (unbounded), sampler table; "
-                "per-draw versioning and pixels OK\n");
+    std::printf("[test_d3d12_msc] root binding: constants, root CBV, SRV table (unbounded), %s; "
+                "per-draw versioning and pixels OK\n",
+                static_sampler ? "static samplers" : "sampler table");
 }
 
 int main() {
     TestPsoList();
-    TestRootBinding();
+    TestRootBinding(false);
+    TestRootBinding(true);
     std::unique_ptr<D3D12Device> dev = D3D12Device::Create();
     TestFormats(dev ? &dev->Gpu() : nullptr);
     TestConverter();

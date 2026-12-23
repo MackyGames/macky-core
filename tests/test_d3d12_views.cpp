@@ -204,7 +204,32 @@ kernel void read_tb(constant Args& a [[buffer(0)]], uint i [[thread_position_in_
     dev.Wait(dev.Submit(cl));
     const auto* o = static_cast<const uint32_t*>(out->cpu);
     for (uint32_t i = 0; i < 8; ++i) assert(o[i] == 1003 + i);
-    std::printf("[test_d3d12_views] texture buffer: aligned start, element skip, kernel read OK\n");
+
+    // Interlocked* on an RWBuffer<uint>: atomics on the texture buffer (needs the ShaderAtomic usage).
+    static const char kAtomicMsl[] = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { texture_buffer<uint, access::read_write> tb; device uint* out; uint skip; };
+kernel void add_tb(constant Args& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    a.tb.atomic_fetch_add(a.skip + (i & 1), 1u);
+}
+)";
+    const uint64_t ahash = 0x7b5e1e57d3d12002ull;
+    assert(dev.Compiler().CompileMsl(kAtomicMsl, "add_tb", ahash));
+    GpuComputePipeline* ap = dev.Compiler().GetComputePipeline(ahash, tpg);
+    assert(ap);
+    cl = dev.BeginCommandList();
+    GpuAllocation aargs = cl->Ring().Allocate(32, 16);
+    auto* aa = static_cast<uint64_t*>(aargs.cpu);
+    aa[0] = id;
+    aa[1] = out->gpu_address;
+    aa[2] = skip;
+    cl->SetComputePipeline(ap);
+    cl->SetBuffer(kStageCompute, 0, aargs.gpu_address);
+    cl->Dispatch(4, 1, 1);
+    dev.Wait(dev.Submit(cl));
+    assert(u[2] == 1002 && u[3] == 1003 + 16 && u[4] == 1004 + 16 && u[5] == 1005);
+    std::printf("[test_d3d12_views] texture buffer: aligned start, element skip, kernel read, atomics OK\n");
 }
 
 D3D12_RESOURCE_DESC Tex2D(uint64_t w, uint32_t h, uint16_t array, uint16_t mips, DXGI_FORMAT f, uint32_t flags = 0) {

@@ -302,12 +302,15 @@ public:
     // Fills (D3D12 ClearUnorderedAccessView*). Compute work of the transfer encoder, in recording
     // order, with barriers on both sides (earlier transfers and dispatches finish first; later ones
     // see the result). FillBuffer writes the 32-bit `pattern` over [dst, dst + bytes) (both 4-byte
-    // aligned; fillBuffer when its four bytes are equal, a kernel otherwise). FillTexture writes
+    // aligned; fillBuffer when its four bytes are equal, a kernel otherwise). FillBufferElements
+    // writes `count` elements of 1, 2, 4, 8 or 16 bytes from `dst` (aligned to the element, 4 at
+    // most), each the low bytes of `pattern`: a typed buffer view. FillTexture writes
     // `value` into texels [x, x + w) x [y, y + h) of `level`, array layers (Tex3D: depth slices)
     // [slice, slice + slices). `value` is in the texture's sample type: raw uint4 for the integer
     // formats (R8Uint, R16Uint, R32Uint), float4 bits otherwise (Metal converts to the format).
     // The texture needs kUsageStorage; block-compressed and depth formats are refused (false).
     void FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern);
+    void FillBufferElements(uint64_t dst, uint32_t count, uint32_t element_bytes, const uint32_t pattern[4]);
     bool FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x, uint32_t y,
                      uint32_t w, uint32_t h, const uint32_t value[4]);
 
