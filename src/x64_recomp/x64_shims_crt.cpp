@@ -3823,8 +3823,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 10000000ull); // same 10 MHz as QueryPerformanceFrequency
         return true;
     });
-    reg("_Query_perf_counter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, VirtualMicros(*st, e) * 10);
+    reg("_Query_perf_counter", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.ClockTicks());
         return true;
     });
     reg("_Thrd_id", [](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -4140,9 +4140,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                                     }});
     // Guest exceptions (KiUserExceptionDispatcher, VEH/SEH, NtContinue, SetUnhandledExceptionFilter...): x64_exceptions.cpp.
     RegisterX64ExceptionShims(ex);
-    reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+    reg("QueryPerformanceCounter", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, 1);
-        return e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10); // 10 MHz
+        return e.WriteU64(e.Arg(0), e.ClockTicks()); // 10 MHz
     });
     reg("QueryPerformanceFrequency", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, 1);
@@ -4151,9 +4151,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // NtQueryPerformanceCounter(PLARGE_INTEGER Counter, PLARGE_INTEGER Frequency OPTIONAL), syscall 0x18: the same
     // 10 MHz counter on the virtual clock as QueryPerformanceCounter / _Query_perf_counter (AoMRT's anti-tamper
     // thread 0x1437afe08 calls it directly, from its syscall gadget, in its 60 s check).
-    ex.RegisterSyscall("NtQueryPerformanceCounter", [st](X64HybridExecutor& e) -> uint32_t {
+    ex.RegisterSyscall("NtQueryPerformanceCounter", [](X64HybridExecutor& e) -> uint32_t {
         const uint64_t counter = e.SyscallArg(0), frequency = e.SyscallArg(1);
-        if (!e.WriteU64(counter, VirtualMicros(*st, e) * 10)) return kStatusAccessViolation;
+        if (!e.WriteU64(counter, e.ClockTicks())) return kStatusAccessViolation;
         if (frequency && !e.WriteU64(frequency, 10000000ull)) return kStatusAccessViolation;
         return kStatusSuccess;
     });
@@ -4166,8 +4166,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     // BOOL QueryUnbiasedInterruptTime(PULONGLONG): 100 ns units, the same clock (the guest never sleeps).
-    reg("QueryUnbiasedInterruptTime", [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, e.Arg(0) && e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10) ? 1 : 0);
+    reg("QueryUnbiasedInterruptTime", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.Arg(0) && e.WriteU64(e.Arg(0), e.ClockTicks()) ? 1 : 0);
         return true;
     });
 

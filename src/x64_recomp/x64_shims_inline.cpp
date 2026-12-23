@@ -103,6 +103,17 @@ void RegisterX64InlineImports(X64HybridExecutor& ex) {
     using C = X64InlineCall;
 
     reg("GetCurrentThreadId", [](C& c) { c.Ret(c.tid); return true; });
+    reg("QueryPerformanceCounter", [](C& c) {
+        uint8_t* const p = c.At(c.Arg(0), 8, true);
+        if (!p) return false;
+        const uint64_t ticks = c.ex.ClockTicks();
+        Ordered o;
+        std::memcpy(p, &ticks, 8);
+        c.Ret(1);
+        return true;
+    });
+    reg("_Query_perf_counter", [](C& c) { c.Ret(c.ex.ClockTicks()); return true; });
+    reg("_Query_perf_frequency", [](C& c) { c.Ret(10000000ull); return true; });
     reg("towlower", [](C& c) { c.Ret(static_cast<uint32_t>(Lower(static_cast<int>(c.Arg(0) & 0xFFFF)))); return true; });
     reg("tolower", [](C& c) { c.Ret(static_cast<uint32_t>(Lower(static_cast<int32_t>(c.Arg(0))))); return true; });
 
