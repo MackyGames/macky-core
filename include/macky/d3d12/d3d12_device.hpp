@@ -355,6 +355,8 @@ public:
     // Identity of the layout: two root signatures with the same one are interchangeable for a PSO.
     uint64_t LayoutHash() const { return layout_hash_; }
     static uint64_t HashLayout(const RootArgumentLayout& layout);
+    // GPU address of the static samplers' table (0 without static samplers). Owned by the device.
+    uint64_t StaticSamplerTable() const { return static_sampler_table_; }
 
 private:
     friend class D3D12Device;
@@ -362,6 +364,7 @@ private:
     RootSignatureDesc desc_;
     RootArgumentLayout layout_;
     uint64_t layout_hash_ = 0;
+    uint64_t static_sampler_table_ = 0;
 };
 
 // Largest top-level argument buffer: D3D12 caps a root signature at 64 DWORDs and every
@@ -902,6 +905,10 @@ private:
     D3D12TimestampClock clock_;
     uint32_t next_occlusion_slot_ = 0;
     std::map<std::string, uint64_t> pending_;
+    // Static sampler tables by content, kept for the device's life: a recorded list may outlive its
+    // root signature, and a game has only a handful of distinct sets.
+    uint64_t StaticSamplerTable(const std::vector<StaticSampler>& samplers);
+    std::map<std::vector<uint64_t>, gpu::GpuBuffer*> static_sampler_tables_;
     D3D12UavViews uav_views_;   // by CPU handle (see D3D12UavView)
 };
 

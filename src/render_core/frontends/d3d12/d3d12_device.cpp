@@ -478,6 +478,7 @@ D3D12RootSignature::D3D12RootSignature(RootSignatureDesc desc)
 uint64_t D3D12RootSignature::HashLayout(const RootArgumentLayout& l) {
     std::vector<uint32_t> words;
     words.push_back(l.size);
+    words.push_back(l.static_samplers);
     for (const RootArgumentLayout::Param& p : l.params) {
         words.push_back(p.type);
         words.push_back(p.offset);
@@ -1414,6 +1415,10 @@ void D3D12GraphicsCommandList::SetRootSignature(RootBindings& b, const D3D12Root
     if (b.sig == sig) return;   // vkd3d-proton: same root signature, arguments kept
     b.sig = sig;
     std::memset(b.args, 0, sizeof(b.args));
+    if (sig && sig->Layout().static_samplers != RootArgumentLayout::kNoStaticSamplers) {
+        const uint64_t table = sig->StaticSamplerTable();
+        std::memcpy(b.args + sig->Layout().static_samplers, &table, 8);
+    }
     b.dirty = true;
 }
 
@@ -2680,7 +2685,47 @@ std::unique_ptr<D3D12RootSignature> D3D12Device::CreateRootSignature(const RootS
                      r->Layout().size, kMaxRootArgumentBytes);
         return nullptr;
     }
+    if (!desc.samplers.empty()) {
+        r->static_sampler_table_ = StaticSamplerTable(desc.samplers);
+        if (!r->static_sampler_table_) {
+            std::fprintf(stderr, "[d3d12] CreateRootSignature: no memory for %zu static samplers\n", desc.samplers.size());
+            return nullptr;
+        }
+    }
     return r;
+}
+
+uint64_t D3D12Device::StaticSamplerTable(const std::vector<StaticSampler>& samplers) {
+    // The converter reads the same 24-byte entries as a sampler heap, indexed by position in the
+    // description (not by register), so each one is an ordinary CreateSampler.
+    std::vector<D3D12GpuDescriptor> table(samplers.size());
+    for (size_t i = 0; i < samplers.size(); ++i) {
+        const StaticSampler& s = samplers[i];
+        D3D12_SAMPLER_DESC d;
+        d.Filter = s.filter;
+        d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_u);
+        d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_v);
+        d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_w);
+        d.MipLODBias = s.mip_lod_bias;
+        d.MaxAnisotropy = s.max_anisotropy;
+        d.ComparisonFunc = s.comparison_func;
+        // D3D12_STATIC_BORDER_COLOR: 0 transparent black, 1 opaque black, 2 opaque white.
+        for (int c = 0; c < 3; ++c) d.BorderColor[c] = s.border_color == 2 ? 1.0f : 0.0f;
+        d.BorderColor[3] = s.border_color == 0 ? 0.0f : 1.0f;
+        d.MinLOD = s.min_lod;
+        d.MaxLOD = s.max_lod;
+        CreateSampler(d, {reinterpret_cast<size_t>(&table[i])});
+        if (!table[i].gpu_va) return 0;
+    }
+    std::vector<uint64_t> key(table.size() * sizeof(D3D12GpuDescriptor) / 8);
+    std::memcpy(key.data(), table.data(), key.size() * 8);
+    GpuBuffer*& b = static_sampler_tables_[key];
+    if (!b) {
+        b = gpu_->CreateBuffer(key.size() * 8, true);
+        if (!b) return 0;
+        std::memcpy(b->cpu, key.data(), key.size() * 8);
+    }
+    return b->gpu_address;
 }
 
 void D3D12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {

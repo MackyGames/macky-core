@@ -754,13 +754,19 @@ bool MetalShaderConverterRootLayout(const RootSignatureDesc& desc, RootArgumentL
         if (e) IRErrorDestroy(e);
         return false;
     }
-    // One location per root parameter, in parameter order (measured with MSC 4.0.3).
+    // One location per root parameter, in parameter order, then one for the static sampler table when
+    // there are static samplers (measured with MSC 4.0.3).
     std::vector<IRResourceLocation> loc(IRRootSignatureGetResourceCount(rs));
     IRRootSignatureGetResourceLocations(rs, loc.data());
     IRRootSignatureDestroy(rs);
     RootArgumentLayout l;
     uint32_t end = 0;
     for (size_t i = 0; i < loc.size(); ++i) {
+        if (i == desc.params.size() && !desc.samplers.empty()) {
+            l.static_samplers = loc[i].topLevelOffset;
+            end = std::max(end, l.static_samplers + static_cast<uint32_t>(loc[i].sizeBytes));
+            continue;
+        }
         RootArgumentLayout::Param p;
         p.type = i < desc.params.size() ? desc.params[i].type : ~0u;
         p.offset = loc[i].topLevelOffset;
