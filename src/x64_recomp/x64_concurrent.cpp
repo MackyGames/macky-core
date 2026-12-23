@@ -284,6 +284,10 @@ bool X64HybridExecutor::OnlyWaitersLeft() {
 }
 
 void X64HybridExecutor::ReportDeadlock(X64Thread& t) {
+    if (run_stop_pending_) { // the first stop is the one reported, and often why the others wait
+        Unpark(*threads_[0]);
+        return;
+    }
     run_stop_ = X64RunResult{};
     run_stop_.reason = X64StopReason::Deadlock;
     run_stop_.error = "every guest thread waits forever:";
@@ -342,12 +346,14 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, c
             ReportDeadlock(t);
         }
         if (t.index == 0 && StopRequested()) { // nobody else may ever look
-            run_stop_ = X64RunResult{};
-            run_stop_.reason = X64StopReason::HostStop;
-            run_stop_.thread_id = t.id;
-            run_stop_.rip = t.cpu.rip;
-            run_stop_.final_cpu = t.cpu;
-            run_stop_pending_ = true;
+            if (!run_stop_pending_) {
+                run_stop_ = X64RunResult{};
+                run_stop_.reason = X64StopReason::HostStop;
+                run_stop_.thread_id = t.id;
+                run_stop_.rip = t.cpu.rip;
+                run_stop_.final_cpu = t.cpu;
+                run_stop_pending_ = true;
+            }
             CheckUnwind(t);
         }
         const bool host = t.host_wait = !key && HostWakeable(t);
