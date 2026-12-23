@@ -2805,6 +2805,16 @@ void X64HybridExecutor::MaybeReportPerf() {
                      static_cast<double>(l.late_wakes - prev.late_wakes) / dt);
         prev = l;
         lock_stats_.longest_wait_ns = 0;
+        static NativeStats was;
+        static uint64_t imports = 0;
+        const NativeStats n = native_ ? GetNativeStats() : NativeStats{};
+        const auto k = [&](uint64_t a, uint64_t b) { return static_cast<double>(a - b) / 1e3 / dt; };
+        std::fprintf(stderr, "[perf] x64 lock users: per second: %.0fk imports, %.0fk entries to translated code, %.0fk single steps, %.0fk window misses, "
+                             "%.0fk abandoned frames; without it: %.0fk imports, %.0fk calls\n",
+                     k(imports_dispatched_, imports), k(n.enters, was.enters), k(n.step_hooks, was.step_hooks), k(n.window_walks, was.window_walks),
+                     k(n.abandoned, was.abandoned), k(n.inline_imports, was.inline_imports), k(n.direct_calls, was.direct_calls));
+        was = n;
+        imports = imports_dispatched_;
     }
     std::fprintf(stderr,
                  "[perf] x64 step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM virt/wall=%.3f native=%.1f%% "

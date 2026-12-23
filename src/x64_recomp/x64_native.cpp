@@ -111,6 +111,7 @@ struct X64HybridExecutor::NativeModules {
     bool profile = false;
     uint64_t profile_from = 0; // MACKY_X64_NATIVE_PROFILE_FROM: count only from this global step on
     std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
+    std::unordered_map<uint64_t, uint64_t> enter_rips, abandon_rips; // where the executor enters; calls and jumps whose frame never returned
 
     NativeModule* At(uint64_t va) const {
         for (const auto& m : mods)
@@ -384,6 +385,8 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
     };
     dump("step hooks", native_->step_rips);
     dump("interpreted", native_->interp_rips);
+    dump("enters", native_->enter_rips);
+    dump("abandoned call hooks", native_->abandon_rips);
     // Why each interpreted step was not native: where its address falls in the module.
     using Fn = std::pair<const NativeModule*, int>;
     auto fn_of = [&](uint64_t va) -> int {
@@ -585,6 +588,7 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     X64State& s = NativeState(t);
     NativeResume(t);
     ++t.counts.enters;
+    if (all.profile && StepsExecuted() >= all.profile_from) ++all.enter_rips[cpu.rip];
     if (writable) {
         t.native_running.push_back(&f);
     }
@@ -632,6 +636,7 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     X64State& s = *t.native;
     NativeModules& all = *native_;
     t.prev_rip = s.rip; // the call/jmp that left native code (the emitter sets s.rip to it): import_caller_rip
+    const uint64_t from_rip = s.rip;
     ++t.counts.call_hooks;
     const uint64_t epoch = all.code_epoch;
     s.rip = target;
@@ -675,6 +680,7 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
         }
         if (abandoned) {
             ++t.counts.abandoned;
+            if (all.profile && StepsExecuted() >= all.profile_from) ++all.abandon_rips[from_rip];
             return macky_x64::kX64Exit;
         }
         t.native_stop = r;
