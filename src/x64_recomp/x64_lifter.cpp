@@ -405,8 +405,9 @@ struct FnCode {
 // Case targets of the switch that ends in `jmp reg` at `at` (the code before it is already in f.insns):
 //     cmp i, N ; ja default ; [movzx i, byte [B + i + bytes]] ; mov(sxd) r, dword [B + i*4 + table] ; add r, B ; jmp r
 // B comes from a `lea B, [rip+x]`: the image base for MSVC, the table itself for clang and gcc. Empty when any part is
-// missing or an entry is not code: that jump keeps going through the executor.
-std::set<uint64_t> SwitchTargets(const Image& img, const FnCode& f, uint64_t at) {
+// missing or an entry is not code: that jump keeps going through the executor. The compiler may cut the function between the
+// `ja` and the jump (a .pdata chunk that starts where a register is saved): `f` is then the code from the chunk before.
+std::set<uint64_t> SwitchTargetsIn(const Image& img, const FnCode& f, uint64_t at) {
     constexpr int kBack = 24;
     constexpr uint64_t kMaxCases = 1024;
     const auto jmp = f.insns.find(at);
@@ -459,6 +460,31 @@ std::set<uint64_t> SwitchTargets(const Image& img, const FnCode& f, uint64_t at)
         const uint64_t t = base + static_cast<uint64_t>(static_cast<int64_t>(e));
         if (!img.IsCode(t)) return {};
         out.insert(t);
+    }
+    return out;
+}
+
+std::set<uint64_t> SwitchTargets(const Image& img, const Roots& roots, const FnCode& f, uint64_t at) {
+    std::set<uint64_t> out = SwitchTargetsIn(img, f, at);
+    FnCode g;
+    for (uint64_t start = f.entry; out.empty() && g.insns.size() < 8192;) {
+        const auto it = roots.range.find(start);
+        if (it == roots.range.end() || it == roots.range.begin()) break;
+        const auto prev = std::prev(it);
+        if (prev->second && prev->second != start) break; // not contiguous
+        if (g.insns.empty()) g.insns.insert(f.insns.begin(), f.insns.upper_bound(at));
+        uint64_t a = prev->first;
+        while (a < start) { // straight through: data between the instructions only costs the prediction
+            size_t avail = 0;
+            const uint8_t* p = img.At(a, avail);
+            Insn d;
+            if (!p || !Decode(p, avail, a, d) || !d.len) return {};
+            g.insns[a] = d;
+            a = d.Next();
+        }
+        if (a != start) break;
+        start = prev->first;
+        out = SwitchTargetsIn(img, g, at);
     }
     return out;
 }
@@ -535,7 +561,7 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
                     break;
                 case Flow::JmpInd:
                     if (switches) {
-                        for (uint64_t c : SwitchTargets(img, f, a)) {
+                        for (uint64_t c : SwitchTargets(img, roots, f, a)) {
                             f.switches[a].insert(c);
                             if (!in_fn(c)) { // a case in another chunk of a split function
                                 f.out.insert(c);

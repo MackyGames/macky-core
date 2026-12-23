@@ -37,7 +37,7 @@ constexpr uint64_t kBase = 0x140000000ull;
 constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
 
 // Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
-enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, SbTranslated, SbInterpreted, kFns };
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, Cases, CasesJump, SbTranslated, SbInterpreted, kFns };
 constexpr int kListed = SbInterpreted; // the rest is not in .pdata, so macky_recomp does not know it: always interpreted
 const char* const kAsm = R"(
 .intel_syntax noprefix
@@ -51,7 +51,7 @@ base:
 .long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
 .long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
 .long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base, clocks-base, clocks_e-base
-.long split-base, split_e-base, split_cold-base, split_cold_e-base
+.long split-base, split_e-base, split_cold-base, split_cold_e-base, cases-base, cases_e-base, cases_jump-base, cases_jump_e-base
 .long sb_translated-base, sb_translated_e-base, sb_interpreted-base, sb_interpreted_e-base
 fn entry
   ret
@@ -375,6 +375,42 @@ split_odd:
   add rax, 5
   jmp split_back
 split_cold_e:
+fn cases                      # a switch cut in two chunks: its bounds and its table's address in this one, the jump and most cases in the next
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rcx
+  mov r8, [rcx]
+  xor eax, eax
+cases_next:
+  mov ecx, r8d
+  and ecx, 3
+  lea rdx, [rip + cases_table]
+  cmp ecx, 3
+  ja cases_done
+  jmp cases_jump
+cases_3: add rax, 1000
+  jmp cases_done
+cases_e:
+cases_jump:
+  mov ecx, [rdx + rcx*4]
+  movsxd rcx, ecx
+  add rcx, rdx
+  jmp rcx
+cases_0: add rax, 1
+  jmp cases_done
+cases_1: add rax, 10
+  jmp cases_done
+cases_2: add rax, 100
+cases_done:
+  dec r8
+  jnz cases_next
+  mov [rbx+0x700], rax
+  add rsp, 0x20
+  pop rbx
+  ret
+cases_jump_e:
+  .p2align 2
+cases_table: .long cases_0-cases_table, cases_1-cases_table, cases_2-cases_table, cases_3-cases_table
 .macro litmus mine, other, turn, theirs, saw, check  # store buffering: store one word, LOCK CMPXCHG (never equal) the other
   mov r8, [rcx]
   xor r9d, r9d
@@ -589,6 +625,11 @@ void SplitFunction(const Image& im, const Config& c) {
         CHECK(!g.ex.GuestCallFailed() && g.Get(0x700) == n / 2 * 8);
     }
     CHECK(g.ex.GetNativeStats().abandoned == 0 && g.ex.GetNativeStats().call_hooks < 10);
+    for (int i = 0; i < 3; ++i) {
+        g.ex.CallGuest(g.Address(Cases), {Guest::kShared});
+        CHECK(!g.ex.GuestCallFailed() && g.Get(0x700) == n / 4 * 1111);
+    }
+    CHECK(g.ex.GetNativeStats().abandoned <= 1 && g.ex.GetNativeStats().call_hooks < 10); // 1: the jump that verifies the second chunk
 }
 
 // A locked instruction is a full barrier even when it writes nothing: a store before it is visible before what it reads.
