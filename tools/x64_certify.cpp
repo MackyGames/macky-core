@@ -429,7 +429,8 @@ std::vector<Form> Forms() {
                  {0xF3, {0x0F, 0x53}, "rcpss", 32, -1}, {0x66, {0x0F, 0xE6}, "cvttpd2dq", 64, -1}, {0x66, {0x0F, 0x38, 0x2B}, "packusdw", 0, -1},
                  {0x66, {0x0F, 0xD8}, "psubusb", 0, -1}, {0x66, {0x0F, 0xD9}, "psubusw", 0, -1}, {0x66, {0x0F, 0xDC}, "paddusb", 0, -1},
                  {0x66, {0x0F, 0xDD}, "paddusw", 0, -1}, {0x66, {0x0F, 0xE8}, "psubsb", 0, -1}, {0x66, {0x0F, 0xE9}, "psubsw", 0, -1},
-                 {0x66, {0x0F, 0xEC}, "paddsb", 0, -1}, {0x66, {0x0F, 0xED}, "paddsw", 0, -1}})
+                 {0x66, {0x0F, 0xEC}, "paddsb", 0, -1}, {0x66, {0x0F, 0xED}, "paddsw", 0, -1}, {0xF2, {0x0F, 0xD0}, "addsubps", 32, -1},
+                 {0x66, {0x0F, 0xD0}, "addsubpd", 64, -1}})
             fo.push_back(o);
         for (int im : {0x7F, 0x71, 0xF1, 0xFF, 0x00, 0x5A, 0x31, 0xC6}) {
             fo.push_back({0x66, {0x0F, 0x3A, 0x40}, "dpps", 32, im});
@@ -456,6 +457,27 @@ std::vector<Form> Forms() {
                 for (auto [g, m] : std::vector<std::pair<int, int>>{{1, 0}, {12, 14}, {0, MEM}})
                     add(std::string(pfx == 0xF3 ? "cvttss2si " : "cvttsd2si ") + RegName(g, w ? 64 : 32, false) + "," + xn(m), enc(pfx, {0x0F, 0x2C}, g, m, w, -1),
                         K::Keep, 128, m, g, false)->fp = pfx == 0xF3 ? 32 : 64;
+        for (int rc = 0; rc < 4; ++rc) { // conversions that round by MXCSR.RC; [m] sets it, and puts it back
+            const auto mxcsr = [&](uint32_t v) {
+                std::vector<uint8_t> b = enc(0, {0xC7}, 0, MEM, false, -1);
+                for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+                const std::vector<uint8_t> l = enc(0, {0x0F, 0xAE}, 2, MEM, false, -1);
+                b.insert(b.end(), l.begin(), l.end());
+                return b;
+            };
+            const auto with = [&](const std::string& n, std::vector<uint8_t> op, int m, int r, int fp) {
+                std::vector<uint8_t> b = mxcsr(0x1F80u | static_cast<uint32_t>(rc) << 13);
+                b.insert(b.end(), op.begin(), op.end());
+                for (const auto& x : {mxcsr(0x1F80), enc(0, {0x0F, 0xAE}, 3, MEM, false, -1)}) b.insert(b.end(), x.begin(), x.end());
+                add(n + " rc=" + std::to_string(rc), b, K::Keep, 128, m, r, false)->fp = fp;
+            };
+            for (bool w : {false, true}) {
+                with("cvtss2si " + RegName(1, w ? 64 : 32, false) + ",xmm0", enc(0xF3, {0x0F, 0x2D}, 1, 0, w, -1), 0, 1, 32);
+                with("cvtsd2si " + RegName(12, w ? 64 : 32, false) + ",xmm14", enc(0xF2, {0x0F, 0x2D}, 12, 14, w, -1), 14, 12, 64);
+            }
+            with("cvtps2dq xmm9,xmm1", enc(0x66, {0x0F, 0x5B}, 9, 1, false, -1), 1, 9, 32);
+            with("cvtpd2dq xmm9,xmm1", enc(0xF2, {0x0F, 0xE6}, 9, 1, false, -1), 1, 9, 64);
+        }
         for (int pfx : {0, 0x66})
             for (auto [g, m] : std::vector<std::pair<int, int>>{{1, 0}, {12, 14}, {0, 9}})
                 add(pf(pfx) + "movmskp " + RegName(g, 32, false) + "," + xn(m), enc(pfx, {0x0F, 0x50}, g, m, false, -1), K::Keep, 128, m, g, false);
@@ -489,6 +511,11 @@ std::vector<Form> Forms() {
             char h[8]; std::snprintf(h, sizeof h, "%#x", im);
             add(std::string("pshufd xmm9,xmm1,") + h, enc(0x66, {0x0F, 0x70}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
             add(std::string("pshufd xmm0,[m],") + h, enc(0x66, {0x0F, 0x70}, 0, MEM, false, im), K::Keep, 128, MEM, 0, false);
+            for (int px : {0xF3, 0xF2}) {
+                const std::string n = px == 0xF3 ? "pshufhw " : "pshuflw ";
+                add(n + "xmm9,xmm1," + h, enc(px, {0x0F, 0x70}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
+                add(n + "xmm0,[m]," + h, enc(px, {0x0F, 0x70}, 0, MEM, false, im), K::Keep, 128, MEM, 0, false);
+            }
             add(std::string("shufps xmm14,xmm0,") + h, enc(0, {0x0F, 0xC6}, 14, 0, false, im), K::Keep, 128, 0, 14, false);
             add(std::string("shufpd xmm1,[m],") + h, enc(0x66, {0x0F, 0xC6}, 1, MEM, false, im & 3), K::Keep, 128, MEM, 1, false);
         }
@@ -513,6 +540,16 @@ std::vector<Form> Forms() {
                     char nm[48]; std::snprintf(nm, sizeof nm, "%s xmm%d,%d", x.n, r, im);
                     add(nm, enc(0x66, {0x0F, x.op}, x.ext, r, false, im), K::Keep, 128, r, -1, false);
                 }
+        const struct { uint8_t op; const char* n; } sx[] = {{0xD1, "psrlw"}, {0xD2, "psrld"}, {0xD3, "psrlq"}, {0xE1, "psraw"},
+                                                         {0xE2, "psrad"}, {0xF1, "psllw"}, {0xF2, "pslld"}, {0xF3, "psllq"}};
+        for (const auto& x : sx) // the count is the low half of the source: random, then cut to 0..15 and 0..127
+            for (int cut : {0, 60, 57}) {
+                std::vector<uint8_t> b = cut ? enc(0x66, {0x0F, 0x73}, 2, 1, false, cut) : std::vector<uint8_t>{}; // psrlq xmm1, cut
+                const std::vector<uint8_t> o = enc(0x66, {0x0F, x.op}, 9, 1, false, -1);
+                b.insert(b.end(), o.begin(), o.end());
+                add(std::string(x.n) + " xmm9,xmm1 (count>>" + std::to_string(cut) + ")", b, K::Keep, 128, 1, 9, false);
+                if (!cut) add(std::string(x.n) + " xmm0,[m]", enc(0x66, {0x0F, x.op}, 0, MEM, false, -1), K::Keep, 128, MEM, 0, false);
+            }
         // movd / movq between xmm and general registers or memory; pmovmskb.
         for (int g : {1, 12, MEM}) {
             const std::string gn = g == MEM ? "[m]" : kN64[g];
@@ -712,6 +749,7 @@ std::vector<Form> Forms() {
             }
             add(std::string("vpshufd xmm9,xmm1,") + h, venc(1, 1, 0x70, 9, 15, 1, false, false, im), K::Keep, 128, 1, 9, false);
             add(std::string("vpshufd xmm0,[m],") + h, venc(1, 1, 0x70, 0, 15, MEM, false, false, im), K::Keep, 128, MEM, 0, false);
+            for (int pp : {2, 3}) add(std::string(pp == 2 ? "vpshufhw" : "vpshuflw") + " xmm9,xmm1," + h, venc(pp, 1, 0x70, 9, 15, 1, false, false, im), K::Keep, 128, 1, 9, false);
             add(std::string("vpblendw xmm9,xmm14,xmm1,") + h, venc(1, 3, 0x0E, 9, 14, 1, false, false, im), K::Keep, 128, 1, 9, false);
             add(std::string("vblendps xmm0,xmm1,[m],") + h, venc(1, 3, 0x0C, 0, 1, MEM, false, false, im & 15), K::Keep, 128, MEM, 0, false);
             add(std::string("vblendpd xmm14,xmm9,xmm0,") + h, venc(1, 3, 0x0D, 14, 9, 0, false, false, im & 3), K::Keep, 128, 0, 14, false);
@@ -722,6 +760,13 @@ std::vector<Form> Forms() {
             add(std::string("vpalignr xmm0,xmm14,[m],") + h, venc(1, 3, 0x0F, 0, 14, MEM, false, false, im), K::Keep, 128, MEM, 0, false);
         }
         // Shifts by immediate: destination vvvv, source r/m.
+        for (int op : {0xD1, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3}) // count 0..127
+            for (int cut : {60, 57}) {
+                std::vector<uint8_t> b = venc(1, 1, 0x73, 2, 1, 1, false, false, cut); // vpsrlq xmm1, xmm1, cut
+                const std::vector<uint8_t> o = venc(1, 1, op, 9, 14, 1, false, false, -1);
+                b.insert(b.end(), o.begin(), o.end());
+                add("vpshift " + std::to_string(op) + " xmm9,xmm14,xmm1 (count>>" + std::to_string(cut) + ")", b, K::Keep, 128, 1, 9, false);
+            }
         const struct { uint8_t op; int ext; const char* n; } vsh[] = {
             {0x71, 2, "vpsrlw"}, {0x71, 4, "vpsraw"}, {0x71, 6, "vpsllw"}, {0x72, 2, "vpsrld"}, {0x72, 4, "vpsrad"}, {0x72, 6, "vpslld"},
             {0x73, 2, "vpsrlq"}, {0x73, 6, "vpsllq"}, {0x73, 3, "vpsrldq"}, {0x73, 7, "vpslldq"}};
@@ -782,8 +827,20 @@ std::vector<Form> Forms() {
                  {0, 1, 0x52, "vrsqrtps", 32, -1, true, true}, {2, 1, 0x52, "vrsqrtss", 32, -1, false, false}, {0, 1, 0x53, "vrcpps", 32, -1, true, true},
                  {2, 1, 0x53, "vrcpss", 32, -1, false, false}, {1, 1, 0xE6, "vcvttpd2dq", 64, -1, true, true}, {1, 2, 0x2B, "vpackusdw", 0, -1, false, false},
                  {1, 1, 0xDC, "vpaddusb", 0, -1, false, false}, {1, 1, 0xDD, "vpaddusw", 0, -1, false, false}, {1, 1, 0xD9, "vpsubusw", 0, -1, false, false},
-                 {1, 1, 0xE9, "vpsubsw", 0, -1, false, false}, {1, 1, 0xED, "vpaddsw", 0, -1, false, false}})
+                 {1, 1, 0xE9, "vpsubsw", 0, -1, false, false}, {1, 1, 0xED, "vpaddsw", 0, -1, false, false}, {3, 1, 0xD0, "vaddsubps", 32, -1, true, false},
+                 {1, 1, 0xD0, "vaddsubpd", 64, -1, true, false}, {1, 1, 0x5B, "vcvtps2dq", 32, -1, true, true}, {3, 1, 0xE6, "vcvtpd2dq", 64, -1, true, true}})
             vo.push_back(o);
+        for (int im : {0x00, 0x01, 0x20, 0x31, 0x13, 0x02, 0x80, 0x08, 0xFF, 0x21}) {
+            if (im < 0x80) vo.push_back({1, 3, 0x0C, "vblendps", 0, im, true, false});
+            vo.push_back({1, 3, 0x0C, "vblendps", 0, im ^ 0xA5, true, false});
+            vo.push_back({1, 3, 0x0D, "vblendpd", 0, im & 15, true, false});
+        }
+        for (int im : {0x00, 0x01, 0x20, 0x31, 0x13, 0x02, 0x80, 0x08, 0x21, 0x30})
+            for (int m : {1, MEM}) add("vperm2f128 ymm9,ymm14," + xn(m, true) + "," + std::to_string(im), venc(1, 3, 0x06, 9, 14, m, true, false, im), K::Keep, 128, m, 9, false);
+        for (uint8_t op : {uint8_t(0x2C), uint8_t(0x2D), uint8_t(0x2E), uint8_t(0x2F)})
+            for (bool l : {false, true})
+                for (int x : {0, 9})
+                    add(std::string(op < 0x2E ? "vmaskmov load " : "vmaskmov store ") + (op & 1 ? "pd " : "ps ") + xn(x, l), venc(1, 2, op, x, 14, MEM, l, false, -1), K::Keep, 128, MEM, x, false);
         for (int im : {0x7F, 0x71, 0xF1, 0xFF, 0x00, 0x5A, 0xC6}) {
             vo.push_back({1, 3, 0x40, "vdpps", 32, im, true, false});
             vo.push_back({1, 3, 0x41, "vdppd", 64, im, false, false});

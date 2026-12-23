@@ -520,6 +520,7 @@ void X64HybridExecutor::NativeResume(X64Thread& t) {
     X64State& s = *t.native;
     const X64CpuState& cpu = t.cpu;
     s.ymm = const_cast<uint8_t*>(&cpu.ymm[0][0]);
+    s.mxcsr = const_cast<uint32_t*>(&cpu.mxcsr);
     for (int i = 0; i < 16; ++i) s.gpr[i] = cpu.gpr[i];
     s.rflags = cpu.rflags;
     s.rip = cpu.rip;
