@@ -37,7 +37,8 @@ constexpr uint64_t kBase = 0x140000000ull;
 constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
 
 // Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
-enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, kFns };
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, SbTranslated, SbInterpreted, kFns };
+constexpr int kListed = SbInterpreted; // the rest is not in .pdata, so macky_recomp does not know it: always interpreted
 const char* const kAsm = R"(
 .intel_syntax noprefix
 .text
@@ -49,7 +50,9 @@ base:
 .long entry-base, entry_e-base, host_main-base, host_main_e-base, atomics-base, atomics_e-base, section-base, section_e-base
 .long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
 .long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
-.long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base
+.long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base, clocks-base, clocks_e-base
+.long split-base, split_e-base, split_cold-base, split_cold_e-base
+.long sb_translated-base, sb_translated_e-base, sb_interpreted-base, sb_interpreted_e-base
 fn entry
   ret
 entry_e:
@@ -310,6 +313,109 @@ fn table                      # calls a list of imports: {function, 3 arguments,
   pop rbx
   ret
 table_e:
+fn clocks                     # reads its two counters and rdtsc in turn: none goes back, and each fits between the others
+  push rbx
+  push rsi
+  push rdi
+  sub rsp, 0x30
+  mov rbx, rcx
+  mov rsi, [rbx]
+  xor edi, edi                # the last reading, 10 MHz
+1: lea rcx, [rsp+0x28]
+  call qword ptr [rbx+0x270]
+  mov rax, [rsp+0x28]
+  cmp rax, rdi
+  jae 2f
+  lock inc qword ptr [rbx+0x180]
+2: mov rdi, rax
+  call qword ptr [rbx+0x278]
+  cmp rax, rdi
+  jae 3f
+  lock inc qword ptr [rbx+0x180]
+3: mov rdi, rax
+  rdtsc
+  shl rdx, 32
+  or rax, rdx
+  xor edx, edx
+  mov ecx, 300                # 3 GHz
+  div rcx
+  cmp rax, rdi
+  jae 4f
+  lock inc qword ptr [rbx+0x180]
+4: mov rdi, rax
+  dec rsi
+  jnz 1b
+  add rsp, 0x30
+  pop rdi
+  pop rsi
+  pop rbx
+  ret
+clocks_e:
+fn split                      # one function in two .pdata chunks that jump into the middle of each other, with a frame on the stack
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rcx
+  mov r8, [rcx]
+  xor eax, eax
+1: test r8b, 1
+  jnz split_odd
+  add rax, 3
+split_back:
+  dec r8
+  jnz 1b
+  mov [rbx+0x700], rax
+  add rsp, 0x20
+  pop rbx
+  ret
+split_e:
+fn split_cold
+  add rax, 1000000
+  jmp split_back
+split_odd:
+  add rax, 5
+  jmp split_back
+split_cold_e:
+.macro litmus mine, other, turn, theirs, saw, check  # store buffering: store one word, LOCK CMPXCHG (never equal) the other
+  mov r8, [rcx]
+  xor r9d, r9d
+1: inc r9
+  mov [rcx+\turn], r9
+2: pause
+  cmp [rcx+\theirs], r9
+  jb 2b
+  mov eax, 5
+  mov edx, 7
+  mov dword ptr [rcx+\mine], 1
+  lock cmpxchg [rcx+\other], edx
+  mov [rcx+\saw], eax
+  inc r9
+  mov [rcx+\turn], r9
+3: pause
+  cmp [rcx+\theirs], r9
+  jb 3b
+  .if \check
+  mov eax, [rcx+0x2200]
+  or eax, [rcx+0x2280]
+  jnz 4f
+  lock inc qword ptr [rcx+0x180]  # both saw 0: some store became visible after its thread's locked load
+4: mov dword ptr [rcx+\mine], 0
+  mov dword ptr [rcx+\other], 0
+  .endif
+  inc r9
+  mov [rcx+\turn], r9
+5: pause
+  cmp [rcx+\theirs], r9
+  jb 5b
+  dec r8
+  jnz 1b
+  ret
+.endm
+fn sb_translated
+  litmus 0x2000, 0x2080, 0x2100, 0x2180, 0x2200, 1
+sb_translated_e:
+fn sb_interpreted
+  litmus 0x2080, 0x2000, 0x2180, 0x2100, 0x2280, 0
+sb_interpreted_e:
 )";
 
 struct Image {
@@ -339,7 +445,7 @@ Image BuildImage(const std::filesystem::path& dir) {
     put(opt, uint16_t{0x20B}); put(opt + 24, kBase); put(opt + 32, 0x1000u); put(opt + 36, 0x200u);
     put(opt + 56, kData + kDataSize); put(opt + 60, 0x400u); put(opt + 68, uint16_t{3});
     put(opt + 72, uint64_t{0x100000}); put(opt + 80, uint64_t{0x1000}); put(opt + 108, 16u);
-    put(opt + 112 + 3 * 8, kPdata); put(opt + 116 + 3 * 8, uint32_t{kFns * 12});
+    put(opt + 112 + 3 * 8, kPdata); put(opt + 116 + 3 * 8, uint32_t{kListed * 12});
     auto sec = [&](int i, const char* n, uint32_t vsize, uint32_t va, uint32_t rsize, uint32_t roff, uint32_t ch) {
         const size_t s = opt + 240 + static_cast<size_t>(i) * 40;
         std::memcpy(f.data() + s, n, std::strlen(n));
@@ -353,9 +459,9 @@ Image BuildImage(const std::filesystem::path& dir) {
     for (int i = 0; i < kFns; ++i) {
         for (int j = 0; j < 2; ++j) {
             im.at[i][j] = kText + r32(raw + static_cast<size_t>(i) * 8 + static_cast<size_t>(j) * 4);
-            put(0x1400 + static_cast<size_t>(i) * 12 + static_cast<size_t>(j) * 4, im.at[i][j]);
+            if (i < kListed) put(0x1400 + static_cast<size_t>(i) * 12 + static_cast<size_t>(j) * 4, im.at[i][j]);
         }
-        put(0x1400 + static_cast<size_t>(i) * 12 + 8, kPdata + 0x1F0);
+        if (i < kListed) put(0x1400 + static_cast<size_t>(i) * 12 + 8, kPdata + 0x1F0);
     }
     f[0x1400 + 0x1F0] = 1; // UNWIND_INFO version 1, no codes
     put(opt + 16, im.at[Entry][0]);
@@ -382,7 +488,8 @@ struct Guest {
         ex.RegisterImport("ConcurrentTestScript", [this](X64CpuState&, X64HybridExecutor&) { script(*this); return true; });
         const char* const imports[] = {"ConcurrentTestScript", "EnterCriticalSection", "LeaveCriticalSection", "VirtualAlloc", "VirtualFree",
                                        "WaitForSingleObject", "SetEvent", "GetCurrentThreadId", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
-                                       "_Mtx_lock", "_Mtx_unlock", "AcquireSRWLockShared", "ReleaseSRWLockShared"};
+                                       "_Mtx_lock", "_Mtx_unlock", "AcquireSRWLockShared", "ReleaseSRWLockShared", "QueryPerformanceCounter",
+                                       "_Query_perf_counter"};
         for (size_t i = 0; i < std::size(imports); ++i) Set(0x200 + 8 * i, ex.AddImportTrampoline("kernel32.dll", imports[i]));
     }
     uint64_t Address(Fn f) const { return kBase + im.at[f][0]; }
@@ -470,6 +577,72 @@ void InlineLocks(const Image& im, const Config& c) {
     CHECK(g.Get(0x608) == kThreads * n && g.Get(0x610) == kThreads * n && g.Get(0x6C0) == kThreads * n);
     CHECK(g.Get(0x180) == 0 && g.Get(0x600) == 0 && g.Get(0x688) == 0xFFFFFFFFull);
     CHECK(g.ex.GetLockStats().late_wakes == 0);
+}
+
+// A jump between the chunks of a split function stays in its frame: no executor run waits for a return that is none.
+void SplitFunction(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const uint64_t n = 200000 / c.scale;
+    g.Set(0, n);
+    for (int i = 0; i < 3; ++i) { // the first call verifies the chunks
+        g.ex.CallGuest(g.Address(Split), {Guest::kShared});
+        CHECK(!g.ex.GuestCallFailed() && g.Get(0x700) == n / 2 * 8);
+    }
+    CHECK(g.ex.GetNativeStats().abandoned == 0 && g.ex.GetNativeStats().call_hooks < 10);
+}
+
+// A locked instruction is a full barrier even when it writes nothing: a store before it is visible before what it reads.
+void StoreBuffering(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    g.Set(0, c.mode == X64ThreadMode::Serial ? 20 : 20000 / c.scale / kSlow);
+    g.Run([](Guest& s) { s.Join({&s.Start(SbTranslated), &s.Start(SbInterpreted)}); });
+    CHECK(g.Get(0x180) == 0);
+}
+
+// An inline version belongs to the handler it was written for: not to one that replaces it for one DLL, nor to what a trampoline
+// means after Reset.
+void ReplacedImports(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    auto call = [&](uint64_t import) {
+        const uint64_t w[9] = {import, 'A'};
+        CHECK(g.ex.WriteMem(Guest::kShared + 0x2000, w, sizeof w));
+        g.Set(0, Guest::kShared + 0x2000);
+        g.Set(8, 1);
+        g.ex.CallGuest(g.Address(Table), {Guest::kShared});
+        CHECK(!g.ex.GuestCallFailed());
+        return static_cast<uint32_t>(g.Get(0x2000 + 48));
+    };
+    auto answer = [](uint64_t v) { return [v](X64CpuState& cpu, X64HybridExecutor&) { cpu.gpr[X64CpuState::RAX] = v; return true; }; };
+    const uint64_t lower = g.ex.AddImportTrampoline("ucrtbase.dll", "tolower");
+    for (int i = 0; i < 3; ++i) CHECK(call(lower) == 'a');
+    g.ex.RegisterImport("ucrtbase.dll!tolower", answer(1234));
+    for (int i = 0; i < 3; ++i) CHECK(call(lower) == 1234);
+
+    macky::Pe64Image pe;
+    CHECK(pe.LoadFromBytes(im.pe) && g.ex.LoadPe(pe)); // Reset: the trampolines start again
+    std::string err;
+    if (!c.module.empty()) CHECK(g.ex.LoadNativeModule(c.module, err));
+    g.ex.RegisterImport("TestOther", answer(99));
+    uint64_t other = 0;
+    for (int i = 0; other != lower; ++i) {
+        CHECK(i < 1000);
+        other = g.ex.AddImportTrampoline("test.dll", i ? "TestOther" + std::to_string(i) : "TestOther");
+        if (other != lower) g.ex.RegisterImport("TestOther" + std::to_string(i + 1), answer(99));
+    }
+    for (int i = 0; i < 3; ++i) CHECK(call(other) == 99);
+}
+
+// QueryPerformanceCounter, _Query_perf_counter and rdtsc are one clock, whether each is read inline, by its shim or by the interpreter.
+void OneClock(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    g.Set(0, 20000 / c.scale / kSlow);
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (int i = 0; i < 4; ++i) ts.push_back(&s.Start(Clocks));
+        for (int i = 0; i < 20; ++i) { s.ex.AdvanceVirtualClock(50); s.Pause(100); }
+        s.Join(ts);
+    });
+    CHECK(g.Get(0x180) == 0);
 }
 
 // Every import with an inline version gives what its shim gives.
@@ -694,6 +867,30 @@ void Deadlock(const Image& im, const Config& c) {
     CHECK(r.reason == X64StopReason::Deadlock || (r.reason == X64StopReason::Returned && g.Get(0x1500) == 1));
 }
 
+// A thread fails and, before the main thread has woken up, the last one that ran begins to wait for ever: the failure is reported.
+void FirstStop(const Image& im, const Config& c) {
+    for (int i = 0; i < 10; ++i) {
+        Guest g(im, c.module, c.mode);
+        X64Thread* broken = nullptr;
+        g.ex.RegisterImport("ConcurrentTestLast", [&](X64CpuState&, X64HybridExecutor& ex) {
+            if (broken && broken->state == X64Thread::State::Halted) ex.BlockCurrentThread([] { return false; }, true, 0, "test: last one");
+            return true;
+        });
+        g.Set(0x238, g.ex.AddImportTrampoline("test.dll", "ConcurrentTestLast"));
+        const uint64_t missing = g.ex.AddImportTrampoline("test.dll", "ConcurrentTestMissing");
+        g.script = [&](Guest& s) {
+            s.Start(Ticker);
+            CHECK(s.ex.CreateGuestThread(missing, 0, {}));
+            broken = const_cast<X64Thread*>(s.ex.Threads().back());
+            s.ex.BlockCurrentThread([] { return false; }, true, 0, "test: for ever");
+        };
+        g.ex.Cpu().gpr[X64CpuState::RCX] = Guest::kShared;
+        const auto r = g.ex.Run(g.Address(HostMain), 0);
+        if (r.error.find("ConcurrentTestMissing") == std::string::npos) std::fprintf(stderr, "[%s] try %d: %s\n", c.name, i, r.error.c_str());
+        CHECK(r.reason != X64StopReason::Deadlock && r.error.find("ConcurrentTestMissing") != std::string::npos);
+    }
+}
+
 // Four threads of translated code take the time of about one.
 double Parallelism(const Image& im, const Config& c) {
     Guest g(im, c.module, c.mode);
@@ -728,11 +925,14 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"inline locks", InlineLocks}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
-        {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}};
+        {"counters", Counters}, {"crowd", Crowd}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
+        {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
+    const char* const only = std::getenv("ONLY"); // one test by name
     for (int r = 0; r < rounds; ++r)
         for (const Config& c : configs)
             for (const auto& t : tests) {
+                if (only && std::strcmp(only, t.name)) continue;
                 if (std::getenv("VERBOSE")) std::fprintf(stderr, "round %d [%s] %s\n", r, c.name, t.name);
                 t.run(im, c);
             }
