@@ -362,6 +362,22 @@ struct Roots {
     std::set<uint64_t> relocs;          // ... from DIR64 relocation targets (use_relocs)
     std::set<uint64_t> calls;           // ... from call rel32 targets (follow_calls)
     std::set<uint64_t> leas;            // ... from RIP-relative lea targets (follow_lea_targets)
+    // Places inside a root that another one jumps to. The compiler splits a function into several .pdata chunks, and each is
+    // translated as a function of its own: such a jump stays in the same guest frame, so it is not a tail call.
+    std::map<uint64_t, std::set<uint64_t>> entered;
+
+    // The root that holds va past its start; 0 if none is known to.
+    uint64_t Holder(uint64_t va) const {
+        auto it = range.upper_bound(va);
+        if (it == range.begin()) return 0;
+        --it;
+        return it->first != va && it->second && va < it->second ? it->first : 0;
+    }
+    uint64_t EnteredHolder(uint64_t va) const { // only once `entered` has it: then its holder has a label there
+        const uint64_t h = Holder(va);
+        const auto it = h ? entered.find(h) : entered.end();
+        return it != entered.end() && it->second.count(va) ? h : 0;
+    }
 
     uint64_t EndOf(uint64_t entry) const {
         auto it = range.find(entry);
@@ -380,7 +396,8 @@ struct FnCode {
     std::set<uint64_t> back_targets;   // targets of backward branches (resume after a budget exit)
     std::set<uint64_t> resume;         // registered entries
     std::vector<uint64_t> calls;       // call rel32 targets
-    std::map<uint64_t, std::set<uint64_t>> switches; // indirect jump -> its case targets inside this function
+    std::map<uint64_t, std::set<uint64_t>> switches; // indirect jump -> its case targets (also those in other chunks)
+    std::set<uint64_t> out;            // jump and case targets outside this function
     std::vector<uint64_t> lea_targets; // `lea reg, [rip+x]` into code outside this function (function pointers)
     bool ok = false;
 };
@@ -454,6 +471,13 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
     std::vector<uint64_t> work{entry};
     f.leaders.insert(entry);
     f.resume.insert(entry);
+    if (const auto in = roots.entered.find(entry); in != roots.entered.end()) {
+        for (uint64_t t : in->second) {
+            f.leaders.insert(t);
+            f.resume.insert(t);
+            work.push_back(t);
+        }
+    }
     while (!work.empty()) {
         uint64_t a = work.back();
         work.pop_back();
@@ -489,7 +513,7 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
                         f.leaders.insert(t);
                         work.push_back(t);
                         if (t <= a) { f.back_targets.insert(t); f.resume.insert(t); }
-                    }
+                    } else f.out.insert(t);
                     f.leaders.insert(d.Next());
                     break;
                 case Flow::Jmp:
@@ -497,7 +521,7 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
                         f.leaders.insert(t);
                         work.push_back(t);
                         if (t <= a) { f.back_targets.insert(t); f.resume.insert(t); }
-                    }
+                    } else f.out.insert(t);
                     stop = true;
                     break;
                 case Flow::Call:
@@ -512,8 +536,11 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
                 case Flow::JmpInd:
                     if (switches) {
                         for (uint64_t c : SwitchTargets(img, f, a)) {
-                            if (!in_fn(c)) continue; // a case in another part of a split function: through the executor
                             f.switches[a].insert(c);
+                            if (!in_fn(c)) { // a case in another chunk of a split function
+                                f.out.insert(c);
+                                continue;
+                            }
                             f.leaders.insert(c);
                             work.push_back(c);
                         }
@@ -530,6 +557,7 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
             const uint64_t n = d.Next();
             if (!in_fn(n) || n == entry) {
                 f.insns[a].fall_tail = true;
+                f.out.insert(n);
                 break;
             }
             a = n;
@@ -589,6 +617,7 @@ const char* kCond[16] = {"of", "!of", "cf", "!cf", "zf", "!zf", "(cf||zf)", "!(c
 
 struct Ctx {
     const Image& img;
+    const Roots& roots;
     const std::unordered_map<uint64_t, uint32_t>& fn_index;
     X64LiftStats& st;
     std::set<uint64_t>& callees; // referenced F_ functions (declarations)
@@ -804,15 +833,29 @@ private:
         }
         Tail(t, from, pend_ + 1);
     }
+    // Goes on at t in the translated function that starts there or, for a place another chunk of the same guest function jumps to
+    // (inside = true), holds it. A tail call whatever clang thinks: two chunks may jump to each other in a loop. Empty: no such function.
+    std::string Into(uint64_t t, bool& inside) {
+        auto it = c_.fn_index.find(t);
+        inside = false;
+        if (it == c_.fn_index.end()) {
+            if (const uint64_t h = c_.roots.EnteredHolder(t)) it = c_.fn_index.find(h);
+            if (it == c_.fn_index.end()) return {};
+            inside = true;
+        }
+        c_.callees.insert(it->first);
+        return "    if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { MX_SPILL(); s.rip = " + Hex(t) + "; __attribute__((musttail)) return F_" +
+               HexName(it->first) + "(sp); }\n";
+    }
     // Leaves the function for t, with `count` instructions still to add to s.icount.
     void Tail(uint64_t t, uint64_t from, uint32_t count) {
         o_ += "  {\n    s.icount += " + std::to_string(count) + "; ic_ = 0;\n";
         last_ic_ = -1;
-        auto it = c_.fn_index.find(t);
-        if (it != c_.fn_index.end()) {
-            c_.callees.insert(t);
-            o_ += "    if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { MX_SPILL(); s.rip = " + Hex(t) + "; return F_" + HexName(t) +
-                  "(&s); }\n";
+        bool inside = false;
+        o_ += Into(t, inside);
+        if (inside) { // not verified yet: the executor does that, in the frame of whoever called this function
+            o_ += "    MX_X(" + Hex(t) + ", kX64Exit)\n  }\n";
+            return;
         }
         o_ += "    uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(" + Hex(t) + ", kX64Exit)\n"
               "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(from) + "; int st_ = s.call(&s, " + Hex(t) + ", ra_, r4 + 8); if (st_) return st_; return kX64Ret;\n  }\n";
@@ -910,11 +953,19 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             // A switch goes to its case in this function; any other target, the executor runs it until this frame returns.
             std::string cases;
             if (const auto sw = f_.switches.find(d.va); sw != f_.switches.end()) {
-                for (uint64_t c : sw->second)
+                for (uint64_t c : sw->second) {
+                    bool inside = false;
                     if (f_.insns.count(c) && f_.leaders.count(c)) cases += " case " + Hex(c) + ": goto L_" + HexName(c) + ";";
+                    else if (const std::string into = Into(c, inside); !into.empty()) cases += " case " + Hex(c) + ":\n" + into + "    ic_ = 0; MX_X(t_, kX64Exit)\n";
+                }
                 if (!cases.empty()) cases = " switch (t_) {" + cases + " default: break; }";
             }
             const std::string t_ = d.Mem() ? "uint8_t* pt_ = " + P(8, false) + "; uint64_t t_ = mx_ld64(pt_);" : "uint64_t t_ = " + Rd(d.rm, 64) + ";";
+            // A place in this function that SwitchTargets did not foresee is no tail call: [rsp] is not a return address, and an
+            // executor run waiting for it would leave every native frame below. The entry switch takes it, or leaves for the interpreter.
+            if (f_.end > f_.entry && f_.end != ~0ull)
+                cases += " if (t_ - " + Hex(f_.entry) + " < " + Hex(f_.end - f_.entry) + ") { MX_SPILL(); s.rip = t_; __attribute__((musttail)) return F_" +
+                         HexName(f_.entry) + "(sp); }";
             o_ += "  { " + t_ + " s.icount += " + std::to_string(pend_ + 1) + ";" + cases + " ic_ = 0; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
                   "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
             return;
@@ -2456,18 +2507,47 @@ X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions
         if (opt.max_functions && all.size() > opt.max_functions) all.resize(opt.max_functions);
         st.roots = static_cast<uint32_t>(all.size());
         std::vector<uint8_t> okv(all.size(), 0), big(all.size(), 0);
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> pool;
-        for (unsigned t = 0; t < nthreads; ++t) {
-            pool.emplace_back([&]() {
-                FnCode f;
-                for (size_t i; (i = next.fetch_add(1)) < all.size();) {
-                    if (DecodeFunction(img, roots, all[i], opt.max_instructions_per_function, f)) okv[i] = 1;
-                    else if (f.insns.size() > opt.max_instructions_per_function) big[i] = 1;
+        std::vector<std::set<uint64_t>> outs(all.size());
+        std::vector<size_t> todo(all.size());
+        for (size_t i = 0; i < todo.size(); ++i) todo[i] = i;
+        std::set<uint64_t> closed; // holders that do not decode from the places others jump to
+        while (!todo.empty()) {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < nthreads; ++t) {
+                pool.emplace_back([&]() {
+                    FnCode f;
+                    for (size_t k; (k = next.fetch_add(1)) < todo.size();) {
+                        const size_t i = todo[k];
+                        okv[i] = DecodeFunction(img, roots, all[i], opt.max_instructions_per_function, f) ? 1 : 0;
+                        big[i] = !okv[i] && f.insns.size() > opt.max_instructions_per_function ? 1 : 0;
+                        outs[i] = okv[i] ? std::move(f.out) : std::set<uint64_t>{};
+                    }
+                });
+            }
+            for (auto& t : pool) t.join();
+            // Entries into the middle of other chunks. A chunk entered in a new place may hold more code, with more such jumps.
+            std::set<uint64_t> again;
+            for (size_t i : todo) {
+                if (!okv[i] && roots.entered.erase(all[i])) { // as it was before
+                    closed.insert(all[i]);
+                    again.insert(all[i]);
                 }
-            });
+            }
+            for (size_t i : todo) {
+                for (uint64_t t : outs[i]) {
+                    if (roots.range.count(t) || !img.IsCode(t)) continue;
+                    const uint64_t h = roots.Holder(t);
+                    if (h && !closed.count(h) && roots.entered[h].insert(t).second) again.insert(h);
+                }
+            }
+            todo.clear();
+            for (uint64_t h : again) {
+                const auto at = std::lower_bound(all.begin(), all.end(), h);
+                if (at != all.end() && *at == h) todo.push_back(static_cast<size_t>(at - all.begin()));
+            }
         }
-        for (auto& t : pool) t.join();
+        for (const auto& [h, in] : roots.entered) st.inner_entries += static_cast<uint32_t>(in.size());
         for (size_t i = 0; i < all.size(); ++i) {
             if (okv[i]) fns.push_back(all[i]);
             else if (big[i]) ++st.too_big;
@@ -2501,7 +2581,7 @@ X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions
             for (size_t ci; (ci = next.fetch_add(1)) < nchunks;) {
                 std::string body;
                 std::set<uint64_t> callees;
-                Ctx ctx{img, fn_index, part[ci], callees};
+                Ctx ctx{img, roots, fn_index, part[ci], callees};
                 std::vector<std::pair<uint64_t, uint64_t>> ranges;
                 for (size_t k = ci * per; k < std::min(fns.size(), (ci + 1) * per); ++k) {
                     DecodeFunction(img, roots, fns[k], opt.max_instructions_per_function, f);
@@ -2702,7 +2782,7 @@ std::string X64Lifter::Explain(const Pe64Image& pe, const X64LiftOptions& opt, c
             X64LiftStats fs;
             std::set<uint64_t> callees;
             const std::unordered_map<uint64_t, uint32_t> no_index;
-            Ctx ctx{img, no_index, fs, callees};
+            Ctx ctx{img, roots, no_index, fs, callees};
             std::string body;
             FnEmitter(ctx, f, body).Emit();
             uint64_t end = r;

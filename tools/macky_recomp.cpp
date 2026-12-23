@@ -317,7 +317,7 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
               << "  relocations: " << st.reloc_targets << " DIR64 targets in code, " << st.roots_from_relocs << " new roots, "
               << st.relocs_inside_pdata << " inside .pdata functions, " << st.relocs_not_code << " not code\n"
               << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
-              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
+              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.inner_entries << " jumped into by other chunks, " << st.too_big << " too big, " << st.empty
               << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
               << "  instructions " << st.instructions << ": native " << st.native << " (" << pct(st.native, st.instructions)
               << "), step hook " << st.stepped << " (" << pct(st.stepped, st.instructions) << "), exits " << st.exits << "\n"
