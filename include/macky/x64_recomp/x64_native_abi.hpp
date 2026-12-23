@@ -16,6 +16,7 @@
     typedef uint8_t* (*X64TranslateFn)(X64State* s, uint64_t va, uint64_t size, int write);           \
     typedef int (*X64StepFn)(X64State* s, uint64_t next_rip);                                         \
     typedef int (*X64CallFn)(X64State* s, uint64_t target, uint64_t return_rip, uint64_t frame_rsp);  \
+    typedef uint64_t (*X64TscFn)(X64State* s, uint64_t ran); /* rdtsc, `ran` instructions after the last hook */ \
     typedef int (*X64NativeFn)(X64State* s);                                                          \
     struct X64State {                                                                                 \
         uint64_t gpr[16];                                                                             \
@@ -34,6 +35,7 @@
         X64TranslateFn translate;                                                                     \
         X64StepFn step;                                                                               \
         X64CallFn call;                                                                               \
+        X64TscFn tsc;                                                                                 \
         void* host;                                                                                   \
     };                                                                                                \
     struct X64ModuleEntry {                                                                           \

@@ -79,6 +79,7 @@ struct Form {
     int shop = 0, cnt = -1;
     bool bt_mem_reg = false, cmpxchg = false;
     int fp = 0; // 32 / 64: vector lanes get special float / double values (zeros, infinities, NaNs, denormals)
+    bool sweep = false; // rcp / rsqrt: every vector lane takes the next step of their table instead
 };
 
 uint64_t rng = 0x9E3779B97F4A7C15ull;
@@ -261,6 +262,15 @@ std::vector<Form> Forms() {
         }
         for (int m : {0, MEM}) {
             bool rex = false;
+            for (uint8_t op : {uint8_t(0xA4), uint8_t(0xAC)}) {
+                const std::string n = op == 0xA4 ? "shld " : "shrd ";
+                for (int c : {0, 1, 2, w - 1, w}) {
+                    auto b = Enc(w, {0x0F, op}, 9, m, false, &rex); b.push_back(static_cast<uint8_t>(c));
+                    add(n + RegName(m, w, false) + ",r9," + std::to_string(c), b, K::Shd, w, m, 9, rex)->cnt = c;
+                }
+                auto b = Enc(w, {0x0F, static_cast<uint8_t>(op + 1)}, 9, m, false, &rex);
+                add(n + RegName(m, w, false) + ",r9,cl", b, K::Shd, w, m, 9, rex)->cnt = -1;
+            }
             auto e = Enc(w, {0x0F, 0xA4}, 2, m, false, &rex); e.push_back(7);
             Form* x = add("shld " + RegName(m, w, false) + ",dx,7", e, K::Shd, w, m, 2, rex);
             x->cnt = 7;
@@ -414,6 +424,23 @@ std::vector<Form> Forms() {
             fo.push_back({0xF2, {0x0F, 0xC2}, "cmpsd", 64, p});
         }
         for (int im : {0x00, 0x10, 0x1D, 0x62, 0xA8, 0xFF}) fo.push_back({0x66, {0x0F, 0x3A, 0x21}, "insertps", 0, im});
+        for (const Fo& o : std::vector<Fo>{
+                 {0, {0x0F, 0x52}, "rsqrtps", 32, -1}, {0xF3, {0x0F, 0x52}, "rsqrtss", 32, -1}, {0, {0x0F, 0x53}, "rcpps", 32, -1},
+                 {0xF3, {0x0F, 0x53}, "rcpss", 32, -1}, {0x66, {0x0F, 0xE6}, "cvttpd2dq", 64, -1}, {0x66, {0x0F, 0x38, 0x2B}, "packusdw", 0, -1},
+                 {0x66, {0x0F, 0xD8}, "psubusb", 0, -1}, {0x66, {0x0F, 0xD9}, "psubusw", 0, -1}, {0x66, {0x0F, 0xDC}, "paddusb", 0, -1},
+                 {0x66, {0x0F, 0xDD}, "paddusw", 0, -1}, {0x66, {0x0F, 0xE8}, "psubsb", 0, -1}, {0x66, {0x0F, 0xE9}, "psubsw", 0, -1},
+                 {0x66, {0x0F, 0xEC}, "paddsb", 0, -1}, {0x66, {0x0F, 0xED}, "paddsw", 0, -1}})
+            fo.push_back(o);
+        for (int im : {0x7F, 0x71, 0xF1, 0xFF, 0x00, 0x5A, 0x31, 0xC6}) {
+            fo.push_back({0x66, {0x0F, 0x3A, 0x40}, "dpps", 32, im});
+            fo.push_back({0x66, {0x0F, 0x3A, 0x41}, "dppd", 64, im});
+        }
+        for (int im : {0, 1, 2, 3, 4, 9}) { // 4: MXCSR.RC; 8: no inexact exception
+            fo.push_back({0x66, {0x0F, 0x3A, 0x08}, "roundps", 32, im});
+            fo.push_back({0x66, {0x0F, 0x3A, 0x09}, "roundpd", 64, im});
+            fo.push_back({0x66, {0x0F, 0x3A, 0x0A}, "roundss", 32, im});
+            fo.push_back({0x66, {0x0F, 0x3A, 0x0B}, "roundsd", 64, im});
+        }
         for (const Fo& o : fo)
             for (auto [r, m] : xp)
                 add(pf(o.pfx) + o.n + " " + xn(r) + "," + xn(m) + (o.imm >= 0 ? "," + std::to_string(o.imm) : ""), enc(o.pfx, o.op, r, m, false, o.imm),
@@ -429,6 +456,28 @@ std::vector<Form> Forms() {
                 for (auto [g, m] : std::vector<std::pair<int, int>>{{1, 0}, {12, 14}, {0, MEM}})
                     add(std::string(pfx == 0xF3 ? "cvttss2si " : "cvttsd2si ") + RegName(g, w ? 64 : 32, false) + "," + xn(m), enc(pfx, {0x0F, 0x2C}, g, m, w, -1),
                         K::Keep, 128, m, g, false)->fp = pfx == 0xF3 ? 32 : 64;
+        for (int pfx : {0, 0x66})
+            for (auto [g, m] : std::vector<std::pair<int, int>>{{1, 0}, {12, 14}, {0, 9}})
+                add(pf(pfx) + "movmskp " + RegName(g, 32, false) + "," + xn(m), enc(pfx, {0x0F, 0x50}, g, m, false, -1), K::Keep, 128, m, g, false);
+        for (int im : {0, 1, 2, 3, 7, 13}) { // lanes: extract to and insert from a general register or memory
+            const std::string i = "," + std::to_string(im);
+            for (auto [x, g] : std::vector<std::pair<int, int>>{{0, 1}, {9, 12}, {14, MEM}}) {
+                const std::string gn = g == MEM ? "[m]" : kN64[g];
+                const struct { uint8_t op; bool w; const char* n; } ex[] = {{0x14, false, "b"}, {0x15, false, "w"}, {0x16, false, "d"}, {0x16, true, "q"}, {0x17, false, "ps"}};
+                for (const auto& o : ex)
+                    add(std::string(o.op == 0x17 ? "extract" : "pextr") + o.n + " " + gn + "," + xn(x) + i, enc(0x66, {0x0F, 0x3A, o.op}, x, g, o.w, im), K::Keep, 128, g, x, false);
+                add("pinsrb " + xn(x) + "," + gn + i, enc(0x66, {0x0F, 0x3A, 0x20}, x, g, false, im), K::Keep, 128, g, x, false);
+                add("pinsrd " + xn(x) + "," + gn + i, enc(0x66, {0x0F, 0x3A, 0x22}, x, g, false, im), K::Keep, 128, g, x, false);
+                add("pinsrq " + xn(x) + "," + gn + i, enc(0x66, {0x0F, 0x3A, 0x22}, x, g, true, im), K::Keep, 128, g, x, false);
+                add("pinsrw " + xn(x) + "," + gn + i, enc(0x66, {0x0F, 0xC4}, x, g, false, im), K::Keep, 128, g, x, false);
+                if (g != MEM) add("pextrw(c5) " + gn + "," + xn(x) + i, enc(0x66, {0x0F, 0xC5}, g, x, false, im), K::Keep, 128, x, g, false);
+            }
+        }
+        for (int x : {0, 9}) {
+            add("movntps [m]," + xn(x), enc(0, {0x0F, 0x2B}, x, MEM, false, -1), K::Keep, 128, MEM, x, false);
+            add("movntpd [m]," + xn(x), enc(0x66, {0x0F, 0x2B}, x, MEM, false, -1), K::Keep, 128, MEM, x, false);
+            add("movntdq [m]," + xn(x), enc(0x66, {0x0F, 0xE7}, x, MEM, false, -1), K::Keep, 128, MEM, x, false);
+        }
         add("pause", {0xF3, 0x90}, K::Keep, 64, -1, -1, false);
         const std::vector<Op> st = {{0x66, {0x0F, 0x7F}, "movdqa"}, {0xF3, {0x0F, 0x7F}, "movdqu"}, {0, {0x0F, 0x29}, "movaps"},
                                     {0, {0x0F, 0x11}, "movups"}, {0xF3, {0x0F, 0x11}, "movss"}, {0xF2, {0x0F, 0x11}, "movsd"},
@@ -729,6 +778,50 @@ std::vector<Form> Forms() {
             {2, 1, 0xE6, "vcvtdq2pd", 0, -1, false, true}, {1, 2, 0x39, "vpminsd", 0, -1, false, false}, {1, 2, 0x3D, "vpmaxsd", 0, -1, false, false},
             {1, 2, 0x40, "vpmulld", 0, -1, false, false}, {1, 2, 0x18, "vbroadcastss", 0, -1, true, true},
         };
+        for (const Vo& o : std::vector<Vo>{
+                 {0, 1, 0x52, "vrsqrtps", 32, -1, true, true}, {2, 1, 0x52, "vrsqrtss", 32, -1, false, false}, {0, 1, 0x53, "vrcpps", 32, -1, true, true},
+                 {2, 1, 0x53, "vrcpss", 32, -1, false, false}, {1, 1, 0xE6, "vcvttpd2dq", 64, -1, true, true}, {1, 2, 0x2B, "vpackusdw", 0, -1, false, false},
+                 {1, 1, 0xDC, "vpaddusb", 0, -1, false, false}, {1, 1, 0xDD, "vpaddusw", 0, -1, false, false}, {1, 1, 0xD9, "vpsubusw", 0, -1, false, false},
+                 {1, 1, 0xE9, "vpsubsw", 0, -1, false, false}, {1, 1, 0xED, "vpaddsw", 0, -1, false, false}})
+            vo.push_back(o);
+        for (int im : {0x7F, 0x71, 0xF1, 0xFF, 0x00, 0x5A, 0xC6}) {
+            vo.push_back({1, 3, 0x40, "vdpps", 32, im, true, false});
+            vo.push_back({1, 3, 0x41, "vdppd", 64, im, false, false});
+        }
+        for (int im : {0, 1, 2, 3, 4, 9}) {
+            vo.push_back({1, 3, 0x08, "vroundps", 32, im, true, true});
+            vo.push_back({1, 3, 0x09, "vroundpd", 64, im, true, true});
+            vo.push_back({1, 3, 0x0A, "vroundss", 32, im, false, false});
+            vo.push_back({1, 3, 0x0B, "vroundsd", 64, im, false, false});
+        }
+        for (int pp : {0, 1})
+            for (bool l : {false, true})
+                for (auto [g, m] : std::vector<std::pair<int, int>>{{1, 0}, {12, 14}, {0, 9}})
+                    add(std::string("vmovmskp") + (pp ? "d " : "s ") + RegName(g, 32, false) + "," + xn(m, l), venc(pp, 1, 0x50, g, 15, m, l, false, -1), K::Keep, 128, m, g, false);
+        for (int im : {0, 1, 2, 3, 7, 13}) {
+            const std::string i = "," + std::to_string(im);
+            for (auto [x, g] : std::vector<std::pair<int, int>>{{0, 1}, {9, 12}, {14, MEM}}) {
+                const std::string gn = g == MEM ? "[m]" : kN64[g];
+                const struct { uint8_t op; bool w; const char* n; } ex[] = {{0x14, false, "b"}, {0x15, false, "w"}, {0x16, false, "d"}, {0x16, true, "q"}, {0x17, false, "ps"}};
+                for (const auto& o : ex)
+                    add(std::string(o.op == 0x17 ? "vextract" : "vpextr") + o.n + " " + gn + "," + xn(x, false) + i, venc(1, 3, o.op, x, 15, g, false, o.w, im), K::Keep, 128, g, x, false);
+                const struct { int map; uint8_t op; bool w; const char* n; } in[] = {{3, 0x20, false, "b"}, {1, 0xC4, false, "w"}, {3, 0x22, false, "d"}, {3, 0x22, true, "q"}};
+                for (const auto& o : in)
+                    add(std::string("vpinsr") + o.n + " " + xn(x, false) + ",xmm1," + gn + i, venc(1, o.map, o.op, x, 1, g, false, o.w, im), K::Keep, 128, g, x, false);
+                if (g != MEM) add("vpextrw(c5) " + gn + "," + xn(x, false) + i, venc(1, 1, 0xC5, g, 15, x, false, false, im), K::Keep, 128, x, g, false);
+            }
+        }
+        for (int x : {0, 9}) { // 128 bits only: 32 bytes need a 32-byte aligned [m]
+            add("vmovntps [m]," + xn(x, false), venc(0, 1, 0x2B, x, 15, MEM, false, false, -1), K::Keep, 128, MEM, x, false);
+            add("vmovntpd [m]," + xn(x, false), venc(1, 1, 0x2B, x, 15, MEM, false, false, -1), K::Keep, 128, MEM, x, false);
+            add("vmovntdq [m]," + xn(x, false), venc(1, 1, 0xE7, x, 15, MEM, false, false, -1), K::Keep, 128, MEM, x, false);
+            add("vbroadcastsd " + xn(x, true) + ",[m]", venc(1, 2, 0x19, x, 15, MEM, true, false, -1), K::Keep, 128, MEM, x, false);
+            add("vbroadcastf128 " + xn(x, true) + ",[m]", venc(1, 2, 0x1A, x, 15, MEM, true, false, -1), K::Keep, 128, MEM, x, false);
+        }
+        // The whole table of rcpps and rsqrtps (4,096 inputs each), 8 lanes per state.
+        for (uint8_t op : {uint8_t(0x53), uint8_t(0x52)})
+            for (int k = 0; k < 12; ++k)
+                add(std::string(op == 0x52 ? "vrsqrtps" : "vrcpps") + " ymm0,ymm1 table " + std::to_string(k), venc(0, 1, op, 0, 15, 1, true, false, -1), K::Keep, 128, 1, 0, false)->sweep = true;
         for (int p = 0; p < 16; ++p) {
             vo.push_back({0, 1, 0xC2, "vcmpps", 32, p, true, false});
             vo.push_back({1, 1, 0xC2, "vcmppd", 64, p, true, false});
@@ -807,6 +900,15 @@ St MakeState(const Form& f) {
         };
         fill(s.x, 4 * kNX);
         fill(s.m, 4);
+    }
+    if (f.sweep) { // exponents 126 and 127, 2,048 steps of 12 bits each, any bits below a step
+        static uint32_t at = 0;
+        for (int i = 0; i < 4 * kNX; ++i) {
+            auto lane = [&](uint32_t h) { return uint64_t{0x3F000000u + (((at + h) % 4096) << 12) + (static_cast<uint32_t>(Rand()) & 0xFFF)}; };
+            const uint32_t h = static_cast<uint32_t>(i % 4) * 2;
+            s.x[i] = lane(h) | lane(h + 1) << 32;
+        }
+        at += 8;
     }
     s.fl = Rand() & ALL;
     if (f.k == K::Div || f.k == K::IDiv) {

@@ -565,7 +565,8 @@ public:
     // time). Under kWallSync a lead past the wall is held back right away (rule 3), so a guest that
     // waits must use IdleUntil or BlockCurrentThread instead, which wait on the host.
     void AdvanceVirtualClock(uint64_t micros) {
-        clock_bump_ += micros;
+        if (concurrent_) __atomic_fetch_add(&clock_bump_, micros, __ATOMIC_RELAXED); // RealNanos() reads it without the lock
+        else clock_bump_ += micros;
         if (WallSync()) HoldLeadToWall(WallVirtualMicros());
         RefreshSharedData();
     }
@@ -580,7 +581,16 @@ public:
         if (concurrent_) return std::max(RealNanos() / 1000, last_clock_us_);
         return std::max(StepsExecuted() / steps_per_us_ + clock_bump_, last_clock_us_);
     }
-    uint64_t RealNanos() const { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - real_anchor_ns_ + clock_bump_ * 1000; }
+    // RDTSC: an invariant 3.0 GHz counter on that clock, `ran` instructions after the last one StepsExecuted() counts.
+    uint64_t Tsc(uint64_t ran) const {
+        if (concurrent_) return RealNanos() * 3;
+        const uint64_t steps = StepsExecuted() + ran;
+        return std::max(steps / steps_per_us_ + clock_bump_, last_clock_us_) * 3000 + (steps % steps_per_us_) * 3000 / steps_per_us_;
+    }
+    uint64_t RealNanos() const { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - real_anchor_ns_ + __atomic_load_n(&clock_bump_, __ATOMIC_RELAXED) * 1000; }
+    // QueryPerformanceCounter and its relatives: 10 MHz on the same clock. Concurrent guest threads read it without the lock, so
+    // it never goes back, but two reads within 100 ns may agree, as on Windows. Otherwise it is VirtualMicros(), which moves on.
+    uint64_t ClockTicks() { return concurrent_ ? RealNanos() / 100 : VirtualMicros() * 10; }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock

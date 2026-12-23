@@ -844,6 +844,22 @@ template <class T> T FpSqrt(T v) {
     return std::sqrt(v);
 }
 
+// RSQRTPS / RCPPS (and SS): the table of Intel's processors, which Rosetta reproduces, in closed form (every step of it checked
+// by tools/x64_certify.cpp). The source mantissa is cut to 10 bits (rsqrt) or 11 (rcp), the result is the one of the middle of
+// that step, rounded to 12 bits. A denormal source counts as a zero and a denormal result becomes one.
+float FpApprox(bool rsqrt, float v) {
+    const uint32_t x = ToBits(v), ax = x & 0x7FFFFFFFu, sign = x & 0x80000000u;
+    if (ax > 0x7F800000u) return Quiet(v);
+    if (ax < 0x00800000u) return FromBits<float>(sign | 0x7F800000u);
+    if (rsqrt && sign) return FromBits<float>(FpBits<float>::kIndef);
+    if (ax == 0x7F800000u) return FromBits<float>(sign);
+    const float mid = FromBits<float>(rsqrt ? (x & ~0x1FFFu) | 0x1000u : (x & ~0xFFFu) | 0x800u);
+    const float q = 1.0f / (rsqrt ? std::sqrt(mid) : mid);
+    // One step of rcp (mantissa 0x7C0000) lies just below half a unit and the float quotient just on it: cut it instead.
+    const uint32_t r = (ToBits(q) - (!rsqrt && std::fma(-q, mid, 1.0f) < 0 ? 1 : 0) + 0x400u) & ~0x7FFu;
+    return FromBits<float>(r & 0x7F800000u ? r : sign);
+}
+
 // Rounding by MXCSR.RC (0 nearest-even, 1 down, 2 up, 3 toward zero).
 template <class T> T RoundRc(T v, int rc) {
     switch (rc & 3) {
@@ -1139,10 +1155,7 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
             }
             case 0x52: case 0x53: { // RSQRTPS / VRSQRTPS / RSQRTSS / VRSQRTSS (0x52), RCPPS / VRCPPS / RCPSS / VRCPSS (0x53)
                 if (pp != 0 && pp != 2) Unsupported();
-                auto eval = [op](float y) -> float {
-                    const float res = op == 0x52 ? (1.0f / FpSqrt(y)) : (1.0f / y);
-                    return std::isnan(res) ? std::numeric_limits<float>::quiet_NaN() : res;
-                };
+                auto eval = [op](float y) -> float { return FpApprox(op == 0x52, y); };
                 if (pp == 0) {
                     load2(w);
                     for (int i = 0; i < w / 4; ++i) LaneSet<float>(r, i, eval(LaneGet<float>(b, i)));
@@ -1937,8 +1950,7 @@ void X64HybridExecutor::Interp::TwoByte() {
             }
             Unsupported();
         case 0x31: { // RDTSC: 3.0 GHz invariant TSC locked 1:1 to VirtualNow() (no QPC/TSC drift across waits)
-            const uint64_t spu = ex_.StepsPerMicrosecond();
-            uint64_t t = ex_.concurrent_ ? ex_.RealNanos() * 3 : ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % spu) * 3000 / spu;
+            const uint64_t t = ex_.Tsc(0);
             cpu_.gpr[R::RAX] = t & 0xFFFFFFFFull;
             cpu_.gpr[R::RDX] = t >> 32;
             break;

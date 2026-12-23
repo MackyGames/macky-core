@@ -160,6 +160,7 @@ struct NativeHooks {
         const uint64_t epoch = ex.NativeCodeEpoch(); // before the lock: another thread may change code while this one waits for it
         return Locked(ex, ex.T(), [&] { return ex.NativeStep(next, epoch); });
     }
+    static uint64_t Tsc(X64State* s, uint64_t ran) { return static_cast<X64HybridExecutor*>(s->host)->Tsc(ran); } // no lock
     static int Call(X64State* s, uint64_t target, uint64_t ret, uint64_t frame_rsp) {
         return static_cast<X64HybridExecutor*>(s->host)->NativeCall(target, ret, frame_rsp);
     }
@@ -336,6 +337,7 @@ X64State& X64HybridExecutor::NativeState(X64Thread& t) {
         s.translate = &NativeHooks::Translate;
         s.step = &NativeHooks::Step;
         s.call = &NativeHooks::Call;
+        s.tsc = &NativeHooks::Tsc;
         s.host = this;
     }
     if (const pthread_t self = pthread_self(); t.native_host != self) { // Run may be called from another host thread
