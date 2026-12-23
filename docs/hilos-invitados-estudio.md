@@ -415,7 +415,43 @@ Menu, online and complete. Same module, profile copy, 3024x1964 window and built
 - Audio: one `VADDSUBPS ymm` in an FMOD filter was stepped 350,000 times per second in bursts of 40 s (458 underruns in a run). Translated, 1 to 3 underruns were left, because the mixer queued like any thread: p99 9.5 ms of its 10.7 ms. At the front of the queue: p99 1 ms, 4.4 ms in those bursts.
 - **What limits it now:** 2.0 threads in translated code and 2.9 waiting for the lock; 215,000 locks per second, 23 % contended: 85,000 imports, 75,000 entries to translated code, 32,000 abandoned frames, 25,000 window misses, 2,000 single steps.
 - Half of those entries and most of the abandoned frames are the anti-tamper: in a profile of the menu it raised 2.3 M exceptions, each 33 interpreted instructions, 3 entries and 2 abandoned frames, all with the lock held or asked for. The rest of the abandoned frames are switches whose bounds are not in the chunk before (`0x141b980fb`, `0x141b73518`).
-- **Next step:** the exception path of the anti-tamper (deliver and resume without unwinding the native frames), then the descriptor handle getters, `GetGPUVirtualAddress`, `__RTDynamicCast` and `WideCharToMultiByte` as inline imports. Splitting the executor lock only after that.
+- **Next step** (for the menu; the benchmark says otherwise, 12.2c)**:** the exception path of the anti-tamper (deliver and resume without unwinding the native frames), then the descriptor handle getters, `GetGPUVirtualAddress`, `__RTDynamicCast` and `WideCharToMultiByte` as inline imports. Splitting the executor lock only after that.
+
+### 12.2c The benchmark (2026-12-23, lote 126)
+
+**The freeze was the GPU, not the threads.** The game's benchmark stopped with the main thread in `SetEventOnCompletion`. 56 submissions had never signaled: macOS had recovered the GPU again and again and then revoked the process's access. Same tree, cached shaders, menu:
+
+| Build | GPU failures |
+|---|---|
+| Before (run 4) | hundreds in 131 s |
+| With lote 126 but without `b27fa30` (run 8) | 4 in the first seconds, stopped there |
+| Complete (run 7) | **0** in 46 minutes, the benchmark included; `recoveryCount` unchanged |
+
+`b27fa30` binds the static sampler table. Until then the converted shaders read its address from the 8 bytes after the root arguments, which belong to the next ring allocation. Without the shader cache there were no failures in 141 s (run 5), which fits a read whose result depends on what follows.
+
+**It now finishes**, twice, with a score of 10.00 (1000 is the minimum for ranked matches), exit 0 on close, no GPU failure:
+
+| Run | Scene frames | Frames/s | Median of p50 | Worst frame | Translated / waiting for the lock | Locks/s |
+|---|---|---|---|---|---|---|
+| 7 (no `sample`) | 2889 in 1988 s | **1.45** | 685 ms | 2.3 s | 2.04 / 3.03 | 223,000 (23 % contended) |
+| 9 (final code, one 10 s `sample`) | 2853 in 2035 s | 1.40 | 716 ms | 2.2 s | 2.02 / 3.05 | 218,000 (24 %) |
+
+**What limits the scene** (one `sample` of 10 s, 6.5 minutes into run 9; threads at once, of 72):
+
+| | Threads |
+|---|---|
+| Waiting for the executor lock | 3.89 |
+| Translated code | 1.94 |
+| **With the lock: polling sockets in the wake scan** | **0.46** |
+| With the lock: rest of the executor and imports | 0.25 |
+| Interpreter | 0.04 |
+| Waiting for a GPU fence | 0.02 |
+| Exceptions and NT syscalls (anti-tamper) | 0.01 |
+
+- The main thread waits 60 % of its time for other guest threads, 15 % polls sockets, 11 % runs translated code, 9 % waits for the lock and 2 % for the GPU. One other thread never rests: 49 % translated, 34 % waiting for the lock, 13 % polling sockets. The GPU averages 35 % (p95 52 %).
+- **The socket poll:** `WakeReady` runs after nearly every import and asks every blocked thread whether it can go on. Each of those questions (`WaitObjects`, `x64_shims_crt.cpp:2229`) first runs every wait poller, and the one of `ws2_32` (`x64_shims_ws2_32.cpp:1091`) calls `recvmsg` on each socket with an overlapped receive pending. The same system call is repeated once per waiting thread, per wake, with the lock held: about 60 % of the time the lock is held for host work. `sample` may favor system calls; confirm with a counter before and after.
+- **The exception path of the anti-tamper is not the next step for this scene:** 0.01 threads, against its weight in the menu (12.2b).
+- **Next steps, by weight:** (1) no system calls in `WakeReady`: at most one poll per scan and per few hundred microseconds, or a host thread in `poll`/`kqueue` that marks the operation ready; (2) wake by key instead of asking every thread; (3) entries to translated code and window misses without the lock; (4) splitting the lock.
 
 ### 12.3 Tests
 
