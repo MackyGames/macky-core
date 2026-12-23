@@ -863,6 +863,8 @@ private:
     std::atomic<bool> exec_queue_{false};
     LockWaiter *exec_first_ = nullptr, *exec_last_ = nullptr;
     std::atomic<uint32_t> exec_waiters_{0}; // awake or asleep
+    static X64Thread* CurrentHostThread(); // the guest thread this host thread runs; null outside its thread body
+    std::atomic<uint32_t> exec_critical_{0}; // those of them that are time-critical
     X64Thread* kill_turn_ = nullptr;     // StopThreads: the one thread that may unwind now
     uint64_t run_serial_ = 0;            // Run calls so far: a thread that stopped a run goes on in the next one
     uint64_t real_anchor_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

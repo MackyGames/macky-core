@@ -4261,6 +4261,7 @@ X64Thread& X64HybridExecutor::T() const {
     return t && t->owner == this ? *t : *main_;
 }
 
+X64Thread* X64HybridExecutor::CurrentHostThread() { return t_cur; }
 X64CpuState& X64HybridExecutor::Cpu() { return T().cpu; }
 const X64CpuState& X64HybridExecutor::Cpu() const { return T().cpu; }
 X64Thread& X64HybridExecutor::CurrentThread() { return T(); }

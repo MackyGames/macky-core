@@ -5510,7 +5510,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
         if (p == 0x10000 || p == 0x20000) { Ret(cpu, 1); return true; } // THREAD_MODE_BACKGROUND_BEGIN / END: the level stays
         if (p != -15 && p != 15 && (p < -2 || p > 2)) { SetLastError(e, 87); Ret(cpu, 0); return true; } // ERROR_INVALID_PARAMETER
-        t->priority = p;
+        __atomic_store_n(&t->priority, p, __ATOMIC_RELAXED); // its own thread reads it on the way to the executor lock
         Ret(cpu, 1);
         return true;
     });

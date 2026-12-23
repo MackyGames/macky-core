@@ -26,6 +26,8 @@ constexpr uint64_t kHostWaitSliceNs = 500000;   // a wait a host event ends with
 constexpr uint64_t kSelfCheckNs = 100000000;    // any other wait looks again on its own this often (LockStats::late_wakes)
 constexpr uint64_t kGiveWayNs = 100000;         // the most GiveWay waits for the thread it gives way to
 constexpr uint64_t kStarveNs = 1000000;          // a thread that has waited this long is given the lock before those that are awake
+constexpr uint64_t kStarveCriticalNs = 10000000; // ... before a time-critical thread, too
+constexpr uint64_t kCriticalSpinNs = 200000;     // such a thread stays awake this long: waking up costs it more than most holds
 constexpr int kSpins = 200;                     // tries before sleeping on the lock: most holds last under a microsecond
 
 uint64_t NowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -65,9 +67,12 @@ void X64HybridExecutor::SetThreadMode(X64ThreadMode mode) {
 // Bit 0: taken. Bit 1: threads sleep in the queue. The queue (exec_first_ .. exec_last_) and bit 1 change under exec_queue_.
 // A release wakes one thread: the oldest. It has to win the lock against those that are awake, which costs them nothing,
 // until it has waited kStarveNs: then the release gives it the lock directly.
+// A time-critical thread (an audio mixer: a block every 10 ms, a few hundred locks in each) goes before all of them, as Windows
+// runs it before any other: while one waits, the threads that are awake do not try, and in the queue it is the first.
 struct X64HybridExecutor::LockWaiter {
     std::atomic<uint32_t> go{0}; // 1: try again, 2: the lock is yours
     uint64_t since = 0;
+    bool critical = false;
     LockWaiter* next = nullptr;
 };
 
@@ -77,14 +82,19 @@ bool X64HybridExecutor::TryLockExec() {
 }
 
 void X64HybridExecutor::LockExec() {
-    if (!TryLockExec()) {
+    const X64Thread* const self = CurrentHostThread();
+    const bool critical = self && __atomic_load_n(&self->priority, __ATOMIC_RELAXED) >= kPriorityTimeCritical;
+    const auto attempt = [&] { return (critical || exec_critical_.load(std::memory_order_relaxed) == 0) && TryLockExec(); };
+    if (!attempt()) {
         LockWaiter w;
         w.since = NowNs();
+        w.critical = critical;
         exec_waiters_.fetch_add(1, std::memory_order_relaxed);
+        if (critical) exec_critical_.fetch_add(1, std::memory_order_relaxed);
         bool mine = false, slept = false;
-        for (int i = 0; i < kSpins && !mine; ++i) {
+        for (int i = 0; !mine && (i < kSpins || (critical && NowNs() - w.since < kCriticalSpinNs)); ++i) {
             Pause();
-            mine = TryLockExec();
+            mine = attempt();
         }
         while (!mine) {
             QueueLock();
@@ -97,7 +107,7 @@ void X64HybridExecutor::LockExec() {
                 break;
             }
             w.go.store(0, std::memory_order_relaxed);
-            if (slept) { // it keeps its place
+            if (slept || critical) { // it keeps its place, or goes first
                 w.next = exec_first_;
                 exec_first_ = &w;
                 if (!exec_last_) exec_last_ = &w;
@@ -110,10 +120,11 @@ void X64HybridExecutor::LockExec() {
             slept = true;
             uint32_t go;
             while ((go = w.go.load(std::memory_order_acquire)) == 0) os_sync_wait_on_address(&w.go, 0, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-            mine = go == 2 || TryLockExec();
+            mine = go == 2 || attempt();
             if (go == 2) ++lock_stats_.starved;
         }
         exec_waiters_.fetch_sub(1, std::memory_order_relaxed);
+        if (critical) exec_critical_.fetch_sub(1, std::memory_order_relaxed);
         ++lock_stats_.contended;
         const uint64_t waited = NowNs() - w.since;
         lock_stats_.wait_ns += waited;
@@ -132,7 +143,7 @@ void X64HybridExecutor::UnlockExec() {
     LockWaiter* const w = exec_first_;
     exec_first_ = w->next;
     if (!exec_first_) exec_last_ = nullptr;
-    const bool give = NowNs() - w->since >= kStarveNs;
+    const bool give = w->critical || NowNs() - w->since >= (exec_critical_.load(std::memory_order_relaxed) ? kStarveCriticalNs : kStarveNs);
     exec_lock_.store((exec_first_ ? 2 : 0) | (give ? 1 : 0), std::memory_order_release);
     QueueUnlock();
     // w is gone as soon as it sees `go`: from here on only its address is used (a wake on a dead address is harmless).

@@ -37,7 +37,7 @@ constexpr uint64_t kBase = 0x140000000ull;
 constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
 
 // Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
-enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, Cases, CasesJump, SbTranslated, SbInterpreted, kFns };
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, Cases, CasesJump, Repeat, SbTranslated, SbInterpreted, kFns };
 constexpr int kListed = SbInterpreted; // the rest is not in .pdata, so macky_recomp does not know it: always interpreted
 const char* const kAsm = R"(
 .intel_syntax noprefix
@@ -51,7 +51,7 @@ base:
 .long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
 .long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
 .long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base, clocks-base, clocks_e-base
-.long split-base, split_e-base, split_cold-base, split_cold_e-base, cases-base, cases_e-base, cases_jump-base, cases_jump_e-base
+.long split-base, split_e-base, split_cold-base, split_cold_e-base, cases-base, cases_e-base, cases_jump-base, cases_jump_e-base, repeat-base, repeat_e-base
 .long sb_translated-base, sb_translated_e-base, sb_interpreted-base, sb_interpreted_e-base
 fn entry
   ret
@@ -411,6 +411,17 @@ cases_done:
 cases_jump_e:
   .p2align 2
 cases_table: .long cases_0-cases_table, cases_1-cases_table, cases_2-cases_table, cases_3-cases_table
+fn repeat                     # calls the import at [rcx] until it answers something else than 0
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rcx
+1: call qword ptr [rbx]
+  test eax, eax
+  jz 1b
+  add rsp, 0x20
+  pop rbx
+  ret
+repeat_e:
 .macro litmus mine, other, turn, theirs, saw, check  # store buffering: store one word, LOCK CMPXCHG (never equal) the other
   mov r8, [rcx]
   xor r9d, r9d
@@ -592,6 +603,45 @@ void Crowd(const Image& im, const Config& c) {
     if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %.2f s, %.0fk locks/s, longest wait %.1f ms\n", took, static_cast<double>(g.ex.GetLockStats().acquires) / took / 1e3, static_cast<double>(g.ex.GetLockStats().longest_wait_ns) / 1e6);
     CHECK(g.Get(0x140) == kThreads * n);
     CHECK(took < 4 * static_cast<double>(kSlow));
+}
+
+// An audio mixer has a block every 10 ms and takes the executor lock hundreds of times in each: at TIME_CRITICAL it goes before
+// the threads that already wait.
+void TimeCritical(const Image& im, const Config& c) {
+    if (c.mode == X64ThreadMode::Serial || c.module.empty()) return; // no lock; or kept from one import to the next, in the interpreter
+    constexpr uint64_t kBusy = 6, kProbes = 200, kHoldNs = 50000;
+    double took[2];
+    for (int critical : {0, 1}) {
+        Guest g(im, c.module, c.mode);
+        uint64_t first = 0, last = 0, probes = 0;
+        bool done = false;
+        g.ex.RegisterImport("TestHold", [&](X64CpuState& cpu, X64HybridExecutor&) {
+            const uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (done ? 0 : kHoldNs);
+            while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until) {}
+            cpu.gpr[X64CpuState::RAX] = done;
+            return true;
+        });
+        g.ex.RegisterImport("TestProbe", [&](X64CpuState& cpu, X64HybridExecutor&) {
+            last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (!probes++) first = last;
+            done = probes == kProbes;
+            cpu.gpr[X64CpuState::RAX] = done;
+            return true;
+        });
+        const uint64_t hold = g.ex.AddImportTrampoline("kernel32.dll", "TestHold"), probe = g.ex.AddImportTrampoline("kernel32.dll", "TestProbe");
+        g.Set(0x1000, probe);
+        g.Set(0x1040, hold);
+        g.Run([&](Guest& s) {
+            std::vector<X64Thread*> ts;
+            for (uint64_t i = 0; i < kBusy; ++i) ts.push_back(&s.Start(Repeat, Guest::kShared + 0x1040));
+            ts.push_back(&s.Start(Repeat, Guest::kShared + 0x1000));
+            if (critical) ts.back()->priority = 15;
+            s.Join(ts);
+        });
+        took[critical] = static_cast<double>(last - first) / 1e3 / static_cast<double>(kProbes - 1);
+    }
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  a lock every %.0f us at normal priority, %.0f us at TIME_CRITICAL\n", took[0], took[1]);
+    CHECK(took[1] * 2 < took[0]);
 }
 
 // Locks taken and given back without the executor lock while other threads wait for them in their shims: nobody gets in twice
@@ -966,7 +1016,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
         {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
     const char* const only = std::getenv("ONLY"); // one test by name
