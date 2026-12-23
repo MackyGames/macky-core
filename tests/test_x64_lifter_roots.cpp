@@ -45,6 +45,7 @@ constexpr uint32_t kConst = 0x1300;      // mov eax,7; ret
 constexpr uint32_t kSelfStore = 0x1340;  // if (rcx) mov dword [rip->imm of the mov below], 9 (native store); mov eax,7; ret
 constexpr uint32_t kStepWrite = 0x1380;  // if (rcx) rep stosb 9 over that imm (step hook: the interpreter writes); mov eax,7; ret
 constexpr uint32_t kCallHook = 0x13C0;   // call [rip->kHookSlot]; mov eax,7; ret
+constexpr uint32_t kSwitch = 0x1060;     // switch (ecx): two-level MSVC table, cases return 11 / 22, default 33
 constexpr uint32_t kSwap = 0x13E0;       // mov eax,[rcx]; mov [rcx],edx; ret
 constexpr uint32_t kHookSlot = 0x2190;   // .rdata slot the test fills with a trampoline
 constexpr uint32_t kConstImm = kConst + 1, kSelfStoreImm = 0x1350, kStepWriteImm = 0x1396, kCallHookImm = 0x13CF;
@@ -86,7 +87,7 @@ std::vector<uint8_t> BuildPe() {
         Put<uint32_t>(f, opt + 112 + i * 8, rva);
         Put<uint32_t>(f, opt + 116 + i * 8, size);
     };
-    dir(3, kPdataRva, 96);
+    dir(3, kPdataRva, 108);
     dir(5, kRelocRva, 24);
     const size_t st = opt + 240;
     auto sec = [&](int i, const char* name, uint32_t va, uint32_t raw, uint32_t ch) {
@@ -138,13 +139,26 @@ std::vector<uint8_t> BuildPe() {
     const uint8_t swap[] = {0x8B, 0x01, 0x89, 0x11, 0xC3};
     std::memcpy(f.data() + TextOff(kSwap), swap, sizeof swap);
 
+    const uint8_t sw[] = {0x83, 0xF9, 0x05, 0x77, 0x2A,                    // cmp ecx, 5; ja default
+                          0x48, 0x63, 0xC1,                                // movsxd rax, ecx
+                          0x48, 0x8D, 0x15, 0x91, 0xEF, 0xFF, 0xFF,        // lea rdx, [image base]
+                          0x0F, 0xB6, 0x84, 0x02, 0xA4, 0x10, 0x00, 0x00,  // movzx eax, byte [rdx+rax+0x10a4]
+                          0x8B, 0x8C, 0x82, 0x98, 0x10, 0x00, 0x00,        // mov ecx, [rdx+rax*4+0x1098]
+                          0x48, 0x03, 0xCA, 0xFF, 0xE1,                    // add rcx, rdx; jmp rcx
+                          0xB8, 11, 0, 0, 0, 0xC3, 0xB8, 22, 0, 0, 0, 0xC3, 0xB8, 33, 0, 0, 0, 0xC3};
+    static_assert(sizeof sw == 0x35);
+    std::memcpy(f.data() + TextOff(kSwitch), sw, sizeof sw);
+    for (uint32_t i = 0; i < 3; ++i) Put<uint32_t>(f, TextOff(0x1098) + 4 * i, kSwitch + 0x23 + 6 * i);
+    const uint8_t sw_bytes[] = {0, 1, 2, 1, 0, 2};
+    std::memcpy(f.data() + TextOff(0x10A4), sw_bytes, sizeof sw_bytes);
+
     // .pdata: entry, kPdataFn, kEncrypted (unwind info: zeros in .rdata).
-    const uint32_t pd[8][3] = {{kEntry, kEntry + 0x10, 0x2100},     {kPdataFn, 0x1040, 0x2100},
+    const uint32_t pd[9][3] = {{kEntry, kEntry + 0x10, 0x2100},     {kSwitch, kSwitch + 0x35, 0x2100},     {kPdataFn, 0x1040, 0x2100},
                                {kEncrypted, 0x11A0, 0x2100},        {kConst, kConst + 6, 0x2100},
                                {kSelfStore, kSelfStore + 0x15, 0x2100}, {kStepWrite, kStepWrite + 0x1B, 0x2100},
                                {kCallHook, kCallHook + 0x14, 0x2100},
                                {kSwap, kSwap + 5, 0x2100}};
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 9; ++i)
         for (int j = 0; j < 3; ++j) Put<uint32_t>(f, kPdataRaw + i * 12 + j * 4, pd[i][j]);
 
     // .rdata: absolute pointers, each with a DIR64 relocation.
@@ -162,7 +176,7 @@ bool Contains(const std::string& s, const std::string& what) { return s.find(wha
 void TestRelocRoots() {
     macky::Pe64Image pe;
     assert(pe.LoadFromBytes(BuildPe()));
-    assert(pe.RuntimeFunctions().size() == 8);
+    assert(pe.RuntimeFunctions().size() == 9);
 
     macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe);
     assert(mod.success);
@@ -563,6 +577,21 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         });
         const auto r = g.ex.Run(kBase + kCallHook, 100000);
         assert(r.reason == macky::X64StopReason::Returned && g.Stats().rehashes == before + 1);
+    }
+    { // A switch jumps to its cases inside the function: no executor call, same result and steps as the interpreter.
+        Guest g(file, mod);
+        macky::X64HybridExecutor plain;
+        assert(plain.LoadPe(file));
+        g.ex.CallGuest(kBase + kSwitch, {9});
+        plain.CallGuest(kBase + kSwitch, {9});
+        const uint64_t hooks = g.Stats().call_hooks;
+        const int want[] = {11, 22, 33, 22, 11, 33, 33};
+        for (uint64_t i = 0; i < 7; ++i) {
+            assert(static_cast<int>(g.ex.CallGuest(kBase + kSwitch, {i})) == want[i]);
+            assert(static_cast<int>(plain.CallGuest(kBase + kSwitch, {i})) == want[i]);
+            assert(g.ex.StepsExecuted() == plain.StepsExecuted());
+        }
+        assert(g.Stats().call_hooks == hooks);
     }
     { // An indirect call into verified code goes straight in: same result and steps as the interpreter, and a callee
       // whose bytes change afterwards is not called that way again.
