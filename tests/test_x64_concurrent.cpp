@@ -1103,6 +1103,8 @@ int main(int argc, char** argv) {
     std::ofstream(dir / "g.exe", std::ios::binary).write(reinterpret_cast<const char*>(im.pe.data()), static_cast<std::streamsize>(im.pe.size()));
     const std::string module = (dir / "g.dylib").string();
     CHECK(std::system((Quote(std::filesystem::absolute(argv[1])) + " " + Quote(dir / "g.exe") + " --jobs 2 --out " + Quote(module) + " > " + Quote(dir / "log") + " 2>&1").c_str()) == 0);
+    // macky_recomp's compiler flags: no code moved out to OUTLINED_FUNCTION_n (in AoM's module those calls were 75 % of the time).
+    CHECK(std::system(("test $(nm " + Quote(module) + " | grep -c OUTLINED_FUNCTION) -eq 0").c_str()) == 0);
 
     const Config configs[] = {{"concurrent, translated", module, X64ThreadMode::Concurrent, 1},
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},

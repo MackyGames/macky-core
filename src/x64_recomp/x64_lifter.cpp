@@ -658,7 +658,10 @@ public:
         const std::string name = "F_" + HexName(f_.entry);
         o_ += "int " + name + "(X64State* __restrict sp) {\n  X64State& s = *sp;\n"
               "  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < s.host_stack_guard, 0)) return kX64ExitInterp;\n"
-              "  MX_LOCALS\n  uint32_t ic_ = 0; (void)ic_;\n  switch (s.rip) {\n";
+              "  MX_LOCALS\n  uint32_t ic_ = 0; (void)ic_;\n";
+        // Nearly every entry is a call: the switch below costs some 30 instructions to find the entry among its cases.
+        if (f_.leaders.count(f_.entry)) o_ += "  if (__builtin_expect(s.rip == " + Hex(f_.entry) + ", 1)) goto L_" + HexName(f_.entry) + ";\n";
+        o_ += "  switch (s.rip) {\n";
         // Entry switch: only where the executor may enter (entry, call return sites, loop heads).
         for (uint64_t l : f_.resume) {
             if (f_.leaders.count(l)) o_ += "    case " + Hex(l) + ": goto L_" + HexName(l) + ";\n";
@@ -718,7 +721,9 @@ private:
             else if (o_.compare(k, 8, " = MX_P(") == 0) m = k + 8;
             if (m == std::string::npos) { i = k; continue; }
             out.append(o_, last, i - last);
-            out += "MX_PD(";
+            // Through rsp ("r4 ..." or a push's "ns_"): the window of the stack.
+            const bool stack = o_.compare(m, 3, "ns_") == 0 || (o_.compare(m, 2, "r4") == 0 && !std::isdigit(static_cast<unsigned char>(o_[m + 2])));
+            out += stack ? "MX_PDS(" : "MX_PD(";
             out.append(o_, j, k - j);
             out += ", ";
             last = i = m;
@@ -1962,19 +1967,26 @@ std::string PreludeText() {
 #define MXI static inline __attribute__((always_inline))
 #define MXFA cf, pf, af, zf, sf, of
 #define MXF bool& cf, bool& pf, bool& af, bool& zf, bool& sf, bool& of
-// Window 0 is the most recently used one: inline check of it only, the rest out of line (an inlined
-// 8-window loop at every access made clang unroll it thousands of times per function).
-static __attribute__((noinline)) uint8_t* mx_tr_slow(X64State& s, uint64_t va, uint64_t n, int w) {
-    for (int i = 1; i < 8; ++i) {
-        const X64Window c = s.win[i];
-        const uint64_t off = va - c.base;
-        if (off < c.size && n <= c.size - off) { s.win[i] = s.win[0]; s.win[0] = c; return c.host + off; }
-    }
+// Guest address -> host address. Two inline checks, each one compare: the window of the stack for accesses through rsp, and
+// the thread's direct-mapped table for the rest. A function touches the stack, its objects and globals in turn: one "last
+// used" window missed most of the time. The last 31 bytes of a window, and a miss, go out of line.
+MXI X64Window& mx_slot(X64State& s, uint64_t va) { return s.win[((va >> 20) ^ (va >> 32)) & 4095]; }
+static __attribute__((noinline, preserve_most)) uint8_t* mx_tr_slow(X64State& s, uint64_t va, uint64_t n, int w) {
+    const X64Window& c = mx_slot(s, va);
+    const uint64_t off = va - c.base;
+    if (off < c.size && n <= c.size - off) return (uint8_t*)(va + c.delta);
     return s.translate(&s, va, n, w);
 }
+static __attribute__((noinline, preserve_most)) uint8_t* mx_trs_slow(X64State& s, uint64_t va, uint64_t n, int w) {
+    uint8_t* const p = mx_tr_slow(s, va, n, w);
+    const X64Window& c = mx_slot(s, va); // read after the hook, which may have dropped every window
+    const uint64_t off = va - c.base;
+    if (p && off < c.size && n <= c.size - off) s.stk = c;
+    return p;
+}
 MXI uint8_t* mx_tr(X64State& s, uint64_t va, uint64_t n, int w) {
-    const uint64_t off = va - s.win[0].base;
-    if (__builtin_expect(off < s.win[0].size && n <= s.win[0].size - off, 1)) return s.win[0].host + off;
+    const X64Window& c = mx_slot(s, va);
+    if (__builtin_expect(va - c.base < c.lim, 1)) return (uint8_t*)(va + c.delta);
     return mx_tr_slow(s, va, n, w);
 }
 // Guest memory order. x86 keeps every load after the loads before it and every store after all of them (TSO); ARM64 does
@@ -2342,7 +2354,12 @@ static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint3
 // Declares v = the host address of [ea, ea + n) or leaves for the interpreter. A statement, not a statement
 // expression: clang gives each ({ ... }) result its own temporary, and with the entry switch every one of
 // them became phi nodes in hundreds of blocks (300,000 in one AoM function, most of its compile time).
-#define MX_PD(v, ea, n, w, rp) uint8_t* v = mx_tr(s, (ea), (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(rp, kX64ExitInterp)
+// Only the slow path can fail, so the fast one does not test its result. MX_PDS: the same through rsp.
+#define MX_PDW(v, ea, n, w, rp, win_, slow_) uint8_t* v; { const uint64_t mxa_ = (ea); const X64Window& mxw_ = win_; \
+    if (__builtin_expect(mxa_ - mxw_.base < mxw_.lim, 1)) v = (uint8_t*)(mxa_ + mxw_.delta); \
+    else { v = slow_(s, mxa_, (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(rp, kX64ExitInterp) } }
+#define MX_PD(v, ea, n, w, rp) MX_PDW(v, ea, n, w, rp, mx_slot(s, mxa_), mx_tr_slow)
+#define MX_PDS(v, ea, n, w, rp) MX_PDW(v, ea, n, w, rp, s.stk, mx_trs_slow)
 )PRE";
     return p;
 }

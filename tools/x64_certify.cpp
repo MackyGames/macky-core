@@ -1305,7 +1305,7 @@ std::string BuildNative(const Program& p, const std::vector<uint8_t>& code, cons
     srcs.push_back(dir / "dispatch.cpp");
     const fs::path out = dir / "certify_x64.dylib";
     const char* cxx = std::getenv("CXX");
-    const std::string cc = std::string(cxx && *cxx ? cxx : "clang++") + " -std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(dir.string());
+    const std::string cc = std::string(cxx && *cxx ? cxx : "clang++") + " -std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(dir.string());
     // One clang per unit, in parallel through xargs -P (std::system calls from several threads run one at a time
     // on macOS; a single serial clang took most of the certifier's time).
     {

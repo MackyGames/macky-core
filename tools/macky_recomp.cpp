@@ -190,7 +190,10 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 
     const char* cxx_env = std::getenv("CXX");
     const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
-    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+    // -mno-outline: at -O2 clang moves repeated sequences to OUTLINED_FUNCTION_n (its size saving for arm64). Translated code
+    // is nothing but repeated sequences, and in a module past the 128 MB reach of a branch each of those calls goes through a
+    // chain of linker islands: 75 % of the time of AoM Retold's render thread (docs/hilos-invitados-estudio.md 12.2e).
+    const std::string cflags = "-std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
 
     size_t dirty = 0;
     for (const auto& u : units) dirty += u.dirty;

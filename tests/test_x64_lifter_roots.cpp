@@ -616,10 +616,17 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         const uint64_t mem = g.ex.VirtualAlloc(0, kSpots * uint64_t(kMiB), E::kMemReserve | E::kMemCommit, kRw);
         assert(mem);
         for (uint32_t i = 0; i < kSpots; ++i) assert(g.Swap(mem + i * uint64_t(kMiB) + 8, i + 1) == 0);
-        const uint64_t walks = g.Stats().window_walks;
+        const uint64_t walks = g.Stats().window_walks, hooks = g.Stats().translates;
         for (uint32_t pass = 1; pass < 50; ++pass)
             for (uint32_t i = 0; i < kSpots; ++i) assert(g.Swap(mem + i * uint64_t(kMiB) + 8, i + 1 + pass) == i + pass);
         assert(g.Stats().window_walks == walks);
+        assert(g.Stats().translates == hooks); // nor does the translated code ask the executor: it has all of them at hand
+        // The end of a window, where the inline check gives up, and an access across two of them.
+        for (uint64_t at = kMiB - 40; at <= kMiB; ++at) {
+            const uint32_t v = 0xA5000000u + static_cast<uint32_t>(at);
+            uint32_t got = 0;
+            assert(g.Swap(mem + at, v) == (at == kMiB - 40 ? 0u : (v - 1) >> 8) && g.ex.ReadU32(mem + at, got) && got == v);
+        }
     }
     { // ... until a page is guarded: the next access raises (nobody handles it here), and its neighbours still work.
         Guest g(file, mod);
@@ -637,6 +644,9 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         Guest g(file, mod);
         constexpr uint64_t kFar = 0x300000000ull;
         assert(g.ex.MapRegion(kFar, 0x10000, "far") && g.Swap(kFar, 1) == 0 && g.Swap(kFar, 2) == 1);
+        assert(g.Swap(kFar + 0xFFFC, 7) == 0 && g.Swap(kFar + 0xFFFC, 8) == 7 && !g.ex.GuestCallFailed());
+        g.Swap(kFar + 0xFFFE, 9); // two of its bytes are past the segment
+        assert(g.ex.GuestCallFailed());
         assert(g.ex.Memory().Unmap(kFar));
         g.Swap(kFar, 3);
         assert(g.ex.GuestCallFailed());

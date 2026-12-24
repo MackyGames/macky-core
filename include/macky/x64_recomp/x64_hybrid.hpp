@@ -727,8 +727,8 @@ public:
         uint64_t stale_exits = 0;                // hooks after which native frames were left (their code changed)
         uint64_t writable_mismatches = 0;        // entries into writable-page functions whose bytes did not match (not disabled)
         uint64_t rehashes = 0;                   // byte checks of a running writable-page function after a hook
-        uint64_t translates = 0;                 // accesses outside the 8 windows of the translated code (translate hook)
-        uint64_t window_walks = 0;               // ... that the window cache did not have: region, guard and page walks
+        uint64_t translates = 0;                 // accesses the thread's table of windows did not have (translate hook)
+        uint64_t window_walks = 0;               // ... that were not on a cached single page either: region, guard and page walks
         uint64_t uncached_watch = 0;             // ... to a page of a write-watch region not written yet
         uint64_t uncached_image = 0;             // ... to a writable image page
         uint64_t window_flushes = 0;             // times every window was dropped (a memory change that restricts access)
@@ -795,6 +795,7 @@ private:
     void NoteNativeStep(uint64_t rip);
     void NoteInterpStep(uint64_t rip);
     void NativeResume(X64Thread& t); // t.cpu -> its X64State, fresh budget; drops the windows if memory changed
+    void DropThreadWindows(X64Thread& t, uint64_t epoch); // empties its tables (creates them the first time)
     // A window of translated code (and the cache behind it, x64_native.cpp) stays good across hooks and thread
     // switches until this value changes: a segment unmapped, a new guard page or write-watch region, watched pages
     // made clean again, an image page made writable, a new module.
@@ -1154,8 +1155,7 @@ struct X64Thread {
     bool host_wait = false;             // blocked on something the host ends: it polls
     uint64_t held_run = 0;              // it stopped the run with this serial: waits for the next one
     uint64_t native_since_ns = 0;
-    std::unique_ptr<macky_x64::X64Window[]> windows; // its own second-level window cache
-    uint64_t windows_epoch = 0;
+    std::unique_ptr<macky_x64::X64Window[]> windows; // X64State::win, and the cached single pages after it
 };
 
 inline void X64HybridExecutor::BumpStep(X64Thread& t) {
