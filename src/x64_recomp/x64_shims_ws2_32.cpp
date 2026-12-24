@@ -624,7 +624,7 @@ void PumpPending(State& st, X64HybridExecutor& e) {
 void AddPending(State& st, X64HybridExecutor& e, State::PendingRecv p, int fd) {
     st.pending.push_back(std::move(p));
     if (e.ThreadMode() != X64ThreadMode::Concurrent) return;
-    e.SetHostEventsPending(st.pending.size());
+    e.SetHostEventsPending(&st, st.pending.size());
     if (!st.watch) st.watch = std::make_unique<RecvWatch>(e);
     st.watch->Arm(fd);
 }
@@ -637,7 +637,7 @@ void PollPending(State& st, X64HybridExecutor& e) {
     PumpPending(st, e);
     for (const auto& p : st.pending) // those with nothing to read yet, or whose datagram another receive took
         if (int fd; st.Fd(p.socket, fd)) st.watch->Arm(fd);
-    e.SetHostEventsPending(st.pending.size());
+    e.SetHostEventsPending(&st, st.pending.size());
 }
 
 // closesocket / WSACleanup: the socket's pending receives end with WSA_OPERATION_ABORTED (all of them when socket == 0).
@@ -648,7 +648,7 @@ void AbortPending(State& st, X64HybridExecutor& e, uint64_t socket) {
         st.pending.erase(st.pending.begin() + static_cast<std::ptrdiff_t>(i));
         CompleteOverlapped(st, e, p.ov, p.event, kWsaOperationAborted, 0, 0);
     }
-    if (st.watch) e.SetHostEventsPending(st.pending.size());
+    if (st.watch) e.SetHostEventsPending(&st, st.pending.size());
 }
 
 bool InterfaceAddresses(std::vector<std::vector<uint8_t>>& out) {

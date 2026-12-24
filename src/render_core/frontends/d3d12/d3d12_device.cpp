@@ -529,6 +529,15 @@ bool D3D12Fence::Reaches(uint64_t value) {
     return false;
 }
 
+GpuTimeline D3D12Fence::TimelineOf(uint64_t value) {
+    if (device_.Lost()) return 0;
+    Update();
+    if (value_ >= value) return 0;
+    for (const auto& p : pending_)
+        if (p.first >= value) return p.second;
+    return 0;
+}
+
 HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
     Update();
     value_ = value;

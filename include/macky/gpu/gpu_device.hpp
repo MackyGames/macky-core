@@ -433,6 +433,8 @@ public:
     GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
     GpuTimeline SubmittedValue() const;          // timeline of the last Submit
+    // From any thread: whether the GPU is past `t`, after waiting for it up to `ms`. Delivers nothing.
+    bool WaitReached(GpuTimeline t, uint32_t ms) const;
     void Wait(GpuTimeline t);                    // readback and tests only
     // macOS revoked this process's GPU access after repeated hangs: nothing submitted runs any more. CompletedValue()
     // then answers SubmittedValue(), so no wait hangs. There is no way back within the process.

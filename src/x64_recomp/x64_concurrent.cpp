@@ -326,7 +326,7 @@ void X64HybridExecutor::HostEvent(const std::atomic<bool>& quit) {
 
 // Nobody is running or will be woken by time or by the host.
 bool X64HybridExecutor::OnlyWaitersLeft() {
-    if (host_events_pending_) return false;
+    if (!host_events_pending_.empty()) return false;
     for (const auto& t : threads_) {
         if (t->state == X64Thread::State::Finished || t->state == X64Thread::State::Halted) continue;
         if (t->suspend_count > 0) continue; // only another thread resumes it

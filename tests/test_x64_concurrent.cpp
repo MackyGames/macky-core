@@ -919,6 +919,70 @@ void WideAnswers(const Image& im, const Config& c) {
     if (c.mode == X64ThreadMode::Concurrent && !c.module.empty()) CHECK(got >= 2 * 4 + 2 * 8); // two of the three rounds, casts and ASCII text
 }
 
+// A renderer registers the event of a frame right after its Signal and only waits a frame later: the registration must not wait
+// for the GPU, and the event must come by itself, once the value is there.
+void FenceEvents(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const auto bridge = macky::RegisterX64D3d12Bridge(g.ex, {});
+    const uint64_t kIids = Guest::kShared + 0xA000, kOut = Guest::kShared + 0xA200, kDesc = Guest::kShared + 0xA300;
+    const uint32_t iids[][4] = {{0x1bc6ea02, 0x464fef36, 0xca210cbf, 0x8a16e539},  // IDXGIFactory4
+                                {0x189819f1, 0x4b571db6, 0x211854be, 0xf7859b33}}; // ID3D12Device
+    const uint64_t i_unknown = kIids + 0x100; // every object answers IUnknown
+    const uint32_t unknown[4] = {0, 0, 0xc0, 0x46000000};
+    CHECK(g.ex.WriteMem(kIids, iids, sizeof iids) && g.ex.WriteMem(i_unknown, unknown, 16));
+    auto out = [&] { uint64_t v = 0; CHECK(g.ex.ReadU64(kOut, v)); return v; };
+    auto fn = [&](const char* name) { return g.ex.TrampolineFor("macky.d3d12", name); };
+    auto k32 = [&](const char* name) { return g.ex.AddImportTrampoline("kernel32.dll", name); };
+    CHECK(g.ex.CallGuest(g.ex.AddImportTrampoline("dxgi.dll", "CreateDXGIFactory1"), {kIids, kOut}) == 0);
+    const uint64_t factory = out();
+    if (g.ex.CallGuest(fn("IDXGIFactory6::EnumAdapters1"), {factory, 0, kOut}) != 0) return; // no GPU
+    if (g.ex.CallGuest(g.ex.AddImportTrampoline("d3d12.dll", "D3D12CreateDevice"), {out(), 0xb000, kIids + 16, kOut}) != 0) return;
+    const uint64_t dev = out();
+    auto make = [&](const char* name, uint64_t a = 0, uint64_t b = 0, uint64_t d = 0, uint64_t f = 0, uint64_t h = 0, int n = 1) {
+        const uint64_t v[] = {a, b, d, f, h, i_unknown, kOut};
+        const auto at = [&](int k) { return k < n ? v[k] : k < n + 2 ? v[5 + k - n] : 0; };
+        CHECK(g.ex.CallGuest(fn(name), {dev, at(0), at(1), at(2), at(3), at(4), at(5), at(6)}) == 0);
+        return out();
+    };
+    const uint32_t queue_desc[4] = {}, heap[5] = {1, 0, 0, 1, 1}; // DEFAULT
+    uint32_t buffer[14] = {1};
+    constexpr uint64_t kBytes = 256ull << 20;
+    std::memcpy(buffer + 4, &kBytes, 8);
+    buffer[6] = 1, buffer[7] = 0x00010001, buffer[9] = 1, buffer[11] = 1;
+    CHECK(g.ex.WriteMem(kDesc, queue_desc, 16) && g.ex.WriteMem(kDesc + 0x20, heap, 20) && g.ex.WriteMem(kDesc + 0x40, buffer, 56));
+    const uint64_t queue = make("ID3D12Device10::CreateCommandQueue", kDesc), alloc = make("ID3D12Device10::CreateCommandAllocator"),
+                   list = make("ID3D12Device10::CreateCommandList", 0, 0, alloc, 0, 0, 4), fence = make("ID3D12Device10::CreateFence", 0, 0, 0, 0, 0, 2);
+    uint64_t buf[2];
+    for (uint64_t& b : buf) b = make("ID3D12Device10::CreateCommittedResource", kDesc + 0x20, 0, kDesc + 0x40, 0, 0, 5);
+    CHECK(g.ex.WriteU64(kDesc + 0x80, list));
+    const uint64_t copy = fn("ID3D12GraphicsCommandList4::CopyBufferRegion"), done = fn("ID3D12Fence1::GetCompletedValue"),
+                   wait = k32("WaitForSingleObject"), ev = g.ex.CallGuest(k32("CreateEventW"), {0, 0, 0, 0});
+    CHECK(ev != 0);
+    int early = 0;
+    g.Run([&](Guest& s) {
+        for (uint64_t v = 1; v <= 4; ++v) {
+            if (v > 1) CHECK(s.ex.CallGuest(fn("ID3D12CommandAllocator::Reset"), {alloc}) == 0 &&
+                             s.ex.CallGuest(fn("ID3D12GraphicsCommandList4::Reset"), {list, alloc, 0}) == 0);
+            for (uint64_t k = 0; k < 24; ++k) s.ex.CallGuest(copy, {list, buf[k & 1], 0, buf[~k & 1], 0, kBytes}); // tens of ms
+            CHECK(s.ex.CallGuest(fn("ID3D12GraphicsCommandList4::Close"), {list}) == 0);
+            const bool before = v == 4; // registered before anything signals the value
+            if (before) CHECK(s.ex.CallGuest(fn("ID3D12Fence1::SetEventOnCompletion"), {fence, v, ev}) == 0);
+            s.ex.CallGuest(fn("ID3D12CommandQueue::ExecuteCommandLists"), {queue, 1, kDesc + 0x80});
+            CHECK(s.ex.CallGuest(fn("ID3D12CommandQueue::Signal"), {queue, fence, v}) == 0);
+            if (!before) CHECK(s.ex.CallGuest(fn("ID3D12Fence1::SetEventOnCompletion"), {fence, v, ev}) == 0);
+            early += s.ex.CallGuest(done, {fence}) < v; // the GPU is still at it
+            const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            CHECK(s.ex.CallGuest(wait, {ev, 0xFFFFFFFF}) == 0);
+            CHECK(s.ex.CallGuest(done, {fence}) >= v);
+            CHECK(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from < 5000000000ull);
+            CHECK(s.ex.CallGuest(wait, {ev, 0}) == 0x102); // auto-reset, set once
+        }
+    });
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %d of 4 registered while the GPU worked\n", early);
+    CHECK(early == (c.mode == X64ThreadMode::Concurrent ? 4 : 0));
+    CHECK(bridge->PendingCalls().empty());
+}
+
 // Direct3D 12 methods that do not take the executor lock: threads that fill descriptors and record at once, each in its own heap
 // and list, get what one thread gets; a handle outside every heap still ends in the pending list.
 void Direct3D(const Image& im, const Config& c) {
@@ -1313,7 +1377,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"wide answers", WideAnswers}, {"direct3d", Direct3D}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"wide answers", WideAnswers}, {"direct3d", Direct3D}, {"fence events", FenceEvents}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
         {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
     const char* const only = std::getenv("ONLY"); // one test by name

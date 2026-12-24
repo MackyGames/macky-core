@@ -3507,6 +3507,10 @@ void GpuDevice::Wait(GpuTimeline t) {
     I.ProcessCompleted();
 }
 
+bool GpuDevice::WaitReached(GpuTimeline t, uint32_t ms) const {
+    return impl_->Completed() >= t || [impl_->event waitUntilSignaledValue:t timeoutMS:ms];
+}
+
 std::string GpuDevice::Name() const { return impl_->device.name.UTF8String; }
 uint64_t GpuDevice::RecommendedWorkingSet() const { return impl_->device.recommendedMaxWorkingSetSize; }
 bool GpuDevice::SupportsBC() const { return impl_->device.supportsBCTextureCompression; }

@@ -530,7 +530,11 @@ public:
     // `quit` is set, because the host may hold the executor lock while it stops that thread.
     void HostEvent(const std::atomic<bool>& quit);
     // How many things HostEvent may still be called for: while there are any, guest threads that all wait are not a deadlock. Lock held.
-    void SetHostEventsPending(size_t n) { host_events_pending_ = n; }
+    // Each source counts its own.
+    void SetHostEventsPending(const void* who, size_t n) {
+        if (n) host_events_pending_[who] = n;
+        else host_events_pending_.erase(who);
+    }
     // Long host work that touches no guest-visible state (a network exchange, generating a key): `work` runs on a host thread
     // while the current guest thread waits without the execution token, so the others, the audio mixer among them, keep running.
     // It must own what it uses (shared_ptr captures): when the thread is killed meanwhile, it is left to finish alone. Guest
@@ -942,7 +946,7 @@ private:
     friend struct X64InlineCall;
     bool OnlyWaitersLeft();
     bool host_event_ = false;        // HostEvent: whoever leaves its wait next looks at the others too
-    size_t host_events_pending_ = 0;
+    std::map<const void*, size_t> host_events_pending_;
     void NoteImportHold(const Trampoline& t, uint64_t ns); // MACKY_X64_LOCK_TRACE=<s>: imports by calls and by time
     std::map<const Trampoline*, std::pair<uint64_t, uint64_t>> import_holds_;
     void ReportDeadlock(X64Thread& t);

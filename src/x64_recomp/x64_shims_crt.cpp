@@ -2813,8 +2813,10 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
 } // namespace
 
 // Pollers must not own the state they poll (capture it weakly): the registry entry outlives the executor.
-void X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll) {
-    if (auto hooks = WaitHooksOf(ex)) hooks->pollers.push_back(std::move(poll)); // registration time: no wait is running
+bool X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll) {
+    auto hooks = WaitHooksOf(ex);
+    if (hooks) hooks->pollers.push_back(std::move(poll)); // registration time, or the lock held: no wait is being looked at
+    return hooks != nullptr;
 }
 
 bool X64SetEventHandleState(X64HybridExecutor& ex, uint64_t handle, bool signaled) {

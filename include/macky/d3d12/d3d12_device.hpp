@@ -403,6 +403,8 @@ public:
     // Completed, or signaled by a submission already on the Metal queue (everything after it executes later): what
     // satisfies a queue Wait for `value`, and what WaitForValue can wait for.
     bool Reaches(uint64_t value);
+    // The submission whose completion takes the fence to `value`; 0 when it is there already or nothing queued gets it there.
+    gpu::GpuTimeline TimelineOf(uint64_t value);
 
 private:
     friend class D3D12Device;

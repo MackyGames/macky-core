@@ -18,6 +18,7 @@
 #include "macky/dev_console.hpp"
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 #include "../render_core/frontends/d3d12/d3d12_frame_trace.hpp"
 
@@ -25,11 +26,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -174,6 +178,58 @@ const Iid kIidHeap = MakeIid(0x6b3b2502, 0x6e51, 0x45b3, 0x90, 0xee, 0x98, 0x84,
 const Iid kIidHeap1 = MakeIid(0x572f7389, 0x2168, 0x49e3, 0x96, 0x93, 0xd6, 0xdf, 0x58, 0x71, 0xbf, 0x6d);
 const Iid kIidQueryHeap = MakeIid(0x0d9658ae, 0xed45, 0x469e, 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4);
 const Iid kIidCommandSignature = MakeIid(0xc36a797c, 0xec80, 0x4f0a, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1);
+
+// Concurrent mode: a host thread that waits for the GPU and tells the executor when a submission some guest wait depends on
+// is done. The guest thread that asked for the event goes on meanwhile, as on Windows: a renderer registers it right after
+// the Signal and only waits a frame later, so blocking it there would make the CPU and the GPU take turns.
+class FenceWatch {
+public:
+    FenceWatch(X64HybridExecutor& ex, const gpu::GpuDevice& gpu) : ex_(ex), gpu_(gpu), thread_([this] { Loop(); }) {}
+    ~FenceWatch() {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            quit_.store(true, std::memory_order_relaxed);
+        }
+        cv_.notify_one();
+        thread_.join();
+    }
+    FenceWatch(const FenceWatch&) = delete;
+    FenceWatch& operator=(const FenceWatch&) = delete;
+    void Arm(gpu::GpuTimeline t) {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            armed_.insert(t);
+        }
+        cv_.notify_one();
+    }
+    // Something armed was reached since the last call.
+    bool Take() { return due_.load(std::memory_order_relaxed) && due_.exchange(false, std::memory_order_acquire); }
+
+private:
+    void Loop() {
+        std::unique_lock<std::mutex> lock(mu_);
+        for (;;) {
+            cv_.wait(lock, [this] { return quit_.load(std::memory_order_relaxed) || !armed_.empty(); });
+            if (quit_.load(std::memory_order_relaxed)) return;
+            const gpu::GpuTimeline t = *armed_.begin();
+            lock.unlock();
+            const bool reached = gpu_.WaitReached(t, 5); // short: an earlier one may be armed meanwhile, or the device lost
+            if (reached) {
+                due_.store(true, std::memory_order_release); // before the lock: a thread that blocks after it sees this
+                ex_.HostEvent(quit_);
+            }
+            lock.lock();
+            if (reached) armed_.erase(armed_.begin(), armed_.upper_bound(t));
+        }
+    }
+    X64HybridExecutor& ex_;
+    const gpu::GpuDevice& gpu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::set<gpu::GpuTimeline> armed_;
+    std::atomic<bool> quit_{false}, due_{false};
+    std::thread thread_; // last: it uses all the others
+};
 
 // ---- Objects --------------------------------------------------------------------------------
 enum class Kind : uint8_t {
@@ -767,8 +823,14 @@ private:
     uint64_t live_device_ = 0;  // D3D12CreateDevice returns the same device while it lives
     struct FenceEvent {
         uint64_t fence, value, event;
+        bool watched = false;
     };
     std::vector<FenceEvent> fence_events_;
+    std::unique_ptr<FenceWatch> fence_watch_;   // concurrent mode, from the first wait for the GPU on
+    int fence_poller_ = -1;                     // whether the waits call PollFences (-1: not asked yet)
+    // Has the watch report the submission that takes `f` to `value`. false: serial mode, or no wait could see the event.
+    bool WatchFence(Obj* f, uint64_t value);
+    void PollFences();
     std::weak_ptr<Bridge> self_;
     // DXGI outputs as last enumerated (IDXGIOutput objects index into it) and the budget
     // notification cookies (IDXGIAdapter3).
@@ -815,6 +877,7 @@ uint32_t Bridge::Release(uint64_t va) {
 // The order Destroy uses inside one object, across all of them: a texture or a list gives its memory back to the device,
 // and in the order of the table the device could go first (SIGSEGV in GpuDevice::Destroy on every forced close).
 void Bridge::DropAll() {
+    fence_watch_.reset();   // it waits on the device
     auto all = [this](auto member) {
         for (auto& kv : objs_) ((*kv.second).*member).reset();
     };
@@ -838,7 +901,10 @@ void Bridge::DropAll() {
 }
 
 void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
-    if (o->kind == Kind::Device && live_device_ == o->va) live_device_ = 0;
+    if (o->kind == Kind::Device && live_device_ == o->va) {
+        live_device_ = 0;
+        fence_watch_.reset();
+    }
     if (o->back_buffer_of) {
         if (Obj* sc = Find(o->back_buffer_of))
             for (uint64_t& b : sc->buffers)
@@ -2883,14 +2949,52 @@ void Bridge::RefreshReadbacks() {
     }
 }
 
-// The guest runs a single thread: an event whose value a queued signal can reach is set now,
+// Serial mode: the guest runs a single thread, so an event whose value a queued signal can reach is set now,
 // after waiting for that GPU work, instead of from a completion callback the guest could never
 // observe concurrently anyway. Values nothing has signaled yet stay registered.
+bool Bridge::WatchFence(Obj* f, uint64_t value) {
+    if (ex_.ThreadMode() != X64ThreadMode::Concurrent) return false;
+    if (fence_poller_ < 0)
+        fence_poller_ = X64AddWaitPoller(ex_, [weak = self_](X64HybridExecutor&) {
+            if (const auto b = weak.lock()) b->PollFences();
+        });
+    const Obj* d = Find(live_device_);
+    if (!fence_poller_ || !d || !d->dev) return false;
+    const gpu::GpuTimeline t = f->fence->TimelineOf(value);
+    if (!t) return false;
+    if (!fence_watch_) fence_watch_ = std::make_unique<FenceWatch>(ex_, d->dev->Gpu());
+    fence_watch_->Arm(t);
+    return true;
+}
+
+// Called by the guest's waits, with the lock: sets the events of the values the GPU has reached.
+void Bridge::PollFences() {
+    if (!fence_watch_ || !fence_watch_->Take()) return;
+    RefreshReadbacks(); // before anybody can see an event
+    size_t left = 0;
+    for (size_t i = 0; i < fence_events_.size();) {
+        const FenceEvent fe = fence_events_[i];
+        Obj* f = Get(fe.fence, Kind::Fence);
+        if (!f || f->fence->GetCompletedValue() < fe.value) {
+            left += fe.watched;
+            ++i;
+            continue;
+        }
+        fence_events_.erase(fence_events_.begin() + static_cast<long>(i));
+        if (!X64SetEventHandleState(ex_, fe.event, true)) Pending("ID3D12Fence::SetEventOnCompletion with a handle that is no event", 0);
+    }
+    ex_.SetHostEventsPending(this, left);
+}
+
 bool Bridge::FireFenceEvents() {
     for (size_t i = 0; i < fence_events_.size();) {
         Obj* f = Get(fence_events_[i].fence, Kind::Fence);
         bool reached = f && f->fence->GetCompletedValue() >= fence_events_[i].value;
-        if (f && !reached && f->fence->WaitForValue(fence_events_[i].value) == dxgi::S_OK) {
+        if (f && !reached && !fence_events_[i].watched && WatchFence(f, fence_events_[i].value)) {
+            fence_events_[i].watched = true;
+            ex_.SetHostEventsPending(this, 1);
+        }
+        if (f && !reached && !fence_events_[i].watched && f->fence->WaitForValue(fence_events_[i].value) == dxgi::S_OK) {
             RefreshReadbacks();
             reached = true;
         }
@@ -3002,20 +3106,25 @@ Impl Bridge::FenceImpl() {
         if (!FireFenceEvents()) return ~0ull;
         return hr;
     };
-    // SetEventOnCompletion(Value, hEvent). hEvent == NULL blocks until the value is reached. With
-    // an event: the guest runs one thread, so when a queued signal can reach the value the bridge
-    // waits for the GPU now and sets the event (kernel32!SetEvent through the guest import);
-    // otherwise the event is set by the later Signal that reaches it.
+    // SetEventOnCompletion(Value, hEvent). hEvent == NULL blocks until the value is reached. With an event: concurrent mode
+    // returns at once and FenceWatch has it set when the GPU gets there. Serial mode runs one guest thread, so when a queued
+    // signal can reach the value the bridge waits for the GPU now and sets the event (kernel32!SetEvent through the guest
+    // import). Either way a value nothing has signaled yet waits for the later Signal that reaches it.
     m["SetEventOnCompletion"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* f = Get(e.Arg(0), Kind::Fence);
         if (!f) return kInvalidArg;
         const uint64_t va = f->va, value = e.Arg(1), ev = e.Arg(2);
+        if (ev && ex_.ThreadMode() == X64ThreadMode::Concurrent) {
+            fence_events_.push_back({va, value, ev});
+            return FireFenceEvents() ? kOk : ~0ull;
+        }
         // The GPU may need tens of ms: the other threads (the audio mixer) run meanwhile.
         if (f->fence->GetCompletedValue() < value && f->fence->Reaches(value)) {
             const auto ready = [this, va, value] {
                 Obj* o = Get(va, Kind::Fence);
                 return !o || o->fence->GetCompletedValue() >= value || !o->fence->Reaches(value);
             };
+            WatchFence(f, value);
             if (!e.WaitOnHost(ready, "ID3D12Fence::SetEventOnCompletion")) return kFail; // the run is stopping
             f = Get(va, Kind::Fence);
             if (!f) return kInvalidArg;

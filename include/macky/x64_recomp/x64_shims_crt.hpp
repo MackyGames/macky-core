@@ -74,7 +74,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 // on. `poll` runs with the execution token held every time a WaitFor* / NtWaitFor* checks its objects, before the check:
 // it may complete I/O in guest memory and signal events. Pollers live as long as the registration (a new
 // RegisterX64CrtAndKernelBaseShims on the same executor drops them).
-void X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll);
+bool X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll);
 // SetEvent / ResetEvent on a kernel event handle from another shim module (token held). False if `handle` is not an event.
 bool X64SetEventHandleState(X64HybridExecutor& ex, uint64_t handle, bool signaled);
 
