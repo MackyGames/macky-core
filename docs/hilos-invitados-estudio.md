@@ -526,6 +526,21 @@ At full resolution with High textures the GPU was at 48 %: the processor is stil
 
 **Tests:** `x64_lifter_roots` (32 windows used in turn do not ask the executor again; fails with a table of 8; an access across the end of a window; the end of a segment) and `x64_concurrent` (the compiled module has no `OUTLINED_FUNCTION`; fails without the flag).
 
+### 12.2f Out of the lock, out of the GPU's way, and the heat (2026-12-24, lote 130)
+
+Everything on High, 3024x1964, 14-inch M4 Pro on its charger, energy mode Automatic.
+
+- `6f1d48e`: command list recording, descriptor writes and copies, `__RTDynamicCast` and `WideCharToMultiByte` are inline imports. Calls that take the executor lock: 261k → 59k per second.
+- `165403b`: `SetEventOnCompletion` no longer waits in the guest thread. The GPU was idle 10 of every 22 ms.
+- `4327908`: lists go to Metal in groups. No measurable gain (46.1 and 42.3 against 41.1 frames/s).
+- `fea2712`: typeless render targets keep lossless compression. GPU memory traffic 2329 and 2247 → 1387 and 1476 MB per frame, GPU time 20.2 and 19.2 → 16.2 and 16.6 ms, still match 49.0 and 51.6 → 58.9 and 58.5 frames/s (cooled Mac, 30 s, random map).
+
+**What limits it now is heat.** A still match starts at 58-60 frames/s, begins to fall about 30 s after the measurement starts and is near 25 after two minutes (run 27), with the whole Mac going from 76 to 35 W, thermal pressure level 2 and the GPU busy only 55-70 %: the processor and the GPU have both been slowed down. Not tried: energy mode High Power.
+
+**Ruled out:** merging full-screen clears and letting vertex work overlap the previous pass (alternated every 12 s inside one match, run 19: no step in frames/s or watts between phases). Moving the anti-tamper's threads to the efficiency cores is **open**: its measurement was void.
+
+**A void measurement to learn from:** the still matches of runs 12, 13, 14, 17 and 18 (11, 15 and 16 kept no captures) had the camera off the map, on a black screen, because the resting cursor scrolled it. Any figure of a scene needs a capture of that scene; the scripts now refuse to start, and void the run, when it is black.
+
 ### 12.3 Tests
 
 `x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
