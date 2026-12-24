@@ -541,6 +541,12 @@ Everything on High, 3024x1964, 14-inch M4 Pro on its charger, energy mode Automa
 
 **A void measurement to learn from:** the still matches of runs 12, 13, 14, 17 and 18 (11, 15 and 16 kept no captures) had the camera off the map, on a black screen, because the resting cursor scrolled it. Any figure of a scene needs a capture of that scene; the scripts now refuse to start, and void the run, when it is black.
 
+**Lote 130, run 37 (2026-12-24, High, 3024x1964, High Power mode, charger).** One still match, four variants switched every 5 s, 0 GPU failures. Median GPU time per frame: base 17.89 ms; empty lists not sent 17.69; vertex work overlapping the pass before 17.96; grouped clears 17.07 (two samples only: 15.85 and 18.29). Samples of one variant spread by 1 ms or more, so none of these gains is proven. Empty lists stay skipped because the micro-test shows a cost (0.73 ms for 48); the other two were left out (`ab-variantes.patch` in the run folder).
+
+- **Cold, the GPU is the limit:** 97-98 % busy, 53-58 frames/s. 60 needs less than 16.7 ms.
+- **Hot, the limit moves to the CPU:** at thermal level 2 the P cores fall from about 3.5 to 1.9 GHz and the match to 33-37 frames/s with the GPU 72-77 % busy. High Power mode does not prevent it.
+- **CPU profile (run 30, waits excluded):** 57 % translated game code, 28 % the executor, spread over many small functions. The thread that interprets the anti-tamper's code is about 12 %.
+
 ### 12.3 Tests
 
 `x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
