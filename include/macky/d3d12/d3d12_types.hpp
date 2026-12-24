@@ -199,13 +199,16 @@ struct D3D12_RENDER_TARGET_VIEW_DESC {
 enum D3D12_DSV_DIMENSION : uint32_t {
     D3D12_DSV_DIMENSION_UNKNOWN = 0,
     D3D12_DSV_DIMENSION_TEXTURE2D = 3,
+    D3D12_DSV_DIMENSION_TEXTURE2DARRAY = 4,
 };
 
-struct D3D12_DEPTH_STENCIL_VIEW_DESC {
+struct D3D12_DEPTH_STENCIL_VIEW_DESC {   // 24 bytes
     DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
     D3D12_DSV_DIMENSION ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
     uint32_t Flags = 0;
     uint32_t MipSlice = 0;
+    uint32_t FirstArraySlice = 0;   // Texture2DArray only
+    uint32_t ArraySize = 1;
 };
 
 // ---- Shader-visible views (CBV / SRV / UAV / sampler), Windows x64 layouts -------------------

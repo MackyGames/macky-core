@@ -768,7 +768,7 @@ void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
     };
     for (size_t i = 0; i < color_clears_.size();) {
         const ColorClear& c = color_clears_[i];
-        if (only && c.texture != only) {
+        if (only && c.texture != only && c.owner != only) {
             ++i;
             continue;
         }
@@ -783,7 +783,7 @@ void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
     }
     for (size_t i = 0; i < depth_clears_.size();) {
         const DepthClear& c = depth_clears_[i];
-        if (only && c.texture != only) {
+        if (only && c.texture != only && c.owner != only) {
             ++i;
             continue;
         }
@@ -938,7 +938,7 @@ void D3D12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE
             return;
         }
     }
-    ColorClear c{d->texture, {rgba[0], rgba[1], rgba[2], rgba[3]}};
+    ColorClear c{d->texture, d->resource->Texture(), {rgba[0], rgba[1], rgba[2], rgba[3]}};
     color_clears_.push_back(c);
 }
 
@@ -963,7 +963,7 @@ void D3D12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE
         c.stencil |= cs;
         return;
     }
-    depth_clears_.push_back({d->texture, cd, cs, depth, stencil});
+    depth_clears_.push_back({d->texture, d->resource->Texture(), cd, cs, depth, stencil});
 }
 
 // ---- UAV clears ----------------------------------------------------------------------------
@@ -3053,16 +3053,20 @@ void D3D12Device::CreateDepthStencilView(D3D12Resource* resource, const D3D12_DE
         return;
     }
     GpuTexture* target = resource->Texture();
-    if (desc && desc->MipSlice != 0) {
+    // One level and one slice (the bridge reports array sizes > 1 as pending). AoM Retold draws each shadow cascade
+    // through its own slice of one array.
+    const bool array = desc && desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    if (desc && (desc->MipSlice != 0 || array)) {
         GpuTextureViewDesc v;
         v.format = f;
         v.type = GpuTextureType::Tex2D;
         v.base_level = desc->MipSlice;
         v.level_count = 1;
+        v.base_slice = array ? desc->FirstArraySlice : 0;
         v.slice_count = 1;
         target = gpu_->GetTextureView(resource->Texture(), v);
         if (!target) {
-            Log("CreateDepthStencilView: mip slice out of range");
+            Log("CreateDepthStencilView: mip or array slice out of range");
             return;
         }
     }

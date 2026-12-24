@@ -527,6 +527,49 @@ void TestTypeless(Ctx& c) {
     std::printf("[test_d3d12_resources] TYPELESS: UNORM / SRGB views, BC1/BGRA8/R16 families, D24 as D32S8 OK\n");
 }
 
+// Shadow cascades: one depth array, a DSV per slice, a clear per slice and a transition to read it. Each clear must land
+// in its own slice, and before the read although nothing was drawn.
+void TestDepthArraySlices(Ctx& c) {
+    D3D12_HEAP_PROPERTIES def, rb;
+    def.Type = D3D12_HEAP_TYPE_DEFAULT;
+    rb.Type = D3D12_HEAP_TYPE_READBACK;
+    auto tex = c.dev->CreateCommittedResource(def, 0, Tex2D(16, 16, 4, 1, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr);
+    assert(tex && tex->Texture()->desc.format == gpu::GpuFormat::D32Float);
+    D3D12_DESCRIPTOR_HEAP_DESC hd;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    hd.NumDescriptors = 4;
+    auto heap = c.dev->CreateDescriptorHeap(hd);
+    const size_t inc = c.dev->GetDescriptorHandleIncrementSize(hd.Type);
+    auto handle = [&](uint32_t s) { return D3D12_CPU_DESCRIPTOR_HANDLE{heap->GetCPUDescriptorHandleForHeapStart().ptr + s * inc}; };
+    for (uint32_t s = 0; s < 4; ++s) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        d.FirstArraySlice = s;
+        c.dev->CreateDepthStencilView(tex.get(), &d, handle(s));
+    }
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[4];
+    uint64_t total = 0;
+    assert(D3D12GetCopyableFootprints(tex->GetDesc(), 0, 4, 0, fp, nullptr, nullptr, &total));
+    auto readback = c.dev->CreateCommittedResource(rb, 0, Buffer(total), D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+    c.Begin();
+    for (uint32_t s = 0; s < 4; ++s)
+        c.list->ClearDepthStencilView(handle(s), D3D12_CLEAR_FLAG_DEPTH, 0.125f * static_cast<float>(s + 1), 0, 0, nullptr);
+    c.Barrier(tex.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (uint32_t s = 0; s < 4; ++s) c.list->CopyTextureRegion(Placed(readback.get(), fp[s]), 0, 0, 0, Sub(tex.get(), s), nullptr);
+    c.Submit();
+    const auto* p = static_cast<const uint8_t*>(readback->Buffer()->cpu);
+    for (uint32_t s = 0; s < 4; ++s)
+        for (uint32_t y = 0; y < 16; ++y)
+            for (uint32_t x = 0; x < 16; ++x) {
+                float v = 0;
+                std::memcpy(&v, p + fp[s].Offset + y * fp[s].Footprint.RowPitch + x * 4, 4);
+                assert(v == 0.125f * static_cast<float>(s + 1));
+            }
+    std::printf("[test_d3d12_resources] depth array: a DSV and a clear per slice OK\n");
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +590,7 @@ int main() {
     TestCrossFormatCopies(c);
     TestHeaps(c);
     TestTypeless(c);
+    TestDepthArraySlices(c);
     std::printf("[test_d3d12_resources] OK (timeline %llu)\n",
                 static_cast<unsigned long long>(device->Gpu().CompletedValue()));
     return 0;

@@ -677,12 +677,15 @@ private:
         uint32_t before;
         uint32_t after;
     };
+    // `owner`: the resource's own texture; `texture` may be a view of one of its levels or slices.
     struct ColorClear {
         gpu::GpuTexture* texture;
+        const gpu::GpuTexture* owner;
         float rgba[4];
     };
     struct DepthClear {
         gpu::GpuTexture* texture;
+        const gpu::GpuTexture* owner;
         bool depth;
         bool stencil;
         float depth_value;

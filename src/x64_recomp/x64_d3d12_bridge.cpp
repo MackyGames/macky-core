@@ -1657,7 +1657,7 @@ static_assert(sizeof(D3D12_HEAP_PROPERTIES) == 20, "D3D12_HEAP_PROPERTIES layout
 static_assert(sizeof(D3D12_COMMAND_QUEUE_DESC) == 16 && sizeof(D3D12_DESCRIPTOR_HEAP_DESC) == 16, "desc layout");
 static_assert(sizeof(D3D12_VIEWPORT) == 24 && sizeof(D3D12_RECT) == 16, "viewport / rect layout");
 static_assert(sizeof(D3D12_VERTEX_BUFFER_VIEW) == 16 && sizeof(D3D12_INDEX_BUFFER_VIEW) == 16, "view layout");
-static_assert(sizeof(D3D12_DEPTH_STENCIL_VIEW_DESC) == 16, "DSV desc: Format, ViewDimension, Flags, MipSlice");
+static_assert(sizeof(D3D12_DEPTH_STENCIL_VIEW_DESC) == 24, "DSV desc: Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize");
 
 // D3D12_FEATURE values used below (d3d12.h; Wine d3d12.idl, enum D3D12_FEATURE).
 constexpr uint32_t kFeatureOptions = 0, kFeatureArchitecture = 1, kFeatureFeatureLevels = 2, kFeatureFormatSupport = 3,
@@ -2188,7 +2188,9 @@ Impl Bridge::DeviceImpl() {
         D3D12_DEPTH_STENCIL_VIEW_DESC desc{};
         if (e.Arg(2)) {
             e.ReadMem(e.Arg(2), &desc, sizeof(desc));
-            if (desc.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D)
+            if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
+                if (desc.ArraySize != 1) Pending("ID3D12Device::CreateDepthStencilView array size > 1", 0);
+            } else if (desc.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D)
                 Pending("ID3D12Device::CreateDepthStencilView dimension " + std::to_string(desc.ViewDimension), 0);
         }
         d->dev->CreateDepthStencilView(HostResource(e.Arg(1)), e.Arg(2) ? &desc : nullptr,
