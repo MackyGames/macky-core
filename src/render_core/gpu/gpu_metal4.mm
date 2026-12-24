@@ -455,6 +455,84 @@ uint64_t TraceSlowNs() {
     return ns;
 }
 
+// MACKY_GPU_PASS_TIMES=<file>: once <file> exists, the GPU time of every pass and dispatch of the next frames, summed by
+// name and printed once. A pass costs from the end of the work before it to its own end: encoders wait for each other
+// (OpenBarrier), so the times add up. "(start of a list)" holds the time the GPU had nothing to do.
+class PassClock {
+public:
+    static PassClock& Get() {
+        static PassClock c;
+        return c;
+    }
+    // Slot for a stamp named `name`, or -1 when not recording.
+    int Take(id<MTLDevice> device, std::string name) {
+        if (path_.empty() || done_.load(std::memory_order_relaxed)) return -1;
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (!heap_) {
+            if (::access(path_.c_str(), F_OK) != 0) return -1;
+            MTL4CounterHeapDescriptor* d = [MTL4CounterHeapDescriptor new];
+            d.type = MTL4CounterHeapTypeTimestamp;
+            d.count = kStamps;
+            NSError* err = nil;
+            heap_ = [device newCounterHeapWithDescriptor:d error:&err];
+            if (!heap_) {
+                std::fprintf(stderr, "[gpu] pass times: no counter heap (%s)\n", err.localizedDescription.UTF8String);
+                done_ = true;
+                return -1;
+            }
+            [heap_ invalidateCounterRange:NSMakeRange(0, kStamps)];
+            names_.reserve(kStamps);
+            hz_ = static_cast<double>([device queryTimestampFrequency]);
+        }
+        if (names_.size() == kStamps) return -1;
+        names_.push_back(std::move(name));
+        return static_cast<int>(names_.size()) - 1;
+    }
+    id<MTL4CounterHeap> Heap() const { return heap_; }
+    // The commit of timeline `t` ended on the GPU.
+    void Finished(GpuTimeline t) {
+        if (path_.empty() || done_.load(std::memory_order_relaxed)) return;
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (names_.size() < kStamps) return;
+        if (!last_) last_ = t + 64;   // lists still being recorded may hold stamps
+        if (t < last_ || done_.exchange(true)) return;
+        NSData* data = [heap_ resolveCounterRange:NSMakeRange(0, kStamps)];
+        if (!data) return;
+        const auto* e = static_cast<const MTL4TimestampHeapEntry*>(data.bytes);
+        std::vector<std::pair<uint64_t, uint32_t>> order;
+        for (uint32_t i = 0; i < kStamps; ++i)
+            if (e[i].timestamp) order.emplace_back(e[i].timestamp, i);
+        std::sort(order.begin(), order.end());
+        std::map<std::string, std::pair<uint32_t, uint64_t>> sum;
+        for (size_t i = 1; i < order.size(); ++i) {
+            auto& s = sum[names_[order[i].second]];
+            ++s.first;
+            s.second += order[i].first - order[i - 1].first;
+        }
+        std::vector<std::pair<uint64_t, std::string>> by;
+        for (const auto& [name, s] : sum) by.emplace_back(s.second, name);
+        std::sort(by.rbegin(), by.rend());
+        const double all = order.empty() ? 0.0 : double(order.back().first - order.front().first);
+        std::fprintf(stderr, "[gpu] pass times: %zu stamps in %.1f ms\n", order.size(), all / hz_ * 1e3);
+        for (const auto& [ticks, name] : by)
+            std::fprintf(stderr, "[gpu] pass time %5.1f %% %8.3f ms each, %5u times: %s\n", 100.0 * double(ticks) / std::max(all, 1.0),
+                         double(ticks) / hz_ * 1e3 / sum[name].first, sum[name].first, name.c_str());
+    }
+
+private:
+    PassClock() {
+        if (const char* e = std::getenv("MACKY_GPU_PASS_TIMES")) path_ = e;
+    }
+    static constexpr uint32_t kStamps = 4096;
+    std::string path_;
+    std::mutex mu_;
+    std::atomic<bool> done_{false};
+    id<MTL4CounterHeap> heap_;
+    std::vector<std::string> names_;
+    double hz_ = 1.0;
+    GpuTimeline last_ = 0;
+};
+
 struct GpuDevice::Impl {
     // Several threads may record at once, each on its own list, while another creates views (D3D12). What lists share is
     // behind these two; everything else of the device still has one caller at a time. Leaves: nothing is called out from inside.
@@ -484,9 +562,16 @@ struct GpuDevice::Impl {
     GpuTimeline committed = 0;
     static constexpr size_t kMostHeld = 16;
     void CommitHeld() {
-        if (held.empty()) return;
-        CommitResidency();
         const GpuTimeline t = submitted;
+        if (held.empty()) {
+            // Only lists without work since the last commit: they end when the work before them does.
+            if (t > committed && !lose_for_test) {
+                [queue signalEvent:event value:t];
+                committed = t;
+            }
+            return;
+        }
+        CommitResidency();
         [queue commit:held.data() count:held.size() options:CommitOptions(t, std::move(held_work))];
         [queue signalEvent:event value:t];
         held.clear();
@@ -606,6 +691,7 @@ struct GpuDevice::Impl {
             counters->ns_last.store(ns, std::memory_order_relaxed);
             counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
             counters->completed.fetch_add(1, std::memory_order_relaxed);
+            PassClock::Get().Finished(t);
             if (f.error) {
                 counters->last_failed.store(t, std::memory_order_relaxed);
                 const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1769,6 +1855,8 @@ struct GpuCommandList::Impl {
     id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
     double drawable_min_duration = 0.0;      // presentAfterMinimumDuration (SyncInterval >= 2)
     std::string work;                        // MACKY_GPU_TRACE_SLOW: passes and dispatches of this list
+    bool has_work = false;                   // an encoder was opened since BeginCommandList
+    int pass_stamp = -1;                     // MACKY_GPU_PASS_TIMES: slot of the open render pass
 
     void Note(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
         char b[256];
@@ -1777,6 +1865,13 @@ struct GpuCommandList::Impl {
         std::vsnprintf(b, sizeof b, fmt, ap);
         va_end(ap);
         if (work.size() < 60000) work += b;
+    }
+
+    void StampDispatch() {
+        char name[48];
+        std::snprintf(name, sizeof(name), "dispatch cs:%016llx", static_cast<unsigned long long>(compute->shader));
+        const int i = PassClock::Get().Take(dev->device, name);
+        if (i >= 0) [blit writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:PassClock::Get().Heap() atIndex:NSUInteger(i)];
     }
 
     void OpenBarrier(id<MTL4CommandEncoder> enc, MTLStages before) {
@@ -1800,6 +1895,7 @@ struct GpuCommandList::Impl {
         assert(!render && "transfer and compute commands are not allowed inside a render pass");
         if (blit) return;
         blit = [cb computeCommandEncoder];
+        has_work = true;
         OpenBarrier(blit, MTLStageBlit | MTLStageDispatch);
         encoder_work = 0;
         encoder_compute = nullptr;
@@ -1892,6 +1988,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
         rp.visibilityResultBuffer = L.dev->visibility;
         rp.visibilityResultType = MTLVisibilityResultTypeAccumulate;   // queries may span passes
         L.render = [L.cb renderCommandEncoderWithDescriptor:rp];
+        L.has_work = true;
         assert(L.render && "renderCommandEncoderWithDescriptor failed");
     }
     if (TraceSlowNs()) {
@@ -1900,6 +1997,13 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
                t ? t->desc.width : 0, t ? t->desc.height : 0, d.color_count, d.depth_stencil != nullptr);
     }
     L.OpenBarrier(L.render, MTLStageVertex | MTLStageFragment);
+    {
+        const GpuTexture* t = d.color_count && d.color[0].tex ? d.color[0].tex : d.depth_stencil;
+        NSString* label = t ? static_cast<const TextureImpl*>(t)->tex.label : nil;
+        L.pass_stamp = PassClock::Get().Take(L.dev->device, std::string("pass ") + (label ? label.UTF8String : "?") + " " +
+                                                                std::to_string(t ? t->desc.width : 0) + " colors " +
+                                                                std::to_string(d.color_count) + (d.depth_stencil ? " depth" : ""));
+    }
     [L.render setArgumentTable:L.vtable atStages:MTLRenderStageVertex];
     [L.render setArgumentTable:L.ftable atStages:MTLRenderStageFragment];
     [L.render setArgumentTable:L.mtable atStages:MTLRenderStageObject | MTLRenderStageMesh];
@@ -2036,6 +2140,7 @@ void GpuCommandList::Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t gro
     if (TraceSlowNs()) L.Note("\n  dispatch %ux%ux%u of %ux%ux%u cs:%016llx", groups_x, groups_y, groups_z, t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
            threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+    L.StampDispatch();
 }
 
 void GpuCommandList::DispatchIndirect(uint64_t args) {
@@ -2046,6 +2151,7 @@ void GpuCommandList::DispatchIndirect(uint64_t args) {
     const uint32_t* t = L.compute->threads;
     if (TraceSlowNs()) L.Note("\n  dispatch indirect of %ux%ux%u cs:%016llx", t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroupsWithIndirectBuffer:args threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+    L.StampDispatch();
 }
 
 namespace {
@@ -2429,6 +2535,12 @@ void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
 
 void GpuCommandList::EndRenderPass() {
     if (!impl_->render) return;
+    if (impl_->pass_stamp >= 0)
+        [impl_->render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                          afterStage:MTLRenderStageFragment
+                                            intoHeap:PassClock::Get().Heap()
+                                             atIndex:NSUInteger(impl_->pass_stamp)];
+    impl_->pass_stamp = -1;
     [impl_->render endEncoding];
     impl_->render = nil;
     impl_->pipeline = nullptr;
@@ -3514,6 +3626,9 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     L.cb = [I.device newCommandBuffer];
     L.cb.label = [NSString stringWithFormat:@"macky.gpu.cb.%llu", static_cast<unsigned long long>(I.submitted + 1)];
     [L.cb beginCommandBufferWithAllocator:L.allocator->alloc];
+    if (const int i = PassClock::Get().Take(I.device, "(start of a list)"); i >= 0)
+        [L.cb writeTimestampIntoHeap:PassClock::Get().Heap() atIndex:NSUInteger(i)];
+    L.has_work = false;
     L.pending_after = 0;
     L.pending_before = 0;
     L.pipeline = nullptr;
@@ -3545,9 +3660,10 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list, bool hold) {
         I.fb->errors.fetch_add(1, std::memory_order_relaxed);
         I.fb->last_failed.store(t, std::memory_order_relaxed);
     } else {
-        I.held.push_back(L.cb);
+        // A list that opened no encoder is not sent: the GPU spends about 15 us on each one, and AoM closes some 60 a frame (0.2-0.9 ms less in the match).
+        if (L.has_work || L.drawable) I.held.push_back(L.cb);
         if (I.held_work.size() < 60000) I.held_work += L.work;
-        if (!hold || L.drawable || I.held.size() >= Impl::kMostHeld) I.CommitHeld();
+        if (!hold || L.drawable || t - I.committed >= Impl::kMostHeld) I.CommitHeld();
     }
     L.work.clear();
     if (L.drawable) {
@@ -3786,6 +3902,7 @@ bool GpuPresenter::Present(GpuCommandList* list, const GpuTexture* src, GpuScale
         rp.renderTargetWidth = target.width;
         rp.renderTargetHeight = target.height;
         id<MTL4RenderCommandEncoder> enc = [L.cb renderCommandEncoderWithDescriptor:rp];
+        L.has_work = true;
         if (!enc) return false;
         L.OpenBarrier(enc, MTLStageVertex | MTLStageFragment);
 

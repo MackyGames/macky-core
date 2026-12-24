@@ -847,12 +847,36 @@ int main() {
 
     {
         // Every commit reports: with one set of options for all of them only the first did, and GPU errors were invisible.
-        for (int i = 0; i < 8; ++i) dev->Submit(dev->BeginCommandList());
         dev->Wait(dev->SubmittedValue());
-        for (int i = 0; i < 400 && dev->GetFeedback().completed < dev->SubmittedValue(); ++i) usleep(5000);
-        const GpuDevice::Feedback fb = dev->GetFeedback();
-        assert(fb.completed == dev->SubmittedValue() && fb.errors == 0);
-        std::printf("[test_gpu_metal4] GPU feedback of every submission OK (%llu)\n", static_cast<unsigned long long>(fb.completed));
+        usleep(50000);   // the reports of earlier commits
+        const uint64_t before = dev->GetFeedback().completed;
+        GpuBuffer* a = dev->CreateBuffer(64, true);
+        GpuBuffer* b = dev->CreateBuffer(64, true);
+        for (int i = 0; i < 8; ++i) {
+            GpuCommandList* l = dev->BeginCommandList();
+            l->CopyBuffer(b->gpu_address, a->gpu_address, 64);
+            dev->Submit(l);
+        }
+        dev->Wait(dev->SubmittedValue());
+        for (int i = 0; i < 400 && dev->GetFeedback().completed < before + 8; ++i) usleep(5000);
+        assert(dev->GetFeedback().completed == before + 8 && dev->GetFeedback().errors == 0);
+
+        // A list without commands is not sent to the GPU, and still completes after the work before it.
+        const GpuTimeline from = dev->SubmittedValue();
+        std::memset(a->cpu, 0x5A, 64);
+        GpuCommandList* l = dev->BeginCommandList();
+        l->CopyBuffer(b->gpu_address, a->gpu_address, 64);
+        dev->Submit(l, true);
+        for (int i = 0; i < 5; ++i) dev->Submit(dev->BeginCommandList(), true);
+        dev->Wait(from + 6);
+        assert(dev->CompletedValue() == from + 6 && static_cast<const uint8_t*>(b->cpu)[63] == 0x5A);
+        for (int i = 0; i < 3; ++i) dev->Submit(dev->BeginCommandList());
+        assert(dev->WaitReached(from + 9, 5000));
+        usleep(50000);
+        assert(dev->GetFeedback().completed == before + 9);
+        dev->Destroy(a);
+        dev->Destroy(b);
+        std::printf("[test_gpu_metal4] GPU feedback of every submission, lists without commands OK\n");
     }
 
     {
