@@ -1,5 +1,7 @@
 #include "macky/x64_recomp/x64_files.hpp"
 
+#include "macky/mac_metadata.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -278,6 +280,7 @@ uint32_t GuestListDirectory(const GuestPathMap& map, const std::string& cwd, con
     while (const dirent* de = ::readdir(dp)) {
         const std::string name = de->d_name;
         if (name == "." || name == ".." || Utf8ToUtf16(name).size() > 259) continue; // cFileName holds 259 + NUL
+        if (!GuestWildcardMatch(pattern, name) || IsMacMetadataFile(d.host, name)) continue;
         struct stat st {};
         if (::stat((d.host + "/" + name).c_str(), &st) != 0) continue; // a dangling link lists nothing
         add(name, st);

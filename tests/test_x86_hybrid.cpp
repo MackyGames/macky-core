@@ -1370,7 +1370,7 @@ void TestSehUnhandled() {
 
 /**
  * FindFirstFileA/FindNextFileA, CreateDirectoryA and CopyFileA through the x86 shims on a VFS
- * game root. FindFirstFile: case-insensitive "*.sc4" (a.SC4, b.sc4; not c.txt, not AppleDouble
+ * game root. FindFirstFile: case-insensitive "*.sc4" (._e.sc4, a.SC4, b.sc4; not c.txt, not AppleDouble
  * "._d.sc4"), NTFS name order (N001 before N002 though created after), FILE_ATTRIBUTE_ARCHIVE
  * (0x20) for files and DIRECTORY (0x10) for folders, and failure on a trailing backslash.
  * CreateDirectoryA / CopyFileA were always-TRUE stubs that created and copied nothing: The Sims 2
@@ -1385,6 +1385,8 @@ void TestFindAndCopyFiles() {
     for (const char* f : {"b.sc4", "a.SC4", "c.txt", "._d.sc4"}) {
         std::ofstream(root / "T" / f, std::ios::binary) << "terrain:" << f;
     }
+    std::ofstream(root / "T" / "._d.sc4", std::ios::binary) << std::string("\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ", 24);
+    std::ofstream(root / "T" / "._e.sc4", std::ios::binary) << "terrain, not AppleDouble"; // the name alone hides nothing
     macky::Win32Vfs::Instance().SetGameRoot(root.string());
     macky::Win32Vfs::Instance().ClearCache();
 
@@ -1425,9 +1427,10 @@ void TestFindAndCopyFiles() {
     assert(res.halted_cleanly);
     auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
     auto name4 = [&](uint32_t va) { char n[5] = {}; assert(exec.ReadGuestBytes(va, n, 4)); return std::string(n); };
-    assert(rd(0x00402000u) == 2u);
-    assert(rd(0x00402004u) == 0x20u && name4(0x00402008u) == "a.SC");
-    assert(rd(0x0040200Cu) == 0x20u && name4(0x00402010u) == "b.sc");
+    assert(rd(0x00402000u) == 3u);
+    assert(rd(0x00402004u) == 0x20u && name4(0x00402008u) == "._e.");
+    assert(rd(0x0040200Cu) == 0x20u && name4(0x00402010u) == "a.SC");
+    assert(rd(0x00402014u) == 0x20u && name4(0x00402018u) == "b.sc");
     assert(rd(0x00402040u) == 2u);
     assert(rd(0x00402044u) == 0x10u && name4(0x00402048u) == "N001");
     assert(rd(0x0040204Cu) == 0x10u && name4(0x00402050u) == "N002");

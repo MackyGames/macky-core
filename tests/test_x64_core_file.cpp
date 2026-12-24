@@ -166,6 +166,18 @@ int main() {
         assert(g.Find("C:\\Game\\data.bin\\*", &err).empty() && err == 3);  // a file is not a folder
         assert(g.Find("C:\\Game\\*\\x", &err).empty() && err == 123);       // wildcard in the folder part
         assert(g.Find("", &err).empty() && err == 3);
+        // What macOS leaves on an exFAT disk is not the game's (AoM Retold: 21 "._*.bank" that FMOD rejects); a name alone hides nothing
+        std::filesystem::create_directories(root / "install" / "sub" / "banks");
+        const std::string apple_double("\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ", 24);
+        for (const char* n : {"music.bank", "._game.bank", "._", "._short.bank"}) std::ofstream(root / "install" / "sub" / "banks" / n) << "data of the game";
+        std::ofstream(root / "install" / "sub" / "banks" / "._short.bank", std::ios::trunc) << apple_double.substr(0, 4);
+        for (const char* n : {"._music.bank", "._sub"}) std::ofstream(root / "install" / "sub" / "banks" / n, std::ios::binary) << apple_double;
+        std::ofstream(root / "install" / "sub" / "banks" / ".DS_Store") << "Bud1";
+        assert(g.Find("C:\\Game\\sub\\banks\\*.bank") == (std::vector<std::string>{"._game.bank", "._short.bank", "music.bank"}));
+        assert(g.Find("C:\\Game\\sub\\banks\\*") == (std::vector<std::string>{".", "..", "._", "._game.bank", "._short.bank", "music.bank"}));
+        assert(g.Find("C:\\Game\\sub\\banks\\._music.bank", &err).empty() && err == 2);
+        assert(std::filesystem::exists(root / "install" / "sub" / "banks" / "._music.bank")); // hidden, never touched
+        std::filesystem::remove_all(root / "install" / "sub" / "banks");
         // WIN32_FIND_DATAW of the entries: attributes, size, times
         g.PutW(kName, "C:\\Game\\*");
         const uint64_t h = g.Call("FindFirstFileW", {kName, kFind});
