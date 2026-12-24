@@ -430,7 +430,10 @@ public:
     // Several lists may be open (begun, not submitted) at once, in any number: each holds its own
     // MTL4CommandAllocator from a device pool and its own ring view. Submit them in any order.
     GpuCommandList* BeginCommandList();
-    GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
+    // Commit + signalEvent(timeline). `hold`: the list may wait for the next ones and go with them in one commit, until
+    // Flush, a Submit without `hold` or a Wait for it; its timeline does not advance before that.
+    GpuTimeline Submit(GpuCommandList* list, bool hold = false);
+    void Flush(bool only_if_idle = false);       // held lists go now, or only when the GPU has nothing else to do
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
     GpuTimeline SubmittedValue() const;          // timeline of the last Submit
     // From any thread: whether the GPU is past `t`, after waiting for it up to `ms`. Delivers nothing.

@@ -476,6 +476,21 @@ struct GpuDevice::Impl {
 
     id<MTLSharedEvent> event;
     std::atomic<GpuTimeline> submitted{0};    // read by recording threads (Completed)
+    // Lists submitted with `hold`: they go to Metal in one commit, which costs the CPU as much as that of a single list.
+    std::vector<id<MTL4CommandBuffer>> held;
+    std::string held_work;
+    GpuTimeline committed = 0;
+    static constexpr size_t kMostHeld = 16;
+    void CommitHeld() {
+        if (held.empty()) return;
+        CommitResidency();
+        const GpuTimeline t = submitted;
+        [queue commit:held.data() count:held.size() options:CommitOptions(t, std::move(held_work))];
+        [queue signalEvent:event value:t];
+        held.clear();
+        held_work.clear();
+        committed = t;
+    }
 
     id<MTLResidencySet> residency;
     bool residency_dirty = false;
@@ -2744,6 +2759,7 @@ void GpuDevice::Impl::BeginFrame() {
     if (frame_started) slot = (slot + 1) % kFramesInFlight;
     frame_started = true;
     const GpuTimeline fence = slot_fence[slot];
+    if (fence > committed) CommitHeld();
     WaitFor(fence, "BeginFrame");
     ProcessCompleted();
     CollectIdleAllocator();
@@ -3442,7 +3458,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     return list;
 }
 
-GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
+GpuTimeline GpuDevice::Submit(GpuCommandList* list, bool hold) {
     Impl& I = *impl_;
     assert(list);
     GpuCommandList::Impl& L = *list->impl_;
@@ -3452,19 +3468,23 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     L.EndBlit();
     [L.cb endCommandBuffer];
-    I.CommitResidency();
     assert(L.active_query < 0 && "occlusion query still active at Submit");
     if (L.active_query >= 0) {
         L.ended_queries.push_back(static_cast<uint32_t>(L.active_query));
         L.active_query = -1;
     }
-    id<MTL4CommandBuffer> bufs[1] = {L.cb};
-    if (L.drawable) [I.queue waitForDrawable:L.drawable];
+    if (L.drawable) {
+        I.CommitHeld(); // only this list waits for the screen
+        [I.queue waitForDrawable:L.drawable];
+    }
+    const GpuTimeline t = ++I.submitted;
     if (I.lose_for_test) {
         I.fb->errors.fetch_add(1, std::memory_order_relaxed);
-        I.fb->last_failed.store(I.submitted + 1, std::memory_order_relaxed);
+        I.fb->last_failed.store(t, std::memory_order_relaxed);
     } else {
-        [I.queue commit:bufs count:1 options:I.CommitOptions(I.submitted + 1, std::move(L.work))];
+        I.held.push_back(L.cb);
+        if (I.held_work.size() < 60000) I.held_work += L.work;
+        if (!hold || L.drawable || I.held.size() >= Impl::kMostHeld) I.CommitHeld();
     }
     L.work.clear();
     if (L.drawable) {
@@ -3474,8 +3494,6 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
         L.drawable = nil;
         L.drawable_min_duration = 0.0;
     }
-    const GpuTimeline t = ++I.submitted;
-    if (!I.lose_for_test) [I.queue signalEvent:I.event value:t];
     for (uint32_t q : L.ended_queries) I.query_done[q] = t;
     L.ended_queries.clear();
     I.slot_fence[I.slot] = t;
@@ -3498,11 +3516,15 @@ GpuTimeline GpuDevice::CompletedValue() const { return impl_->Completed(); }
 bool GpuDevice::Lost() const { return impl_->Completed(), impl_->lost.load(std::memory_order_relaxed); }
 void GpuDevice::SimulateLossForTest() { impl_->lose_for_test = true; }
 GpuTimeline GpuDevice::SubmittedValue() const { return impl_->submitted; }
+void GpuDevice::Flush(bool only_if_idle) {
+    if (!only_if_idle || impl_->Completed() >= impl_->committed) impl_->CommitHeld();
+}
 
 void GpuDevice::Wait(GpuTimeline t) {
     Impl& I = *impl_;
     assert(t <= I.submitted && "Wait on a timeline value that was never submitted");
     if (t > I.submitted) t = I.submitted;
+    if (t > I.committed) I.CommitHeld();
     I.WaitFor(t, "Wait");
     I.ProcessCompleted();
 }

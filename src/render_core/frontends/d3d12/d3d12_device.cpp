@@ -2173,15 +2173,17 @@ bool D3D12CommandQueue::Drain() {
         } else if (op.kind == Op::kSignal) {
             // Paired with the last submission of the whole device: the one Metal queue runs every
             // D3D12 queue's work in submission order, so this is after everything released so far.
+            device_.Flush();   // whoever waits for the value waits for those lists
             op.fence->QueueSignal(op.value, device_.SubmittedValue());
         } else {
             if (trace::Active()) trace::Line("==== submit list " + TraceList(op.list));
-            last_submitted_ = device_.Submit(op.list);
+            last_submitted_ = device_.Submit(op.list, true);
             for (gpu::GpuBuffer* b : op.staging) device_.Destroy(b);   // deferred past this Submit
         }
         ops_.pop_front();
         progress = true;
     }
+    if (progress) device_.Flush(true);   // a GPU with work to do can wait for the frame's next lists
     return progress;
 }
 

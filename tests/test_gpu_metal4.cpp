@@ -855,6 +855,32 @@ int main() {
         std::printf("[test_gpu_metal4] GPU feedback of every submission OK (%llu)\n", static_cast<unsigned long long>(fb.completed));
     }
 
+    {
+        // Held lists go to the GPU together, in order, and only when somebody needs them.
+        GpuDevice& d = *dev;
+        auto hold = [&](int n) { for (int i = 0; i < n; ++i) d.Submit(d.BeginCommandList(), true); };
+        d.Wait(d.SubmittedValue());
+        const GpuTimeline from = d.SubmittedValue();
+        hold(3);
+        assert(d.SubmittedValue() == from + 3 && !d.WaitReached(from + 1, 50) && d.CompletedValue() == from);
+        d.Flush();
+        assert(d.WaitReached(from + 3, 5000));
+        hold(2);
+        d.Wait(from + 4); // a wait sends them
+        assert(d.WaitReached(from + 5, 5000));
+        hold(1);
+        d.Flush(true); // nothing else is running
+        assert(d.WaitReached(from + 6, 5000));
+        hold(1);
+        d.Submit(d.BeginCommandList());
+        assert(d.WaitReached(from + 8, 5000));
+        hold(100); // never piles up without end
+        assert(d.WaitReached(from + 80, 5000));
+        d.Wait(d.SubmittedValue());
+        assert(d.GetFeedback().errors == 0);
+        std::printf("[test_gpu_metal4] held submissions OK\n");
+    }
+
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));
     return 0;
 }
