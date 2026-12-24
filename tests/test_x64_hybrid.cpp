@@ -18,6 +18,8 @@
 #include "macky/game_guest.hpp"
 #include "macky/game_input.hpp"
 #include "macky/guion.hpp"
+#include "macky/boot_screen.hpp"
+#include "macky/locale.hpp"
 #include "macky/x64_game_host.hpp"
 
 #include <pthread/qos.h>
@@ -5649,7 +5651,8 @@ void TestAomRetoldPrologue() {
     struct SdlWindowHost {
         // scale: the panel's pixels per point. The guest sizes its windows in screen pixels (what the DXGI outputs and
         // GetSystemMetrics report); the SDL window takes points (macky/x64_game_host.hpp).
-        struct Entry { SDL_Window* win = nullptr; SDL_MetalView view = nullptr; void* layer = nullptr; float scale = 1.0f; };
+        struct Entry { SDL_Window* win = nullptr; SDL_MetalView view = nullptr; void* layer = nullptr; float scale = 1.0f;
+                       int pt_w = 0, pt_h = 0; };   // the size already known to the guest, in points
         bool active = false;
         std::mutex mu;
         std::condition_variable cv;
@@ -5728,7 +5731,8 @@ void TestAomRetoldPrologue() {
                                 const float scale = (pw > 0 && dw > 0) ? static_cast<float>(dw) / static_cast<float>(pw) : 1.0f;
                                 SDL_SetWindowSize(sw, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale));
                                 SDL_SetWindowPosition(sw, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-                                sdl_host.windows[d.hwnd] = {sw, mv, layer, scale};
+                                SDL_GetWindowSize(sw, &pw, &ph);
+                                sdl_host.windows[d.hwnd] = {sw, mv, layer, scale, pw, ph};
                                 std::fprintf(stderr, "[x64 window] created SDL2 Metal window %dx%d px = %dx%d pt (x%.2f) '%s' (hwnd=0x%llx, layer=%p)\n",
                                              w, h, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale), scale,
                                              title, (unsigned long long)d.hwnd, layer);
@@ -5747,6 +5751,8 @@ void TestAomRetoldPrologue() {
                                 SDL_SetWindowSize(it->second.win, ptw, pth);
                                 int aw = 0, ah = 0;
                                 SDL_GetWindowSize(it->second.win, &aw, &ah);
+                                it->second.pt_w = aw;
+                                it->second.pt_h = ah;
                                 std::fprintf(stderr, "[x64 window] hwnd=0x%llx client %dx%d px -> %dx%d pt (got %dx%d pt)\n",
                                              (unsigned long long)hwnd, pxw, pxh, ptw, pth, aw, ah);
                             }
@@ -5835,7 +5841,26 @@ void TestAomRetoldPrologue() {
         };
         // Script (MACKY_GUION, docs/guion.md): clicks at guest client pixels are pushed into SDL's queue at the
         // matching window point and come back through the loop below like the physical mouse.
-        std::atomic<bool> guest_started{false};
+        // Static: the console's timer reads it until the process ends.
+        static std::atomic<bool> guest_started{false};
+        {
+            // Language of the app's own menus: the system's. The game keeps its own language option.
+            const std::string bundled = macky::locale::BundleLocaleDir();
+            const std::string dir = bundled.empty() ? (std::filesystem::path(__FILE__).parent_path().parent_path() / "locale").string()
+                                                    : bundled + "/macky";
+            const std::vector<std::string> have = {"en", "es", "de", "fr", "it", "ja", "ko", "pl", "pt-BR", "ru", "zh-Hans", "zh-Hant"};
+            std::string language;
+            for (const std::string& tag : macky::locale::SystemPreferredLanguages())
+                if (language.empty()) language = macky::locale::MatchSupported(tag, have);
+            macky::locale::LoadTables({dir}, language.empty() ? "en" : language, "en");
+        }
+        macky::game::ServicesOptions services;
+        services.game_id = "aomretold-mac";
+        services.app_name = "Age of Mythology: Retold";
+        services.exe_path = path;
+        if (const char* sc = std::getenv("MACKY_X64_SHADER_CACHE")) services.shader_cache_dir = sc;
+        macky::game::InstallX64Services(services, ex, &guest_started);
+        macky::boot_screen::ApplyBundleDockIcon();
         auto to_host = [&](int cx, int cy, uint32_t* id, float* wx, float* wy) {
             if (sdl_host.windows.empty()) return false;
             const auto& e = sdl_host.windows.begin()->second;
@@ -5904,6 +5929,23 @@ void TestAomRetoldPrologue() {
             close_flow.Tick(&guest, guest_done.load(std::memory_order_acquire));
             SDL_Event ev;
             while (!close_flow.DialogOpen() && SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && windowing) {
+                    // Resized by the player (border, zoom, full screen): the game gets the new client size and redraws at it.
+                    // A size the game itself asked for is not reported back, even when macOS clamped it.
+                    const auto [hwnd, sw] = hwnd_of(ev.window.windowID);
+                    if (auto it = sdl_host.windows.find(hwnd); it != sdl_host.windows.end() && sw) {
+                        int pw = 0, ph = 0, dw = 0, dh = 0;
+                        SDL_GetWindowSize(sw, &pw, &ph);
+                        SDL_Metal_GetDrawableSize(sw, &dw, &dh);
+                        if ((pw != it->second.pt_w || ph != it->second.pt_h) && dw > 0 && dh > 0) {
+                            it->second.pt_w = pw;
+                            it->second.pt_h = ph;
+                            it->second.scale = static_cast<float>(dw) / static_cast<float>(pw);
+                            std::fprintf(stderr, "[x64 window] resized by the player: %dx%d pt, client %dx%d px\n", pw, ph, dw, dh);
+                            windowing->ResizeClient(hwnd, dw, dh);
+                        }
+                    }
+                }
                 if (ev.type == SDL_QUIT) { close_flow.OnQuitEvent(&guest); continue; }
                 uint32_t wid = 0;
                 if (ev.type == SDL_MOUSEMOTION) wid = ev.motion.windowID;
@@ -5934,6 +5976,7 @@ void TestAomRetoldPrologue() {
         close_flow.CloseDialog();
         sdl_host.Drain();
         guest_thread.join();
+        guest_started.store(false);
         sdl_host.Cleanup();
     } else {
         r = ex.RunFromEntry(step_budget);

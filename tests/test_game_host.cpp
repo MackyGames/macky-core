@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -120,6 +121,18 @@ static void TestRetinaMapping() {
     p = WindowToClient(wx, wy, 1512, 982, 3024, 1964);
     assert(p.x == 1945 && p.y == 1152);
     assert(!ClientToWindow(1, 1, 1512, 982, 0, 0, &wx, &wy));
+    // A window zoomed to another shape (1800 x 1008 pt): the image is 1552 pt wide between two bars, so the point is
+    // measured on it. Stretched over the window this click landed 174 px to the left (AoM, 2026-12-24).
+    p = WindowToClient(1546.0f, 827.0f, 1800, 1008, 3024, 1964);
+    assert(p.inside && p.x >= 2770 && p.x <= 2772 && p.y == 1611);
+    p = WindowToClient(900.0f, 504.0f, 1800, 1008, 3024, 1964);
+    assert(p.inside && p.x == 1512 && p.y == 982);
+    p = WindowToClient(60.0f, 504.0f, 1800, 1008, 3024, 1964);   // on the left bar
+    assert(!p.inside && p.x == 0 && p.y == 982);
+    p = WindowToClient(500.0f, 20.0f, 1000, 1000, 3024, 1964);   // bars above and below
+    assert(!p.inside && p.y == 0);
+    assert(ClientToWindow(2771, 1611, 1800, 1008, 3024, 1964, &wx, &wy));
+    assert(std::fabs(wx - 1546.0f) < 0.6f && std::fabs(wy - 827.0f) < 0.6f);
     std::puts("retina mapping OK");
 }
 

@@ -61,6 +61,27 @@ bool X64Windowing::ClientScreenRect(uint64_t hwnd, int32_t r[4]) {
     return true;
 }
 
+void X64Windowing::ResizeClient(uint64_t hwnd, int32_t cw, int32_t ch) {
+    if (cw <= 0 || ch <= 0) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        resize_ = {hwnd, cw, ch};
+        resize_pending_.store(true, std::memory_order_release);
+    }
+    windows.Wake();
+}
+
+bool X64Windowing::TakeHostResize(uint32_t tid, HostResize* out) {
+    if (!resize_pending_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    Window w;
+    const bool known = windows.Snapshot(resize_.hwnd, &w);
+    if (known && w.owner_tid != tid) return false;
+    if (!resize_pending_.exchange(false)) return false;
+    *out = resize_;
+    return known;
+}
+
 void X64Windowing::SetThreadsRunConcurrently(bool on) {
     std::lock_guard<std::mutex> lock(mu_);
     concurrent_ = on;
@@ -446,8 +467,26 @@ void PollHostClipboard(Ctx& c) {
     if (cb.TakeHostChange(c.wm().Hooks())) NotifyClipboardViewers(c);
 }
 
+// X64Windowing::ResizeClient, on the thread that owns the window.
+void ApplyHostResize(Ctx& c) {
+    X64Windowing::HostResize r;
+    if (!c.s.w->TakeHostResize(c.tid, &r)) return;
+    {
+        std::lock_guard<std::mutex> lock(c.wm().Mutex());
+        Window* w = c.wm().FindLocked(r.hwnd);
+        if (!w || (w->ClientW() == r.cw && w->ClientH() == r.ch)) return;
+        w->w += r.cw - w->ClientW();
+        w->h += r.ch - w->ClientH();
+        if (w->visible) w->invalid = true;
+    }
+    Send(c, r.hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    Send(c, r.hwnd, WM_SIZE, 0, WindowManager::SizeLParam(r.cw, r.ch));
+    Send(c, r.hwnd, WM_EXITSIZEMOVE, 0, 0);
+}
+
 bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Message& m) {
     PollHostClipboard(c);
+    ApplyHostResize(c);
     // The host reads this counter to tell a guest that still pumps messages from a hung one.
     if (c.wm().HasVisibleWindow(c.tid)) c.s.w->NoteMessagePump();
     // WM_MOUSELEAVE reaches a window only while TrackMouseEvent asked for it (the model's tracking).

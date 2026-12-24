@@ -8,11 +8,14 @@
 //     real sizes of both, so a window macOS resized or clamped still lands where the pointer is.
 //   - SdlClickHook: a synthetic click pushed into SDL's queue at the window point of a guest client pixel, so it
 //     takes exactly the physical mouse's path (SDL -> GuestInput -> HostInput -> WM_* in the game's queue).
+//   - InstallX64Services: the app's menus (development console, export of performance data).
 //   - X64GuionHooks: the in-game test script's hooks (guion.hpp) over the 64-bit executor.
 
 #include "macky/game_input.hpp"
 #include "macky/guion.hpp"
+#include "macky/x86_game_host.hpp"   // ServicesOptions
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 
@@ -23,7 +26,8 @@ class X64HybridExecutor;
 namespace macky::game {
 
 // Window point (SDL points, origin at the client's top left) -> guest client pixel. The window is win_w x win_h
-// points, the guest client client_w x client_h pixels. inside = false outside the window (motion still clamped).
+// points, the guest client client_w x client_h pixels. In a window of another shape the image is centered with black bars
+// (GpuPresenter), and the point is measured on the image. inside = false on the bars and outside (motion still clamped).
 GamePoint WindowToClient(float wx, float wy, int win_w, int win_h, int client_w, int client_h);
 // Guest client pixel -> window point (the center of the pixel's footprint). False for empty sizes.
 bool ClientToWindow(int cx, int cy, int win_w, int win_h, int client_w, int client_h, float* wx, float* wy);
@@ -44,5 +48,10 @@ std::function<bool(int x, int y, int button)> SdlClickHook(ClientToHostFn to_hos
 // or "[x64 d3d12] Present #N" lines and take pictures with MACKY_DUMP_PRESENT_*.
 guion::Hooks X64GuionHooks(std::function<X64HybridExecutor*()> exec_now, ClientToHostFn to_host,
                            std::function<void()> quit);
+
+// InstallX86Services for a 64-bit game: View > development console (probing `exec` while `running`) and Help > export
+// of performance data. The shared cache stays out: its seeds are x86 modules. Main thread, after SDL_Init, before the game runs;
+// `exec` and `running` must outlive the app.
+void InstallX64Services(const ServicesOptions& o, const X64HybridExecutor& exec, const std::atomic<bool>* running);
 
 } // namespace macky::game

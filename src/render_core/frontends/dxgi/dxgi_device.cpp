@@ -476,9 +476,16 @@ namespace {
 
 // Dev console counters, at most once per second from the presenting thread (never per draw). Same
 // numbers DXGI gives the game: DedicatedVideoMemory and QueryVideoMemoryInfo's LOCAL Budget/Usage.
-void PublishGpuCounters(gpu::GpuDevice& device) {
+void PublishGpuCounters(gpu::GpuDevice& device, uint64_t presents) {
     static std::chrono::steady_clock::time_point last;
     if (!devconsole::CountersDue(last)) return;
+    // GPU time of a frame, averaged since the last sample: against the frame time it says whether the GPU or the CPU is the limit.
+    static double gpu_ms = 0.0;
+    static uint64_t counted = 0;
+    const double total = device.GetFeedback().gpu_ms_total;
+    if (counted && presents > counted) devconsole::PublishCounter("gpu.frame.ms", (total - gpu_ms) / double(presents - counted));
+    gpu_ms = total;
+    counted = presents;
     const uint64_t ws = device.RecommendedWorkingSet();
     const uint64_t physical = std::max(PhysicalMemory(), ws);
     const uint64_t dedicated = SplitAdapterMemory(ws, physical).dedicated_video;
@@ -519,7 +526,7 @@ HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuC
     index_ = (index_ + 1) % desc_.BufferCount;
     ++present_count_;
     devconsole::PublishFrame();   // no per-frame draw count at this level
-    PublishGpuCounters(device_);
+    PublishGpuCounters(device_, present_count_);
     d3d12::trace::OnPresent(device_);   // off: one test (MACKY_D3D12_TRACE)
     device_.BeginFrame();
     return S_OK;

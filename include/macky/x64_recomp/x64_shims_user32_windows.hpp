@@ -68,6 +68,15 @@ public:
     void SetKeyToggle(uint32_t vk, bool on);
     // Activation of the host app (WM_ACTIVATEAPP is also accepted through input.Post).
     void SetAppActive(bool active);
+    // The player resized the host window: `hwnd` gets a client area of cw x ch pixels the next time its thread looks for a
+    // message, with what a drag of the border sends on Windows (WM_ENTERSIZEMOVE, WM_SIZE, WM_EXITSIZEMOVE). Any host
+    // thread; the last size wins. The host's `move` hook is not called: the window already has that size.
+    void ResizeClient(uint64_t hwnd, int32_t cw, int32_t ch);
+    struct HostResize {
+        uint64_t hwnd = 0;
+        int32_t cw = 0, ch = 0;
+    };
+    bool TakeHostResize(uint32_t tid, HostResize* out);   // the pending one, when `tid` owns its window
     // CAMetalLayer of a HWND (or of its top-level window): X64D3d12BridgeConfig::layer_for_hwnd.
     void* LayerForHwnd(uint64_t hwnd) { return windows.LayerForHwnd(hwnd); }
     // Window rectangle in screen pixels (X64WindowRectFn); false for an unknown HWND.
@@ -97,6 +106,8 @@ public:
 private:
     friend struct X64WindowingAccess;
     std::mutex mu_;
+    HostResize resize_;
+    std::atomic<bool> resize_pending_{false};
     std::vector<std::pair<uint64_t, GetMessageHook>> msg_hooks_;
     uint64_t next_msg_hook_ = 1;
     bool concurrent_ = false;

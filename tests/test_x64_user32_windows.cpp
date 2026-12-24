@@ -209,6 +209,17 @@ void TestWindowLifecycle() {
     assert(g.U("SetWindowPos", {hwnd, 0, 0, 0, 1024, 768, w32::SWP_NOMOVE | w32::SWP_NOZORDER}) == 1);
     assert(g.Count(w32::WM_SIZE) == 2 && host.moved == 1);
     assert(g.U("GetClientRect", {hwnd, rc}) == 1 && g.I32(rc + 8) == 1016 && g.I32(rc + 12) == 737);
+    // The player resizes the host window: the guest hears of it in its message loop, once and with the last size, and the
+    // host is not asked to move.
+    g.win->ResizeClient(hwnd, 1500, 700);
+    g.win->ResizeClient(hwnd, 1600, 800);
+    assert(g.Count(w32::WM_SIZE) == 2);
+    g.Peek(msg);
+    assert(g.Count(w32::WM_SIZE) == 3 && g.Count(w32::WM_ENTERSIZEMOVE) == 1 && g.Count(w32::WM_EXITSIZEMOVE) == 1);
+    assert(host.moved == 1 && g.U("GetClientRect", {hwnd, rc}) == 1 && g.I32(rc + 8) == 1600 && g.I32(rc + 12) == 800);
+    g.win->ResizeClient(hwnd, 1600, 800);   // the size it has
+    g.Peek(msg);
+    assert(g.Count(w32::WM_SIZE) == 3);
 
     // A child window, destroyed with its parent.
     const uint64_t child = g.U("CreateWindowExW", {0, g.W(u"AoMClass"), 0, w32::WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, 1, 0, 0});

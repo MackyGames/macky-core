@@ -1,13 +1,30 @@
 #include "macky/x64_game_host.hpp"
 
+#include "macky/dev_console_x64.hpp"
+#include "macky/diag_export.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <SDL2/SDL.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace macky::game {
+
+namespace {
+
+// Where GpuPresenter draws the game's image in the window, in points (GpuPresenter::FitRect without its pixel rounding).
+struct Shown {
+    double x, y, w, h;
+};
+Shown ShownIn(int win_w, int win_h, int client_w, int client_h) {
+    const double f = std::min(double(win_w) / client_w, double(win_h) / client_h);
+    const double w = client_w * f, h = client_h * f;
+    return {(win_w - w) / 2.0, (win_h - h) / 2.0, w, h};
+}
+
+} // namespace
 
 GamePoint WindowToClient(float wx, float wy, int win_w, int win_h, int client_w, int client_h) {
     GamePoint p;
@@ -15,9 +32,11 @@ GamePoint WindowToClient(float wx, float wy, int win_w, int win_h, int client_w,
         p.inside = false;
         return p;
     }
-    p.inside = wx >= 0.0f && wy >= 0.0f && wx < static_cast<float>(win_w) && wy < static_cast<float>(win_h);
-    const double fx = std::floor(static_cast<double>(wx) * client_w / win_w);
-    const double fy = std::floor(static_cast<double>(wy) * client_h / win_h);
+    const Shown s = ShownIn(win_w, win_h, client_w, client_h);
+    constexpr double kEdge = 1e-6;   // a point on the edge between two pixels belongs to the second one, whatever the rounding
+    const double fx = std::floor((wx - s.x) * client_w / s.w + kEdge);
+    const double fy = std::floor((wy - s.y) * client_h / s.h + kEdge);
+    p.inside = fx >= 0.0 && fy >= 0.0 && fx < client_w && fy < client_h;
     p.x = static_cast<uint32_t>(std::clamp(fx, 0.0, static_cast<double>(client_w - 1)));
     p.y = static_cast<uint32_t>(std::clamp(fy, 0.0, static_cast<double>(client_h - 1)));
     return p;
@@ -25,8 +44,9 @@ GamePoint WindowToClient(float wx, float wy, int win_w, int win_h, int client_w,
 
 bool ClientToWindow(int cx, int cy, int win_w, int win_h, int client_w, int client_h, float* wx, float* wy) {
     if (win_w <= 0 || win_h <= 0 || client_w <= 0 || client_h <= 0) return false;
-    *wx = static_cast<float>((cx + 0.5) * win_w / client_w);
-    *wy = static_cast<float>((cy + 0.5) * win_h / client_h);
+    const Shown s = ShownIn(win_w, win_h, client_w, client_h);
+    *wx = static_cast<float>(s.x + (cx + 0.5) * s.w / client_w);
+    *wy = static_cast<float>(s.y + (cy + 0.5) * s.h / client_h);
     return true;
 }
 
@@ -82,6 +102,24 @@ guion::Hooks X64GuionHooks(std::function<X64HybridExecutor*()> exec_now, ClientT
     };
     gh.quit = std::move(quit);
     return gh;
+}
+
+void InstallX64Services(const ServicesOptions& o, const X64HybridExecutor& exec, const std::atomic<bool>* running) {
+    devconsole::Options dc;
+    dc.app_name = o.app_name;
+    dc.enabled_by_config = o.dev_console;
+    dc.frame_budget_ms = o.frame_budget_ms;
+    dc.probe = devconsole::MakeX64Probe(exec, running);
+    devconsole::Install(dc);
+
+    const char* coverage = std::getenv("MACKY_COVERAGE");
+    diag::Options dg;
+    dg.app_name = o.app_name;
+    dg.exe_path = o.exe_path;
+    dg.shader_cache_dir = o.shader_cache_dir;
+    dg.coverage_dir = coverage && *coverage ? coverage : o.coverage_dir;
+    dg.extra_info = {{"game", o.game_id}};
+    diag::Install(dg);
 }
 
 } // namespace macky::game
