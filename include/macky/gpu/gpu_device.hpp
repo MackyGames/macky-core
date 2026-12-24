@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace macky::prep {
 class CompileGuard;
@@ -404,6 +406,11 @@ public:
     // covers the whole texture as it is returns `tex`. nullptr if Metal refuses (format of another
     // size class, or a reinterpretation without GpuTextureDesc::format_views) or the range is out.
     GpuTexture* GetTextureView(GpuTexture* tex, const GpuTextureViewDesc& desc);
+    // Makes a texture created without GpuTextureDesc::format_views accept views in `format`: when that takes the flag,
+    // its Metal texture is replaced by one that has it (always its own allocation), with the contents of the work
+    // already committed to the GPU. `tex` and its views stay valid; their resource ids change and `moved` gets each
+    // (old, new) pair, for whoever wrote them in a descriptor. True if the texture was replaced.
+    bool AllowFormatViews(GpuTexture* tex, GpuFormat format, std::vector<std::pair<uint64_t, uint64_t>>* moved);
     // Typed buffer view (HLSL Buffer<T> / RWBuffer<T>): a texture buffer of `format` over `elements`
     // elements of `buffer` from byte `offset`, as Metal Shader Converter reads it
     // (IRDescriptorTableSetBufferView). Metal wants the texture at a 16-byte aligned offset, so the

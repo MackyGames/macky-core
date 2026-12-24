@@ -218,7 +218,8 @@ struct GpuTextureDesc {
     // Formats without an sRGB variant fail CreateTexture; *_sRGB formats reuse resource_id.
     bool srgb_view = false;
     // Allow views in another format of the same size class (D3D12 TYPELESS resources):
-    // MTLTextureUsagePixelFormatView. Costs lossless compression, so only when views may differ.
+    // MTLTextureUsagePixelFormatView. Costs lossless compression, so only when views may differ
+    // (GpuDevice::AllowFormatViews turns it on later). The sRGB / linear pair does not need it.
     bool format_views = false;
 };
 

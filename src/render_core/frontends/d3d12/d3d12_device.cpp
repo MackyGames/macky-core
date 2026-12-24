@@ -425,6 +425,11 @@ D3D12DescriptorHeap::D3D12DescriptorHeap(GpuDevice& device, const D3D12_DESCRIPT
 }
 
 D3D12DescriptorHeap::~D3D12DescriptorHeap() {
+    if (list_) {
+        const std::lock_guard<std::mutex> lock(list_->mu);
+        auto& v = list_->heaps;
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    }
     if (views_) device_.Destroy(views_);   // deferred past the next Submit
 }
 
@@ -2425,7 +2430,9 @@ bool D3D12Device::TextureDescFor(const D3D12_RESOURCE_DESC& desc, GpuTextureDesc
     const bool ds = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     td.format = dxgi::ToGpuResourceFormat(desc.Format, ds, &td.srgb_view);
     // A TYPELESS resource is viewed in the formats of its family (D3D12 casting rules).
-    td.format_views = dxgi::IsTypeless(desc.Format) && !ds;
+    // Render targets start without that: it costs lossless compression, which a full-screen target pays on every pass,
+    // and most are only ever seen in one format. ViewOf turns it on when a view asks.
+    td.format_views = dxgi::IsTypeless(desc.Format) && !ds && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     if (td.format == GpuFormat::Invalid) {
         *why = "format without a Metal equivalent";
         return false;
@@ -2681,6 +2688,11 @@ std::unique_ptr<D3D12DescriptorHeap> D3D12Device::CreateDescriptorHeap(const D3D
         return nullptr;
     std::unique_ptr<D3D12DescriptorHeap> h(new D3D12DescriptorHeap(*gpu_, desc));
     if (h->HoldsViews() && (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && !h->views_) return nullptr;
+    if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        h->list_ = view_heaps_;
+        const std::lock_guard<std::mutex> lock(view_heaps_->mu);
+        view_heaps_->heaps.push_back(h.get());
+    }
     return h;
 }
 
@@ -2718,6 +2730,16 @@ void D3D12UavViews::Copy(size_t dst, size_t src, uint32_t count, size_t incremen
         if (const auto it = map_.find(src + i * increment); it != map_.end()) moved.emplace_back(dst + i * increment, it->second);
     for (uint32_t i = 0; i < count; ++i) map_.erase(dst + i * increment);
     for (auto& m : moved) map_[m.first] = m.second;
+}
+
+void D3D12UavViews::Retarget(const std::vector<std::pair<uint64_t, uint64_t>>& moved) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    for (auto& [handle, view] : map_)
+        for (const auto& [from, to] : moved)
+            if (view.entry.texture_view_id == from) {
+                view.entry.texture_view_id = to;
+                break;
+            }
 }
 
 void D3D12Device::Pending(const std::string& what) {
@@ -2870,6 +2892,22 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
     e->metadata = FloatBits(min_lod);
 }
 
+void D3D12Device::RetargetViews(const std::vector<std::pair<uint64_t, uint64_t>>& moved) {
+    {
+        const std::lock_guard<std::mutex> lock(view_heaps_->mu);
+        for (D3D12DescriptorHeap* h : view_heaps_->heaps) {
+            auto* e = reinterpret_cast<D3D12GpuDescriptor*>(h->Base());
+            for (uint32_t i = 0; i < h->desc_.NumDescriptors; ++i)
+                for (const auto& [from, to] : moved)
+                    if (e[i].texture_view_id == from) {
+                        e[i].texture_view_id = to;
+                        break;
+                    }
+        }
+    }
+    uav_views_.Retarget(moved);
+}
+
 GpuTexture* D3D12Device::ViewOf(D3D12Resource* resource, DXGI_FORMAT format, GpuTextureType type, uint32_t base_level,
                                 uint32_t levels, uint32_t first_slice, uint32_t slices, const char* what) {
     GpuTexture* t = resource->Texture();
@@ -2899,6 +2937,10 @@ GpuTexture* D3D12Device::ViewOf(D3D12Resource* resource, DXGI_FORMAT format, Gpu
     v.level_count = levels;
     v.base_slice = first_slice;
     v.slice_count = slices;
+    if (vf != tf && dxgi::IsTypeless(resource->GetDesc().Format)) {
+        std::vector<std::pair<uint64_t, uint64_t>> moved;
+        if (gpu_->AllowFormatViews(t, vf, &moved)) RetargetViews(moved);
+    }
     GpuTexture* view = gpu_->GetTextureView(t, v);
     if (!view)
         Pending(std::string(what) + ": view refused (resource format " + std::to_string(resource->GetDesc().Format) +

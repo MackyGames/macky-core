@@ -296,6 +296,7 @@ public:
     void Erase(size_t handle);
     bool Get(size_t handle, D3D12UavView& out) const;
     void Copy(size_t dst, size_t src, uint32_t count, size_t increment);   // the ranges may overlap
+    void Retarget(const std::vector<std::pair<uint64_t, uint64_t>>& moved); // texture ids that changed (old, new)
 
 private:
     mutable std::mutex mu_;
@@ -325,6 +326,14 @@ uint32_t D3D12UavClearElement(DXGI_FORMAT view_format, const uint32_t raw[4], bo
 // a CPU-visible GPU buffer, so the CPU handle is the entry's mapped address and the GPU handle its
 // GPU address (vkd3d-proton's descriptor-buffer model); a CPU-only one keeps them in host memory
 // for CopyDescriptors. Writing an entry the GPU is still reading is the app's race, as on Windows.
+class D3D12DescriptorHeap;
+// The live descriptor heaps of a device: when a texture's ids change (GpuDevice::AllowFormatViews), the entries that
+// hold the old ones are written again.
+struct D3D12HeapList {
+    std::mutex mu;
+    std::vector<D3D12DescriptorHeap*> heaps;
+};
+
 class D3D12DescriptorHeap {
 public:
     ~D3D12DescriptorHeap();
@@ -357,6 +366,7 @@ private:
     std::vector<D3D12Descriptor> slots_;           // RTV / DSV; never resized: handles stay valid
     std::vector<D3D12GpuDescriptor> host_views_;   // CBV_SRV_UAV / SAMPLER, not shader visible
     gpu::GpuBuffer* views_ = nullptr;              // CBV_SRV_UAV / SAMPLER, shader visible
+    std::shared_ptr<D3D12HeapList> list_;          // CBV_SRV_UAV: where the device finds it
 };
 
 // ---- Root signature -----------------------------------------------------------------------
@@ -911,6 +921,7 @@ private:
     // Texture a view of `resource` binds (format UNKNOWN = the resource's; zero counts = the rest):
     // the texture itself when the view covers it as it is, a gpu::GpuDevice::GetTextureView view
     // otherwise. nullptr (with a pending line naming `what`) when the core refuses the view.
+    void RetargetViews(const std::vector<std::pair<uint64_t, uint64_t>>& moved);
     gpu::GpuTexture* ViewOf(D3D12Resource* resource, DXGI_FORMAT format, gpu::GpuTextureType type,
                             uint32_t base_level, uint32_t levels, uint32_t first_slice, uint32_t slices,
                             const char* what);
@@ -931,6 +942,7 @@ private:
     uint64_t StaticSamplerTable(const std::vector<StaticSampler>& samplers);
     std::map<std::vector<uint64_t>, gpu::GpuBuffer*> static_sampler_tables_;
     D3D12UavViews uav_views_;   // by CPU handle (see D3D12UavView)
+    std::shared_ptr<D3D12HeapList> view_heaps_ = std::make_shared<D3D12HeapList>();
 };
 
 } // namespace macky::d3d12

@@ -96,6 +96,8 @@ struct TextureImpl : GpuTexture {
     bool is_view = false;  // a GetTextureView view: owned by its parent's `views`
     // GetTextureView views (they share the allocation, so they need no residency of their own).
     std::vector<std::pair<GpuTextureViewDesc, std::unique_ptr<TextureImpl>>> views;
+    id<MTLTexture> replaced;        // what `tex` was before AllowFormatViews: lists in flight may still use it
+    bool replaced_placed = false;
 };
 
 struct HeapImpl : GpuHeap {
@@ -2717,6 +2719,7 @@ void GpuDevice::Impl::ReleaseBuffer(BufferImpl* b) {
 
 void GpuDevice::Impl::ReleaseTexture(TextureImpl* t) {
     if (!t->placed) RemoveResident(t->tex);
+    if (t->replaced && !t->replaced_placed) RemoveResident(t->replaced);
     textures.erase(std::remove_if(textures.begin(), textures.end(),
                                   [t](const std::unique_ptr<TextureImpl>& p) { return p.get() == t; }),
                    textures.end());
@@ -3008,7 +3011,6 @@ MTLTextureDescriptor* MakeTextureDescriptor(const GpuTextureDesc& d, MTLPixelFor
             std::fprintf(stderr, "[gpu] CreateTexture: srgb_view on a format without an sRGB variant\n");
             return nil;
         }
-        if (*srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
     }
     if (d.format_views) td.usage |= MTLTextureUsagePixelFormatView;
     return td;
@@ -3177,6 +3179,82 @@ size_t GpuDevice::AddressableBytes(uint64_t va, void** cpu) const {
     return b.length - offset;
 }
 
+namespace {
+
+// What Metal asks to see a texture of one format as another. Same size class only (its rule for
+// MTLTextureUsagePixelFormatView); an sRGB toggle needs no flag. Depth formats are never reinterpreted.
+enum class Reinterpretation { Free, NeedsFlag, Impossible };
+Reinterpretation ReinterpretationOf(GpuFormat from, GpuFormat to) {
+    if (from == to) return Reinterpretation::Free;
+    auto depth = [](GpuFormat f) { return f == GpuFormat::D32Float || f == GpuFormat::D32Float_S8; };
+    if (depth(from) || depth(to)) return Reinterpretation::Impossible;
+    if (SrgbVariant(from) == ToMtlFormat(to) || SrgbVariant(to) == ToMtlFormat(from)) return Reinterpretation::Free;
+    const bool same_class = (BytesPerPixel(from) && BytesPerPixel(from) == BytesPerPixel(to)) ||
+                            (BlockBytes(from) && BlockBytes(from) == BlockBytes(to));
+    return same_class ? Reinterpretation::NeedsFlag : Reinterpretation::Impossible;
+}
+
+// `v` with its counts filled in.
+id<MTLTexture> MakeView(const TextureImpl* t, const GpuTextureViewDesc& v) {
+    const GpuTextureDesc& td = t->desc;
+    const MTLPixelFormat pf = ToMtlFormat(v.format);
+    const bool whole = v.type == td.type && v.base_level == 0 && v.level_count == std::max(1u, td.mip_levels) &&
+                       v.base_slice == 0 && v.slice_count == SliceCount(td);
+    if (whole && t->srgb && t->srgb.pixelFormat == pf) return t->srgb;   // made at creation (srgb_resource_id)
+    return [t->tex newTextureViewWithPixelFormat:pf
+                                     textureType:ToMtlTextureType(v.type, td.sample_count)
+                                          levels:NSMakeRange(v.base_level, v.level_count)
+                                          slices:NSMakeRange(v.base_slice, v.slice_count)];
+}
+
+} // namespace
+
+bool GpuDevice::AllowFormatViews(GpuTexture* texture, GpuFormat format, std::vector<std::pair<uint64_t, uint64_t>>* moved) {
+    auto* t = static_cast<TextureImpl*>(texture);
+    if (!t || !t->tex || t->is_view) return false;
+    Impl& I = *impl_;
+    const std::lock_guard<std::mutex> lock(I.views_mu);
+    if (t->desc.format_views || ReinterpretationOf(t->desc.format, format) != Reinterpretation::NeedsFlag) return false;
+    @autoreleasepool {
+        GpuTextureDesc d = t->desc;
+        d.format_views = true;
+        MTLPixelFormat srgb_format;
+        MTLTextureDescriptor* td = MakeTextureDescriptor(d, &srgb_format);
+        id<MTLTexture> next = td ? [I.device newTextureWithDescriptor:td] : nil;
+        if (!next) return false;
+        next.label = t->tex.label;
+        // A queue of its own: this runs on whatever thread creates the view, while others record and submit.
+        [I.event waitUntilSignaledValue:I.committed timeoutMS:2000];
+        id<MTLCommandBuffer> cb = [[I.device newCommandQueue] commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:t->tex toTexture:next];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const uint64_t old_id = t->resource_id, old_srgb = t->srgb_resource_id;
+        t->replaced = t->tex;
+        t->replaced_placed = t->placed;
+        t->tex = next;
+        t->placed = false;
+        t->srgb = nil;
+        if (!FinishTexture(t, d, srgb_format)) std::fprintf(stderr, "[gpu] AllowFormatViews: no sRGB view\n");
+        I.AddResident(t->tex);
+        auto note = [&](uint64_t from, uint64_t to) {
+            if (moved && from && from != to) moved->emplace_back(from, to);
+        };
+        note(old_id, t->resource_id);
+        if (old_srgb != old_id) note(old_srgb, t->srgb_resource_id);
+        for (auto& [v, view] : t->views) {
+            const uint64_t before = view->resource_id;
+            view->tex = MakeView(t, v);
+            view->resource_id = view->tex.gpuResourceID._impl;
+            note(before, view->resource_id);
+        }
+    }
+    return true;
+}
+
 GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewDesc& in) {
     auto* t = static_cast<TextureImpl*>(texture);
     if (!t) return nullptr;
@@ -3195,16 +3273,8 @@ GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewD
         v.base_slice == 0 && v.slice_count == slices)
         return t;
     if (v.format != td.format) {
-        // Same size class only (Metal's rule for MTLTextureUsagePixelFormatView); an sRGB toggle
-        // needs no flag. Depth formats are never reinterpreted.
-        const MTLPixelFormat a = ToMtlFormat(td.format), b = ToMtlFormat(v.format);
-        const bool srgb_pair = SrgbVariant(td.format) == b || SrgbVariant(v.format) == a;
-        const bool depth = td.format == GpuFormat::D32Float || td.format == GpuFormat::D32Float_S8 ||
-                           v.format == GpuFormat::D32Float || v.format == GpuFormat::D32Float_S8;
-        const bool same_class =
-            (BytesPerPixel(td.format) && BytesPerPixel(td.format) == BytesPerPixel(v.format)) ||
-            (BlockBytes(td.format) && BlockBytes(td.format) == BlockBytes(v.format));
-        if (depth || !(srgb_pair || (td.format_views && same_class))) {
+        const Reinterpretation r = ReinterpretationOf(td.format, v.format);
+        if (r == Reinterpretation::Impossible || (r == Reinterpretation::NeedsFlag && !td.format_views)) {
             std::fprintf(stderr, "[gpu] GetTextureView: format %u cannot be viewed as %u%s\n", unsigned(td.format),
                          unsigned(v.format), td.format_views ? "" : " (texture without format_views)");
             return nullptr;
@@ -3216,14 +3286,7 @@ GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewD
     @autoreleasepool {
         const MTLPixelFormat pf = ToMtlFormat(v.format);
         if (pf == MTLPixelFormatInvalid) return nullptr;
-        const bool whole = v.type == td.type && v.base_level == 0 && v.level_count == mips && v.base_slice == 0 &&
-                           v.slice_count == slices;
-        id<MTLTexture> view = whole && t->srgb && t->srgb.pixelFormat == pf
-                                  ? t->srgb   // the sRGB view made at creation (srgb_resource_id)
-                                  : [t->tex newTextureViewWithPixelFormat:pf
-                                                        textureType:ToMtlTextureType(v.type, td.sample_count)
-                                                             levels:NSMakeRange(v.base_level, v.level_count)
-                                                             slices:NSMakeRange(v.base_slice, v.slice_count)];
+        id<MTLTexture> view = MakeView(t, v);
         if (!view) {
             std::fprintf(stderr, "[gpu] GetTextureView: Metal refused a view (format %u -> %u, type %u -> %u)\n",
                          unsigned(td.format), unsigned(v.format), unsigned(td.type), unsigned(v.type));

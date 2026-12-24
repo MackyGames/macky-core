@@ -336,6 +336,60 @@ void TestD3D12Views(D3D12Device& dev) {
     unorm.format = GpuFormat::RG16Unorm;
     GpuTexture* rgu = dev.Gpu().GetTextureView(rg->Texture(), unorm);
     assert(rgu && heap->ResolveView(slot(3))->texture_view_id == rgu->resource_id);
+
+    // A TYPELESS render target keeps lossless compression (no format views) through its UNORM and SRGB views. The first
+    // view in another format turns them on: contents kept, and the views already written follow the new texture.
+    {
+        auto rt = dev.CreateCommittedResource(def, 0,
+                                              Tex2D(64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                                                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                                              D3D12_RESOURCE_STATE_COMMON, nullptr);
+        assert(rt && !rt->Texture()->desc.format_views);
+        D3D12_DESCRIPTOR_HEAP_DESC own;
+        own.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        own.NumDescriptors = 4;
+        auto other = dev.CreateDescriptorHeap(own);
+        auto at = [&](uint32_t i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = other->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += size_t(i) * other->GetDescriptorHandleIncrementSize();
+            return h;
+        };
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.u[1] = 1;
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dev.CreateShaderResourceView(rt.get(), &sd, at(0));
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        dev.CreateShaderResourceView(rt.get(), &sd, at(1));
+        assert(!rt->Texture()->desc.format_views);
+        const uint64_t unorm_id = other->ResolveView(at(0))->texture_view_id, srgb_id = other->ResolveView(at(1))->texture_view_id;
+        assert(unorm_id && srgb_id && unorm_id != srgb_id);
+
+        GpuDevice& g = dev.Gpu();
+        GpuCommandList* fill = g.BeginCommandList();
+        const float grey[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+        uint32_t raw[4];
+        std::memcpy(raw, grey, sizeof(raw));
+        assert(fill->FillTexture(rt->Texture(), 0, 0, 1, 0, 0, 64, 64, raw));
+        g.Wait(g.Submit(fill));
+
+        sd.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+        dev.CreateShaderResourceView(rt.get(), &sd, at(2));
+        assert(rt->Texture()->desc.format_views);
+        GpuTextureViewDesc vd;
+        vd.format = GpuFormat::RGBA8Snorm;
+        assert(other->ResolveView(at(2))->texture_view_id == g.GetTextureView(rt->Texture(), vd)->resource_id);
+        vd.format = GpuFormat::RGBA8_sRGB;
+        assert(other->ResolveView(at(0))->texture_view_id == rt->Texture()->resource_id && rt->Texture()->resource_id != unorm_id);
+        assert(other->ResolveView(at(1))->texture_view_id == g.GetTextureView(rt->Texture(), vd)->resource_id);
+        std::vector<uint32_t> px(64 * 64, 0);
+        GpuCommandList* back = g.BeginCommandList();
+        back->ReadbackTexture(rt->Texture(), px.data(), 64 * 4);
+        g.Wait(g.Submit(back));
+        for (uint32_t c : px) assert(c == 0xFF808080u);
+        std::printf("[test_d3d12_views] lean render target: format views on demand OK\n");
+    }
     auto hiz = dev.CreateCommittedResource(def, 0,
                                            Tex2D(64, 32, 1, 4, DXGI_FORMAT_R32_TYPELESS,
                                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
