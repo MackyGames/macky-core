@@ -474,11 +474,11 @@ bool X64NeverWakes(const std::string& function) {
         "_Mtx_lock", "_Mtx_trylock", "_Mtx_init_in_situ", "_Cnd_init_in_situ", "_Query_perf_counter", "_Query_perf_frequency", "_Xtime_get_ticks",
         "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList", "InitializeSListHead", "EncodePointer", "DecodePointer",
         "IsProcessorFeaturePresent", "__CxxFrameHandler3", "__CxxFrameHandler4", "__C_specific_handler", "VirtualQuery", "GetProcAddress",
-        "GetModuleHandleW", "GetModuleHandleA", "MultiByteToWideChar", "WideCharToMultiByte",
+        "GetModuleHandleW", "GetModuleHandleA", "MultiByteToWideChar", "WideCharToMultiByte", "__RTDynamicCast", "ID3D12Resource::GetGPUVirtualAddress",
     };
     // Recording commands and making objects or views; whatever ends a wait goes through a queue, a fence or a swap chain.
     if (function.rfind("ID3D12GraphicsCommandList", 0) == 0 || function.rfind("ID3D12DescriptorHeap::", 0) == 0) return true;
-    if (function.rfind("ID3D12Device", 0) == 0) return function.find("::Create") != std::string::npos || function.find("::Get") != std::string::npos;
+    if (function.rfind("ID3D12Device", 0) == 0) return function.find("::Create") != std::string::npos || function.find("::Get") != std::string::npos || function.find("::CopyDescriptors") != std::string::npos;
     return names.count(function) != 0;
 }
 
