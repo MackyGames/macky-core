@@ -383,10 +383,11 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 - **A memory hook never sleeps on the lock**: it tries for a moment and otherwise gives the access to the step hook, which waits at a safe point.
 - **The code epoch is sampled before asking for the lock.** Another thread can rewrite the code while this one waits for it, and the frame below must then be abandoned. (`x64_concurrent` "rewritten code" fails without this.)
 - **Waits** (`BlockConcurrent`): the predicate runs under the lock. `WakeReady` looks at the waits after each syscall and import, except those that cannot satisfy one (`X64NeverWakes`), and wakes the threads whose wait is over. Each also looks again on its own every 100 ms; if that finds it ready, the counter `late_wakes` goes up: it means a missing wake, and it must stay at 0. Waits that the host ends are polled every 500 us, as in `serial`.
+- **No system calls in that scan.** A pending overlapped receive arms a one-shot `kevent`; a host thread (`RecvWatch`, `x64_shims_ws2_32.cpp`) sets a flag when there is something to read, and the next look at the waits collects it. Since every guest thread may be blocked, it also calls `HostEvent`, which unparks one of them to do that look. It only unparks: predicates and pollers touch guest memory and belong to guest threads. While a receive is pending, threads that all wait are not a deadlock. `serial` asks the sockets each time, as before.
 - **Long stretches in the interpreter** give the lock away every ~1,000 instructions if somebody wants it, and wait until the other has it. Otherwise the same core wins it again.
 - **Clock:** real time. `Sleep` really sleeps, and nothing jumps.
 - **Suspend, terminate, end of run, shutdown** use `StopNative`. Threads still unwind one at a time.
-- **Diagnostics:** `MACKY_X64_WAIT_TRACE=<s>` prints each thread, what it waits for and return addresses on its stack (both modes). `MACKY_X64_LOCK_TRACE=<s>` prints the imports that take the lock, by calls and by time (the time includes waits inside the import).
+- **Diagnostics:** `MACKY_X64_WAIT_TRACE=<s>` prints each thread, what it waits for and return addresses on its stack (both modes). `MACKY_X64_LOCK_TRACE=<s>` prints the imports that take the lock, by calls and by time (the time includes waits inside the import). `MACKY_X64_WAKE_TRACE=1` adds `[perf] x64 wake scan` to `MACKY_PERF_LOG`: time the lock is held, scans, waits asked, and the socket calls inside them.
 - **`[perf] x64 threads`** (with `MACKY_PERF_LOG`): threads at once in translated code, threads waiting for the lock, locks and shoot-downs per second. **`[perf] x64 lock users`**: who takes it (imports, entries to translated code, single steps, window misses, abandoned frames) and what ran without it.
 
 ### 12.2 Known gaps
@@ -451,11 +452,37 @@ Menu, online and complete. Same module, profile copy, 3024x1964 window and built
 - The main thread waits 60 % of its time for other guest threads, 15 % polls sockets, 11 % runs translated code, 9 % waits for the lock and 2 % for the GPU. One other thread never rests: 49 % translated, 34 % waiting for the lock, 13 % polling sockets. The GPU averages 35 % (p95 52 %).
 - **The socket poll:** `WakeReady` runs after nearly every import and asks every blocked thread whether it can go on. Each of those questions (`WaitObjects`, `x64_shims_crt.cpp:2229`) first runs every wait poller, and the one of `ws2_32` (`x64_shims_ws2_32.cpp:1091`) calls `recvmsg` on each socket with an overlapped receive pending. The same system call is repeated once per waiting thread, per wake, with the lock held: about 60 % of the time the lock is held for host work. `sample` may favor system calls; confirm with a counter before and after.
 - **The exception path of the anti-tamper is not the next step for this scene:** 0.01 threads, against its weight in the menu (12.2b).
-- **Next steps, by weight:** (1) no system calls in `WakeReady`: at most one poll per scan and per few hundred microseconds, or a host thread in `poll`/`kqueue` that marks the operation ready; (2) wake by key instead of asking every thread; (3) entries to translated code and window misses without the lock; (4) splitting the lock.
+- **Next steps, by weight** (1 done in lote 127, 12.2d)**:** (1) no system calls in `WakeReady`: at most one poll per scan and per few hundred microseconds, or a host thread in `poll`/`kqueue` that marks the operation ready; (2) wake by key instead of asking every thread; (3) entries to translated code and window misses without the lock; (4) splitting the lock.
+
+### 12.2d No system calls in the wake scan (2026-12-23, lote 127)
+
+**Confirmed with a counter** (`MACKY_X64_WAKE_TRACE=1`). In the benchmark scene the wake scan called `recvmsg` 1.25 million times per second for one pending receive where nothing arrived: 446 of the 660 ms per second that guest threads held the executor lock. In the menu, 1.12 million and 398 of 589 ms. The `sample` of 12.2c had the proportion right.
+
+| Run | Build | Output | Scene frames | Frames/s | Median of p50 | Translated / waiting for the lock | Lock held | Scans/s, time | `recvmsg`/s, time |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | before | 3024x1964, sound | 2809 in 2003 s | 1.40 | 715 ms | 1.85 / 2.91 | 660 ms/s | 31,200, 523 ms | 1,253,000, 446 ms |
+| 7 | before | 1920x1080 (a) | 2758 in 2004 s | **1.38** | 727 ms | 1.83 / 2.88 | 657 ms/s | 30,900, 521 ms | 1,241,000, 449 ms |
+| 4 (one 10 s `sample`) | watcher | 1920x1080 (a) | 3152 in 965 s | 3.27 | 301 ms | 3.83 / 0.80 | 300 ms/s | 65,700, 77 ms | under 50, 0 ms |
+| 6 | watcher and exclusions | 1920x1080 (a) | 3643 in 1005 s | **3.63** | 276 ms | 4.00 / 0.71 | 255 ms/s | 21,300, 31 ms | under 50, 0 ms |
+| 8 (one 10 s `sample`) | the same | 1920x1080 (a) | 3556 in 994 s | **3.58** | 278 ms | 4.02 / 0.70 | 253 ms/s | 21,500, 31 ms | under 50, 0 ms |
+
+(a) The laptop's lid was closed: no display, so the game took the synthetic 1920x1080 output, and the audio device made no callbacks. The builds are compared under the same conditions (7 against 6 and 8). The old build ran the scene at the same rate either way (2 against 7); **the new one has not been measured at 3024x1964 nor with sound**, and there the GPU may begin to count.
+
+- **The scene goes from 1.38 to 3.6 frames/s (2.6 times).** The menu before the benchmark, at 1920x1080, goes from 7.5 to 16.8. Score still 10.00. No late wakes, no GPU failure, exit 0.
+- **Watcher** (12.1): a datagram reaches the thread that waits for it in 0.1 ms on average (test `sockets`), also when every guest thread is blocked. Before, that took until the 100 ms self check, or ended the run as a deadlock if all the waits were infinite.
+- **Exclusions:** `ID3D12Resource::GetGPUVirtualAddress`, `__RTDynamicCast` and `CopyDescriptors(Simple)` cannot end a wait and were 60 % of the scans in the menu: 11 % more frames in the scene (4 against 6; 4 has a `sample`). With 31 ms per second left in the scan, waking by key is not worth its complexity.
+
+**What limits the scene now** (`sample` of 10 s in run 8, threads at once, of 75): translated code 3.88, waiting for the lock 1.30, entries, frames and window misses 0.25, imports 0.12, interpreter 0.09, D3D12 0.05, wake scan 0.04. One guest thread never rests: 85 % translated code and 9 % waiting for the lock, under `0x141bbe160` (half of it in `0x141bdd9d0` > `0x141caa260`), with 6 % in `mx_tr_slow`, the second level of windows. The other thread that matters, main, waits for guest threads 64 % of its time.
+
+**Tests:** ctest 114/114 (without `x64_hybrid_aom`), `test_x64_concurrent` 100 rounds. ThreadSanitizer only on the socket tests (`ONLY=sockets`, 3 rounds, and `test_x64_ws2_32` in `concurrent`), 0 reports, before the exclusions were added.
+
+**Pending, in this order:** (1) with the lid open, one run at 3024x1964 with sound: scene, menu and underruns; (2) the whole `test_x64_concurrent` under ThreadSanitizer. A run started with the lid closed, or just after the Mac wakes, is not valid: Steam was logged off 5 s after a wake and the game exited at once (run 3).
+
+**Next steps:** the translated code of that thread (what it computes, and why its accesses miss the 8 windows), before entries without the lock or splitting it: those can give back at most the 9 % it waits and the 3 % it spends in entries and misses.
 
 ### 12.3 Tests
 
-`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
+`x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
 
 ## Sources
 
