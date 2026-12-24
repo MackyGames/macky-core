@@ -994,6 +994,7 @@ private:
     bool AddThreadTlsBlock(uint64_t teb, const GuestDllTls& tls);
     uint64_t next_guest_dll_base_ = 0x180000000ull;
     uint64_t ResolveGuestDllExport(const std::string& dll, const std::string& function);
+    void TraceGuestDllCall(const std::string& function, uint64_t export_va); // MACKY_X64_DLL_TRACE
     bool imports_reported_ = false;
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;

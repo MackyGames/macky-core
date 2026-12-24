@@ -3652,6 +3652,57 @@ bool X64HybridExecutor::Pop64(uint64_t& out) {
     return true;
 }
 
+namespace {
+
+// Diagnostic: MACKY_X64_DLL_TRACE=<dll>[,<dll>...] prints the exe's calls into those guest DLLs with their result.
+bool DllTraced(const std::string& dll) {
+    static const std::string list = [] {
+        const char* v = std::getenv("MACKY_X64_DLL_TRACE");
+        std::string s = v && *v ? "," + std::string(v) + "," : "";
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }();
+    if (list.empty()) return false;
+    std::string name = "," + dll + ",";
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return list.find(name) != std::string::npos;
+}
+
+} // namespace
+
+// The call goes through CallGuest so that its result can be read. A line repeats only when something in it changed for the
+// same function and first argument (a per-frame getter prints its transitions): the integer arguments, a string argument,
+// XMM1/XMM2 as floats, RAX and the u32 the second and third arguments point to after the call. Arguments past the eighth
+// are not passed on, and neither are changes the callee makes to its own stack arguments.
+void X64HybridExecutor::TraceGuestDllCall(const std::string& function, uint64_t export_va) {
+    const uint64_t a[8] = {Arg(0), Arg(1), Arg(2), Arg(3), Arg(4), Arg(5), Arg(6), Arg(7)};
+    auto text = [&](uint64_t va) {
+        const std::string s = va >= 0x10000 ? ReadCString(va, 120) : std::string();
+        const bool printable = s.size() >= 3 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7F; });
+        return printable ? " \"" + s + "\"" : std::string();
+    };
+    float f1 = 0, f2 = 0;
+    std::memcpy(&f1, T().cpu.ymm[1], 4);
+    std::memcpy(&f2, T().cpu.ymm[2], 4);
+    char line[512];
+    std::snprintf(line, sizeof line, "0x%llx, 0x%llx, 0x%llx, 0x%llx; xmm1=%g xmm2=%g%s", static_cast<unsigned long long>(a[0]),
+                  static_cast<unsigned long long>(a[1]), static_cast<unsigned long long>(a[2]), static_cast<unsigned long long>(a[3]), f1, f2,
+                  text(a[1]).c_str());
+    const uint64_t rax = CallGuest(export_va, {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]});
+    if (T().guest_call_failed) return;
+    uint32_t out1 = 0, out2 = 0;
+    ReadU32(a[1], out1);
+    ReadU32(a[2], out2);
+    char result[96];
+    std::snprintf(result, sizeof result, " -> %lld, [rdx]=0x%x [r8]=0x%x", static_cast<long long>(rax), out1, out2);
+    static std::unordered_map<std::string, std::string> last; // under the executor's lock, like every import
+    const std::string now = line + std::string(result);
+    std::string& was = last[function + std::to_string(a[0])];
+    if (was == now) return;
+    was = now;
+    std::fprintf(stderr, "[dll_trace] step=%llu %s(%s\n", static_cast<unsigned long long>(StepsExecuted()), function.c_str(), now.c_str());
+}
+
 bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     const uint64_t off = T().cpu.rip - kTrampolineBase;
     const size_t idx = static_cast<size_t>(off / kTrampolineStride);
@@ -3674,8 +3725,17 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
                 ++imports_dispatched_;
                 if (import_logging_) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
             }
-            T().cpu.rip = export_va;
-            return true;
+            if (DllTraced(t.dll)) TraceGuestDllCall(t.function, export_va);
+            else {
+                T().cpu.rip = export_va;
+                return true;
+            }
+            if (!T().guest_call_failed) {
+                uint64_t back = 0;
+                Pop64(back);
+                T().cpu.rip = back;
+                return true;
+            }
         }
         if (T().guest_call_failed) {
             T().guest_call_failed = false;
@@ -3706,23 +3766,43 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
             const char* v = std::getenv("MACKY_X64_IMPORT_TRACE_FROM");
             return v && *v ? std::strtoull(v, nullptr, 0) : ~0ull;
         }();
-        // Diagnostic: MACKY_X64_WATCH_U32=<va> prints the first import dispatched after the u32 at <va> changes.
-        static const uint64_t watch_va = [] {
+        // Diagnostic: MACKY_X64_WATCH_U32=<watch>[,<watch>...] prints the first import dispatched after a watched u32 changes.
+        // <watch> is <va>, or a pointer chain <va>><offset>[><offset>...]: a u64 read at each step, plus the offset.
+        struct Watch { std::string text; std::vector<uint64_t> chain; uint32_t last = 0; bool primed = false; };
+        static std::vector<Watch> watches = [] {
+            std::vector<Watch> out;
             const char* v = std::getenv("MACKY_X64_WATCH_U32");
-            return v && *v ? std::strtoull(v, nullptr, 0) : 0ull;
-        }();
-        if (watch_va) {
-            static uint32_t last = 0;
-            static bool primed = false;
-            uint32_t now = 0;
-            if (ReadU32(watch_va, now) && (!primed || now != last)) {
-                if (primed)
-                    std::fprintf(stderr, "[watch_u32] 0x%llx: 0x%x -> 0x%x at step=%llu tid=0x%x next import %s!%s ret=0x%llx\n",
-                                 static_cast<unsigned long long>(watch_va), last, now, static_cast<unsigned long long>(StepsExecuted()),
-                                 last_tid_cache_, t.dll.c_str(), t.function.c_str(), static_cast<unsigned long long>(ret));
-                last = now;
-                primed = true;
+            std::string all = v ? v : "";
+            for (size_t at = 0; at < all.size();) {
+                const size_t end = std::min(all.find(',', at), all.size());
+                Watch w;
+                w.text = all.substr(at, end - at);
+                for (size_t q = 0; q < w.text.size();) {
+                    const size_t gt = std::min(w.text.find('>', q), w.text.size());
+                    w.chain.push_back(std::strtoull(w.text.substr(q, gt - q).c_str(), nullptr, 0));
+                    q = gt + 1;
+                }
+                if (!w.chain.empty()) out.push_back(std::move(w));
+                at = end + 1;
             }
+            return out;
+        }();
+        for (Watch& w : watches) {
+            uint64_t va = w.chain[0];
+            bool readable = true;
+            for (size_t i = 1; i < w.chain.size() && readable; ++i) {
+                uint64_t p = 0;
+                readable = ReadU64(va, p) && p != 0;
+                va = p + w.chain[i];
+            }
+            uint32_t now = 0;
+            if (!readable || !ReadU32(va, now) || (w.primed && now == w.last)) continue;
+            if (w.primed || w.chain.size() > 1)
+                std::fprintf(stderr, "[watch_u32] %s: 0x%x -> 0x%x at step=%llu tid=0x%x next import %s!%s ret=0x%llx\n", w.text.c_str(), w.last, now,
+                             static_cast<unsigned long long>(StepsExecuted()), last_tid_cache_, t.dll.c_str(), t.function.c_str(),
+                             static_cast<unsigned long long>(ret));
+            w.last = now;
+            w.primed = true;
         }
         if (trace_from != ~0ull && StepsExecuted() >= trace_from)
             std::fprintf(stderr, "[import_trace] step=%llu tid=0x%x %s!%s ret=0x%llx rcx=0x%llx rdx=0x%llx\n",
