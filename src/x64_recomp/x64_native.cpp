@@ -698,15 +698,53 @@ void X64InlineCall::Ret(uint64_t v) { s.gpr[X64CpuState::RAX] = v; }
 uint8_t* X64InlineCall::At(uint64_t va, uint64_t size, bool write) { return ex.NativeTranslate(s, va, size, write); }
 bool X64InlineCall::Waited(uint64_t lock) const { return ex.key_waiters_[X64HybridExecutor::KeySlot(lock)].load(std::memory_order_seq_cst) != 0; }
 
+uint64_t X64InlineArgs::Arg(int i) const {
+    if (i < 4) return c.Arg(i);
+    uint64_t v = 0;
+    ReadMem(c.s.gpr[X64CpuState::RSP] + 8 + 8 * static_cast<uint64_t>(i), &v, 8);
+    return v;
+}
+bool X64InlineArgs::ReadMem(uint64_t va, void* out, uint64_t n) const {
+    if (!n) return true;
+    const uint8_t* const p = c.At(va, n, false);
+    if (!p) throw X64InlineMiss{};
+    std::atomic_thread_fence(std::memory_order_acq_rel); // plain accesses between the guest's ordered ones
+    std::memcpy(out, p, n);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return true;
+}
+bool X64InlineArgs::WriteMem(uint64_t va, const void* in, uint64_t n) const {
+    if (!n) return true;
+    uint8_t* const p = c.At(va, n, true);
+    if (!p) throw X64InlineMiss{};
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    std::memcpy(p, in, n);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    return true;
+}
+std::string X64InlineArgs::ReadCString(uint64_t va, size_t max) const {
+    std::string s;
+    while (s.size() < max) {
+        char b[64];
+        const uint64_t at = va + s.size();
+        const size_t n = std::min({sizeof b, max - s.size(), static_cast<size_t>(4096 - (at & 4095))});
+        ReadMem(at, b, n);
+        const size_t len = strnlen(b, n);
+        s.append(b, len);
+        if (len < n) break;
+    }
+    return s;
+}
+
 // From NativeCall, in translated code: true when the import has been made (its frame is popped and `code` is NativeCall's answer).
 bool X64HybridExecutor::RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code) {
     X64State& s = *t.native;
     const uint64_t off = target - kTrampolineBase, idx = off / kTrampolineStride;
     if (!inline_table_ || idx >= kInlineSlots || off % kTrampolineStride || (s.rflags & x64flags::TF)) return false;
-    const InlineImport fn = inline_table_[idx].load(std::memory_order_acquire);
+    const InlineImport* const fn = inline_table_[idx].load(std::memory_order_acquire);
     if (!fn || s.gpr[X64CpuState::RSP] + 8 != frame_rsp) return false;
     X64InlineCall call{*this, s, t.id};
-    if (!fn(call)) return false;
+    if (!(*fn)(call)) return false;
     ++t.counts.inline_imports;
     s.rip = return_rip;
     s.gpr[X64CpuState::RSP] = frame_rsp;

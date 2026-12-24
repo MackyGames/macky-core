@@ -70,17 +70,23 @@ namespace macky::gpu {
 namespace {
 
 // Texture buffer over a buffer (GpuDevice::GetTextureBufferView), cached per range and format.
-struct TextureBufferView {
-    uint64_t offset = 0;     // aligned byte offset in the MTLBuffer
-    uint32_t width = 0;      // elements
-    GpuFormat format = GpuFormat::Invalid;
-    id<MTLTexture> tex;
+struct TextureBufferKey {
+    uint64_t offset;
+    uint32_t width;
+    GpuFormat format;
+    bool operator==(const TextureBufferKey& o) const { return offset == o.offset && width == o.width && format == o.format; }
+    struct Hash {
+        size_t operator()(const TextureBufferKey& k) const {
+            uint64_t h = (k.offset ^ (uint64_t(k.width) << 34) ^ (uint64_t(k.format) << 24)) * 0x9E3779B97F4A7C15ull;
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+    };
 };
 
 struct BufferImpl : GpuBuffer {
     id<MTLBuffer> buf;
     bool placed = false;   // a range of a heap's MTLBuffer: no residency or address range of its own
-    std::vector<TextureBufferView> tb_views;
+    std::unordered_map<TextureBufferKey, id<MTLTexture>, TextureBufferKey::Hash> tb_views;
 };
 
 struct TextureImpl : GpuTexture {
@@ -448,6 +454,11 @@ uint64_t TraceSlowNs() {
 }
 
 struct GpuDevice::Impl {
+    // Several threads may record at once, each on its own list, while another creates views (D3D12). What lists share is
+    // behind these two; everything else of the device still has one caller at a time. Leaves: nothing is called out from inside.
+    mutable std::recursive_mutex shared_mu;   // residency, address ranges, ring pool, scratch and tessellator buffers
+    std::mutex views_mu;                      // TextureImpl::views, BufferImpl::tb_views
+    using Shared = std::lock_guard<std::recursive_mutex>;
     id<MTLDevice> device;
     id<MTL4CommandQueue> queue;
     // Allocator pool (see AcquireAllocator). Pointers stay valid: open slots are never collected.
@@ -464,7 +475,7 @@ struct GpuDevice::Impl {
     bool frame_started = false;
 
     id<MTLSharedEvent> event;
-    GpuTimeline submitted = 0;
+    std::atomic<GpuTimeline> submitted{0};    // read by recording threads (Completed)
 
     id<MTLResidencySet> residency;
     bool residency_dirty = false;
@@ -493,6 +504,7 @@ struct GpuDevice::Impl {
     // barriers). One it outgrows stays alive until the device goes: a list still open may use it.
     NSMutableArray<id<MTLBuffer>>* copy_scratch = nil;
     id<MTLBuffer> CopyScratch(size_t bytes) {
+        const Shared lock(shared_mu);
         if (copy_scratch.lastObject && copy_scratch.lastObject.length >= bytes) return copy_scratch.lastObject;
         size_t size = 1u << 20;
         while (size < bytes) size *= 2;
@@ -508,6 +520,7 @@ struct GpuDevice::Impl {
     }
     id<MTLBuffer> tess_tables = nil;
     id<MTLBuffer> TessTables() {
+        const Shared lock(shared_mu);
         if (tess_tables || !TessellatorTablesSize()) return tess_tables;
         tess_tables = [device newBufferWithLength:TessellatorTablesSize()
                                           options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
@@ -592,6 +605,7 @@ struct GpuDevice::Impl {
     }
 
     void AddResident(id<MTLAllocation> a) {
+        const Shared lock(shared_mu);
         [residency addAllocation:a];
         residency_dirty = true;
         resident_bytes += a.allocatedSize;
@@ -604,21 +618,33 @@ struct GpuDevice::Impl {
         }
     }
     void RemoveResident(id<MTLAllocation> a) {
+        const Shared lock(shared_mu);
         [residency removeAllocation:a];
         residency_dirty = true;
         const uint64_t n = a.allocatedSize;
         resident_bytes = resident_bytes > n ? resident_bytes - n : 0;
     }
     void AddRange(id<MTLBuffer> b) {
+        const Shared lock(shared_mu);
         BufferRange r;
         r.buf = b;
         r.size = b.length;
         ranges[b.gpuAddress] = r;
     }
-    void RemoveRange(id<MTLBuffer> b) { ranges.erase(b.gpuAddress); }
+    void RemoveRange(id<MTLBuffer> b) {
+        const Shared lock(shared_mu);
+        ranges.erase(b.gpuAddress);
+    }
+    void CommitResidency() {
+        const Shared lock(shared_mu);
+        if (!residency_dirty) return;
+        [residency commit];   // only removals of GPU-retired allocations or additions
+        residency_dirty = false;
+    }
 
     // Resolves a GPU address to (buffer, offset). nil if it does not belong to us.
     id<MTLBuffer> Resolve(uint64_t addr, size_t* offset) const {
+        const Shared lock(shared_mu);
         auto it = ranges.upper_bound(addr);
         if (it == ranges.begin()) return nil;
         --it;
@@ -649,6 +675,7 @@ struct RingPool {
     std::vector<RingBlock*> free;
 
     RingBlock* NewBlock(size_t size) {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         auto blk = std::make_unique<RingBlock>();
         blk->buf = [dev->device newBufferWithLength:size
                                             options:MTLResourceStorageModeShared |
@@ -666,6 +693,7 @@ struct RingPool {
     }
 
     void Recycle() {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         const GpuTimeline done = dev->Completed();
         while (!retired.empty() && retired.front()->retire_at <= done) {
             RingBlock* b = retired.front();
@@ -685,6 +713,7 @@ struct RingPool {
     }
 
     RingBlock* TakeBlock() {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         Recycle();
         if (!free.empty()) {
             RingBlock* b = free.back();
@@ -727,6 +756,7 @@ struct GpuRingBuffer::Impl {
     }
 
     void Retire(GpuTimeline t) {
+        const GpuDevice::Impl::Shared lock(pool->dev->shared_mu);
         for (RingBlock* b : used) {
             b->retire_at = t;
             pool->retired.push_back(b);
@@ -2707,10 +2737,7 @@ void GpuDevice::Impl::ProcessCompleted() {
         if (d.heap) ReleaseHeap(d.heap);
     }
     ring_pool->Recycle();
-    if (residency_dirty) {
-        [residency commit];   // only removals of GPU-retired allocations or additions
-        residency_dirty = false;
-    }
+    CommitResidency();
 }
 
 void GpuDevice::Impl::BeginFrame() {
@@ -3167,6 +3194,7 @@ GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewD
             return nullptr;
         }
     }
+    const std::lock_guard<std::mutex> lock(impl_->views_mu);
     for (auto& e : t->views)
         if (e.first == v) return e.second.get();
     @autoreleasepool {
@@ -3225,8 +3253,9 @@ uint64_t GpuDevice::GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, Gpu
     const uint32_t width = elements + pad;
     if (aligned + uint64_t(width) * bpe > b->buf.length) return 0;
     if (first_element) *first_element = pad;
-    for (const auto& v : b->tb_views)
-        if (v.offset == aligned && v.width == width && v.format == format) return v.tex.gpuResourceID._impl;
+    const std::lock_guard<std::mutex> lock(I.views_mu);
+    const TextureBufferKey key{aligned, width, format};
+    if (const auto it = b->tb_views.find(key); it != b->tb_views.end()) return it->second.gpuResourceID._impl;
     @autoreleasepool {
         // Interlocked* on an RWBuffer<uint> becomes an atomic on the texture buffer.
         // The BGR orders and the shared exponent are read-only as texture buffers (Metal validation).
@@ -3241,7 +3270,7 @@ uint64_t GpuDevice::GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, Gpu
                                              usage:usage];
         id<MTLTexture> tex = [b->buf newTextureWithDescriptor:td offset:aligned bytesPerRow:AlignUp(uint64_t(width) * bpe, align)];
         if (!tex) return 0;
-        b->tb_views.push_back({aligned, width, format, tex});
+        b->tb_views.emplace(key, tex);
         return tex.gpuResourceID._impl;
     }
 }
@@ -3423,10 +3452,7 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     L.EndBlit();
     [L.cb endCommandBuffer];
-    if (I.residency_dirty) {
-        [I.residency commit];
-        I.residency_dirty = false;
-    }
+    I.CommitResidency();
     assert(L.active_query < 0 && "occlusion query still active at Submit");
     if (L.active_query >= 0) {
         L.ended_queries.push_back(static_cast<uint32_t>(L.active_query));

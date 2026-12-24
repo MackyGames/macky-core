@@ -3438,8 +3438,10 @@ void X64HybridExecutor::DropInlineTable() {
 }
 
 void X64HybridExecutor::SetInlineImport(const std::string& name, InlineImport fn) {
-    if (!handlers_.count(name)) return;
-    inline_by_name_[name] = fn;
+    const size_t bang = name.find('!');
+    const std::string key = bang == std::string::npos ? name : Lower(name.substr(0, bang)) + name.substr(bang);
+    if (!handlers_.count(key)) return;
+    inline_by_name_[key] = &inline_fns_.emplace_back(std::move(fn));
     ++handlers_gen_;
     DropInlineTable();
 }
@@ -3608,7 +3610,7 @@ const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Tra
     t.handler_gen = handlers_gen_;
     if (inline_table_) {
         const auto in = it != handlers_.end() ? inline_by_name_.find(it->first) : inline_by_name_.end();
-        const InlineImport fn = in != inline_by_name_.end() ? in->second : nullptr;
+        const InlineImport* const fn = in != inline_by_name_.end() ? in->second : nullptr;
         const size_t idx = static_cast<size_t>((trampoline_by_key_.at(ImportKey(t.dll, t.function)) - kTrampolineBase) / kTrampolineStride);
         if (idx < kInlineSlots) inline_table_[idx].store(fn, std::memory_order_release);
         if (fn) inline_table_used_ = true;

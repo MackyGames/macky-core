@@ -2,6 +2,7 @@
 // The guest program is assembled here with clang and translated with macky_recomp (argv[1]). argv[2] = repetitions.
 
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
@@ -42,7 +43,7 @@ constexpr uint64_t kBase = 0x140000000ull;
 constexpr uint32_t kText = 0x1000, kPdata = 0x3000, kData = 0x4000, kDataSize = 0x10000;
 
 // Every function gets RCX = the shared block below, except `spin` (its own {stop flag pointer, counter}).
-enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Clocks, Split, SplitCold, Cases, CasesJump, Repeat, SbTranslated, SbInterpreted, kFns };
+enum Fn { Entry, HostMain, Atomics, Section, Spin, Memory, Producer, Consumer, Ping, Victim, Caller, Ticker, Stepper, Locks, Table, Wide, Clocks, Split, SplitCold, Cases, CasesJump, Repeat, SbTranslated, SbInterpreted, kFns };
 constexpr int kListed = SbInterpreted; // the rest is not in .pdata, so macky_recomp does not know it: always interpreted
 const char* const kAsm = R"(
 .intel_syntax noprefix
@@ -55,7 +56,7 @@ base:
 .long entry-base, entry_e-base, host_main-base, host_main_e-base, atomics-base, atomics_e-base, section-base, section_e-base
 .long spin-base, spin_e-base, memory-base, memory_e-base, producer-base, producer_e-base, consumer-base, consumer_e-base
 .long ping-base, ping_e-base, victim-base, victim_e-base, caller-base, caller_e-base, ticker-base, ticker_e-base
-.long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base, clocks-base, clocks_e-base
+.long stepper-base, stepper_e-base, locks-base, locks_e-base, table-base, table_e-base, wide-base, wide_e-base, clocks-base, clocks_e-base
 .long split-base, split_e-base, split_cold-base, split_cold_e-base, cases-base, cases_e-base, cases_jump-base, cases_jump_e-base, repeat-base, repeat_e-base
 .long sb_translated-base, sb_translated_e-base, sb_interpreted-base, sb_interpreted_e-base
 fn entry
@@ -318,6 +319,42 @@ fn table                      # calls a list of imports: {function, 3 arguments,
   pop rbx
   ret
 table_e:
+fn wide                       # the list at [rcx], [rcx+8] entries: {function, 8 arguments, result}, all of it [rcx+0x10] times
+  push rbx
+  push rsi
+  push rdi
+  push r12
+  sub rsp, 0x48
+  mov r12, rcx
+  mov rdi, [rcx+0x10]
+1: mov rbx, [r12]
+  mov rsi, [r12+8]
+2: mov rax, [rbx+40]
+  mov [rsp+0x20], rax
+  mov rax, [rbx+48]
+  mov [rsp+0x28], rax
+  mov rax, [rbx+56]
+  mov [rsp+0x30], rax
+  mov rax, [rbx+64]
+  mov [rsp+0x38], rax
+  mov rcx, [rbx+8]
+  mov rdx, [rbx+16]
+  mov r8, [rbx+24]
+  mov r9, [rbx+32]
+  call qword ptr [rbx]
+  mov [rbx+72], rax
+  add rbx, 80
+  dec rsi
+  jnz 2b
+  dec rdi
+  jnz 1b
+  add rsp, 0x48
+  pop r12
+  pop rdi
+  pop rsi
+  pop rbx
+  ret
+wide_e:
 fn clocks                     # reads its two counters and rdtsc in turn: none goes back, and each fits between the others
   push rbx
   push rsi
@@ -817,6 +854,172 @@ void InlineAnswers(const Image& im, const Config& c) {
     if (c.mode == X64ThreadMode::Concurrent && !c.module.empty()) CHECK(got > calls.size());
 }
 
+struct WideCall { uint64_t import; uint64_t a[8]; uint64_t result; };
+
+// Writes `calls` at `at`, with the block Wide reads just before them.
+uint64_t PutWide(Guest& g, uint64_t at, const std::vector<WideCall>& calls, uint64_t times) {
+    const uint64_t head[4] = {at + 0x20, calls.size(), times, 0};
+    CHECK(g.ex.WriteMem(at, head, sizeof head) && g.ex.WriteMem(at + 0x20, calls.data(), calls.size() * sizeof(WideCall)));
+    return at;
+}
+
+// WideCharToMultiByte and __RTDynamicCast: the same results and bytes with and without the lock, also for what only the shim
+// knows how to answer (accents, a buffer that is too short, a lone surrogate, an unreadable object).
+void WideAnswers(const Image& im, const Config& c) {
+    constexpr uint64_t kText = Guest::kShared + 0x8000, kOut = Guest::kShared + 0x9000, kTypes = Guest::kShared + 0xA000, kList = Guest::kShared + 0x2000;
+    auto run = [&](X64ThreadMode mode, uint64_t& inlined) {
+        Guest g(im, c.module, mode);
+        const std::vector<std::u16string> text = {u"Ajax", u"", u"\u00c1yax", std::u16string(1500, u'x'), u"a\xd800z"};
+        for (size_t i = 0; i < text.size(); ++i) CHECK(g.ex.WriteMem(kText + (i < 3 ? 64 * i : i == 3 ? 0x100 : 0xE00), text[i].c_str(), 2 * text[i].size() + 2));
+        // A : B (B holds a public A at 0), one object of each. TypeDescriptor {vtable, spare, name}, as MSVC x64 lays them out.
+        const uint64_t base = Guest::kShared; // the image base the RVAs are from
+        auto rva = [&](uint64_t va) { return static_cast<uint32_t>(va - base); };
+        const uint64_t tdA = kTypes, tdB = kTypes + 0x40, bcdA = kTypes + 0x80, bcdB = kTypes + 0xA0, arrA = kTypes + 0xC0, arrB = kTypes + 0xD0,
+                       chdA = kTypes + 0xE0, chdB = kTypes + 0xF0, colA = kTypes + 0x100, colB = kTypes + 0x120, vA = kTypes + 0x140, vB = kTypes + 0x150,
+                       oA = kTypes + 0x160, oB = kTypes + 0x170;
+        auto put = [&](uint64_t at, std::vector<uint32_t> w) { CHECK(g.ex.WriteMem(at, w.data(), 4 * w.size())); };
+        CHECK(g.ex.WriteMem(tdA + 16, ".?AVA@@", 8) && g.ex.WriteMem(tdB + 16, ".?AVB@@", 8));
+        put(bcdA, {rva(tdA), 0, 0, ~0u, 0, 0, rva(chdA)});
+        put(bcdB, {rva(tdB), 1, 0, ~0u, 0, 0, rva(chdB)});
+        put(arrA, {rva(bcdA)});
+        put(arrB, {rva(bcdB), rva(bcdA)});
+        put(chdA, {0, 0, 1, rva(arrA)});
+        put(chdB, {0, 0, 2, rva(arrB)});
+        put(colA, {1, 0, 0, rva(tdA), rva(chdA), rva(colA)});
+        put(colB, {1, 0, 0, rva(tdB), rva(chdB), rva(colB)});
+        for (const auto& [at, v] : {std::pair{vA, colA}, {vB, colB}, {oA, vA + 8}, {oB, vB + 8}}) CHECK(g.ex.WriteU64(at, v));
+        const uint64_t cast = g.ex.AddImportTrampoline("vcruntime140.dll", "__RTDynamicCast"), wc = g.ex.AddImportTrampoline("kernel32.dll", "WideCharToMultiByte");
+        std::vector<WideCall> calls;
+        for (const auto& [o, src, dst] : {std::tuple{oB, tdA, tdB}, {oA, tdA, tdB}, {oB, tdB, tdA}, {oA, tdA, tdA}, {uint64_t{0}, tdA, tdB}, {kText + 0x800, tdA, tdB}})
+            calls.push_back({cast, {o, 0, src, dst, 0}, 1});
+        uint64_t out = kOut;
+        for (uint64_t cp : {0ull, 65001ull, 1252ull, 12345ull})
+            for (uint64_t at : {0ull, 64ull, 128ull, 0xE00ull})
+                for (const auto& [n, cap] : {std::pair{~0ull, 32ull}, {~0ull, 0ull}, {3ull, 32ull}, {4ull, 2ull}}) {
+                    calls.push_back({wc, {cp, 0, kText + at, n & 0xFFFFFFFF, cap ? out : 0, cap, 0, 0}, 1});
+                    out += 32;
+                }
+        calls.push_back({wc, {65001, 0, kText + 0x100, 0xFFFFFFFF, out, 1600, 0, 0}, 1});
+        CHECK(calls.size() * sizeof(WideCall) < 0x5F00 && out + 1600 < kTypes + 0x4000);
+        CHECK(out <= kTypes); // the long text goes after everything the casts read
+        std::vector<uint8_t> bytes(calls.size() * sizeof(WideCall) + 0x1000);
+        g.ex.CallGuest(g.Address(Wide), {PutWide(g, kList, calls, 3)});
+        CHECK(!g.ex.GuestCallFailed());
+        CHECK(g.ex.ReadMem(kList + 0x20, bytes.data(), calls.size() * sizeof(WideCall)) && g.ex.ReadMem(kOut, bytes.data() + calls.size() * sizeof(WideCall), 0x1000));
+        auto result = [&](size_t i) { uint64_t v; std::memcpy(&v, bytes.data() + i * sizeof(WideCall) + 72, 8); return v; };
+        CHECK(result(0) == oB && result(1) == 0 && result(2) == oB && result(3) == oA && result(4) == 0);
+        CHECK(result(6) == 5 && std::memcmp(bytes.data() + calls.size() * sizeof(WideCall), "Ajax", 5) == 0);
+        inlined = g.ex.GetNativeStats().inline_imports;
+        return bytes;
+    };
+    uint64_t got = 0, none = 0;
+    CHECK(run(c.mode, got) == run(X64ThreadMode::Serial, none));
+    CHECK(none == 0);
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %llu calls inline\n", static_cast<unsigned long long>(got));
+    if (c.mode == X64ThreadMode::Concurrent && !c.module.empty()) CHECK(got >= 2 * 4 + 2 * 8); // two of the three rounds, casts and ASCII text
+}
+
+// Direct3D 12 methods that do not take the executor lock: threads that fill descriptors and record at once, each in its own heap
+// and list, get what one thread gets; a handle outside every heap still ends in the pending list.
+void Direct3D(const Image& im, const Config& c) {
+    Guest g(im, c.module, c.mode);
+    const auto bridge = macky::RegisterX64D3d12Bridge(g.ex, {});
+    const uint64_t kIids = Guest::kShared + 0xA000, kOut = Guest::kShared + 0xA200;
+    auto iid = [&](int i, uint32_t a, uint16_t b, uint16_t d, std::array<uint8_t, 8> e) {
+        uint8_t raw[16];
+        std::memcpy(raw, &a, 4); std::memcpy(raw + 4, &b, 2); std::memcpy(raw + 6, &d, 2); std::memcpy(raw + 8, e.data(), 8);
+        CHECK(g.ex.WriteMem(kIids + 16 * i, raw, 16));
+        return kIids + 16 * i;
+    };
+    const uint64_t i_factory = iid(0, 0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a});
+    const uint64_t i_device = iid(1, 0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7});
+    const uint64_t i_heap = iid(2, 0x8efb471d, 0x616c, 0x4f49, {0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51});
+    const uint64_t i_alloc = iid(3, 0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24});
+    const uint64_t i_list = iid(4, 0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55});
+    auto out = [&] { uint64_t v = 0; CHECK(g.ex.ReadU64(kOut, v)); return v; };
+    auto fn = [&](const char* name) { return g.ex.TrampolineFor("macky.d3d12", name); }; // the ones in the vtables
+    CHECK(g.ex.CallGuest(g.ex.AddImportTrampoline("dxgi.dll", "CreateDXGIFactory1"), {i_factory, kOut}) == 0);
+    const uint64_t factory = out();
+    uint64_t vt = 0, enum1 = 0;
+    CHECK(g.ex.ReadU64(factory, vt) && g.ex.ReadU64(vt + 8 * 12, enum1));
+    if (g.ex.CallGuest(enum1, {factory, 0, kOut}) != 0) return; // no GPU
+    if (g.ex.CallGuest(g.ex.AddImportTrampoline("d3d12.dll", "D3D12CreateDevice"), {out(), 0xb000, i_device, kOut}) != 0) return;
+    const uint64_t dev = out();
+    const uint32_t hd[4] = {0, 64, 1, 0}; // CBV_SRV_UAV, shader visible
+    CHECK(g.ex.WriteMem(kOut + 0x20, hd, sizeof hd));
+    constexpr int kThreads = 4;
+    const uint64_t rounds = 400 / c.scale / kSlow + 2;
+    uint64_t heap[kThreads], list[kThreads], cpu[kThreads], block[kThreads];
+    std::vector<WideCall> calls[kThreads];
+    const uint64_t cbv = fn("ID3D12Device10::CreateConstantBufferView"), copy = fn("ID3D12Device10::CopyDescriptorsSimple"),
+                   start = fn("ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart"), gstart = fn("ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart");
+    for (int i = 0; i < kThreads; ++i) {
+        CHECK(g.ex.CallGuest(fn("ID3D12Device10::CreateDescriptorHeap"), {dev, kOut + 0x20, i_heap, kOut}) == 0);
+        heap[i] = out();
+        CHECK(g.ex.CallGuest(fn("ID3D12Device10::CreateCommandAllocator"), {dev, 0, i_alloc, kOut}) == 0);
+        const uint64_t alloc = out();
+        CHECK(g.ex.CallGuest(fn("ID3D12Device10::CreateCommandList"), {dev, 0, 0, alloc, 0, i_list, kOut}) == 0);
+        list[i] = out();
+        g.ex.CallGuest(start, {heap[i], kOut});
+        cpu[i] = out();
+        block[i] = Guest::kShared + 0x2000 + 0x1800 * static_cast<uint64_t>(i);
+        const uint64_t data = block[i] + 0x1400;
+        for (uint64_t k = 0; k < 16; ++k) {
+            const uint64_t desc[2] = {0x100000ull * (static_cast<uint64_t>(i) + 1) + 256 * k, 256 * (k + 1)};
+            CHECK(g.ex.WriteMem(data + 16 * k, desc, 16));
+            calls[i].push_back({cbv, {dev, data + 16 * k, cpu[i] + 24 * k}, 1});
+            calls[i].push_back({copy, {dev, 1, cpu[i] + 24 * (32 + k), cpu[i] + 24 * k, 0}, 1});
+        }
+        const float vp[6] = {0, 0, 8, 8, 0, 1};
+        CHECK(g.ex.WriteMem(data + 0x100, vp, sizeof vp));
+        calls[i].push_back({start, {heap[i], data + 0x140}, 0});
+        calls[i].push_back({gstart, {heap[i], data + 0x148}, 0});
+        calls[i].push_back({fn("ID3D12GraphicsCommandList4::RSSetViewports"), {list[i], 1, data + 0x100}, 1});
+        calls[i].push_back({fn("ID3D12GraphicsCommandList4::IASetPrimitiveTopology"), {list[i], 4}, 1});
+        calls[i].push_back({fn("ID3D12GraphicsCommandList4::DrawInstanced"), {list[i], 3, 1, 0, 0}, 1}); // dropped: no pipeline
+        calls[i].push_back({fn("ID3D12Resource::GetGPUVirtualAddress"), {heap[i]}, 1});                 // not a resource: 0
+        CHECK(calls[i].size() * sizeof(WideCall) + 0x20 <= 0x1400);
+        PutWide(g, block[i], calls[i], rounds);
+    }
+    const uint64_t before = g.ex.GetNativeStats().inline_imports;
+    g.Run([&](Guest& s) {
+        std::vector<X64Thread*> ts;
+        for (int i = 0; i < kThreads; ++i) ts.push_back(&s.Start(Wide, block[i]));
+        for (int i = 0; i < 300 / kSlow; ++i) { // objects come and go meanwhile
+            CHECK(s.ex.CallGuest(fn("ID3D12Device10::CreateDescriptorHeap"), {dev, kOut + 0x20, i_heap, kOut}) == 0);
+            CHECK(s.ex.CallGuest(fn("ID3D12DescriptorHeap::Release"), {out()}) == 0);
+        }
+        s.Join(ts);
+    });
+    const uint64_t inlined = g.ex.GetNativeStats().inline_imports - before;
+    for (int i = 0; i < kThreads; ++i) {
+        const auto* e = reinterpret_cast<const uint64_t*>(cpu[i]); // a CPU handle is a host address
+        for (uint64_t k = 0; k < 16; ++k)
+            for (uint64_t at : {k, 32 + k}) {
+                CHECK(e[3 * at] == 0x100000ull * (static_cast<uint64_t>(i) + 1) + 256 * k);
+                CHECK(e[3 * at + 2] == 256 * (k + 1));
+            }
+        uint64_t handle = 0, gpu = 0;
+        CHECK(g.ex.ReadU64(block[i] + 0x1400 + 0x140, handle) && handle == cpu[i]);
+        CHECK(g.ex.ReadU64(block[i] + 0x1400 + 0x148, gpu) && gpu != 0);
+        std::vector<WideCall> got(calls[i].size());
+        CHECK(g.ex.ReadMem(block[i] + 0x20, got.data(), got.size() * sizeof(WideCall)));
+        for (size_t k = 0; k + 6 < got.size(); ++k) CHECK(got[k].result == 0);
+        CHECK(got.back().result == 0);
+    }
+    CHECK(bridge->DroppedDraws() == kThreads * rounds);
+    CHECK(bridge->PendingCalls().empty());
+    if (std::getenv("VERBOSE")) std::fprintf(stderr, "  %llu calls inline\n", static_cast<unsigned long long>(inlined));
+    if (c.mode == X64ThreadMode::Concurrent && !c.module.empty()) CHECK(inlined * 10 >= kThreads * (rounds - 1) * calls[0].size() * 9);
+    if (c.mode == X64ThreadMode::Serial) CHECK(inlined == 0);
+
+    std::vector<WideCall> bad = {{copy, {dev, 1, 0x1234, cpu[0], 0}, 1}, {cbv, {dev, block[0] + 0x1400, 0x1234}, 1}};
+    g.ex.CallGuest(g.Address(Wide), {PutWide(g, block[0], bad, 5)});
+    uint64_t pending = 0;
+    for (const auto& [name, n] : bridge->PendingCalls()) pending += n;
+    CHECK(pending == 10);
+}
+
 void Messages(const Image& im, const Config& c) {
     Guest g(im, c.module, c.mode);
     g.Set(0, c.mode == X64ThreadMode::Serial ? 20 : 100000 / c.scale / kSlow);
@@ -1110,7 +1313,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"wide answers", WideAnswers}, {"direct3d", Direct3D}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
         {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
     const char* const only = std::getenv("ONLY"); // one test by name

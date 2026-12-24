@@ -19,13 +19,16 @@
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_shims_user32_windows.hpp"
+#include "../render_core/frontends/d3d12/d3d12_frame_trace.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -319,6 +322,84 @@ constexpr uint32_t kApplePciVendorId = 0x106Bu;
 // yet, docs/d3d12-aom-primera-imagen.md).
 constexpr uint64_t kInFlightCliff = 48;
 
+// A body that translated code may also run without the executor's lock (X64InlineArgs instead of the executor).
+using FreeBody = std::function<uint64_t(const X64InlineArgs&)>;
+
+// Host address of a bridged object or heap by guest address, read without a lock: one writer (under the executor's lock), any
+// number of readers. Open addressing; a replaced table is kept, since a reader may still be inside it.
+template <class T>
+class PtrIndex {
+public:
+    PtrIndex() { Grow(1024); }
+    T* Find(uint64_t key) const {
+        const Table* const t = live_.load(std::memory_order_acquire);
+        for (size_t i = Slot(key, t->mask);; i = (i + 1) & t->mask) {
+            const uint64_t k = t->cells[i].key.load(std::memory_order_acquire);
+            if (k == key) return t->cells[i].value.load(std::memory_order_acquire);
+            if (!k) return nullptr;
+        }
+    }
+    void Set(uint64_t key, T* value) {
+        Table* t = tables_.back().get();
+        if (2 * (t->used + 1) > t->mask) {
+            Grow(4 * (live_count_ + 1) > t->mask ? 2 * (t->mask + 1) : t->mask + 1); // the same size only sheds the dead keys
+            t = tables_.back().get();
+        }
+        Put(*t, key, value);
+    }
+    void Erase(uint64_t key) { // the key stays, without a value: the chains through it must hold
+        Table& t = *tables_.back();
+        for (size_t i = Slot(key, t.mask);; i = (i + 1) & t.mask) {
+            const uint64_t k = t.cells[i].key.load(std::memory_order_relaxed);
+            if (!k) return;
+            if (k != key) continue;
+            if (t.cells[i].value.exchange(nullptr, std::memory_order_acq_rel)) --live_count_;
+            return;
+        }
+    }
+    void Clear() {
+        Table& t = *tables_.back();
+        for (size_t i = 0; i <= t.mask; ++i) t.cells[i].value.store(nullptr, std::memory_order_release);
+        live_count_ = 0;
+    }
+
+private:
+    struct Cell {
+        std::atomic<uint64_t> key{0};
+        std::atomic<T*> value{nullptr};
+    };
+    struct Table {
+        std::unique_ptr<Cell[]> cells;
+        size_t mask = 0, used = 0;
+    };
+    static size_t Slot(uint64_t key, size_t mask) { return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask; }
+    void Put(Table& t, uint64_t key, T* value) {
+        for (size_t i = Slot(key, t.mask);; i = (i + 1) & t.mask) {
+            const uint64_t k = t.cells[i].key.load(std::memory_order_relaxed);
+            if (k && k != key) continue;
+            if (!t.cells[i].value.exchange(value, std::memory_order_acq_rel)) ++live_count_;
+            if (!k) { ++t.used; t.cells[i].key.store(key, std::memory_order_release); }
+            return;
+        }
+    }
+    void Grow(size_t size) {
+        auto n = std::make_unique<Table>();
+        n->cells = std::make_unique<Cell[]>(size);
+        n->mask = size - 1;
+        live_count_ = 0;
+        if (!tables_.empty()) {
+            const Table& o = *tables_.back();
+            for (size_t i = 0; i <= o.mask; ++i)
+                if (T* v = o.cells[i].value.load(std::memory_order_relaxed)) Put(*n, o.cells[i].key.load(std::memory_order_relaxed), v);
+        }
+        live_.store(n.get(), std::memory_order_release);
+        tables_.push_back(std::move(n));
+    }
+    std::vector<std::unique_ptr<Table>> tables_;
+    std::atomic<const Table*> live_{nullptr};
+    size_t live_count_ = 0;
+};
+
 class Bridge final : public X64D3d12Bridge {
 public:
     Bridge(X64HybridExecutor& ex, const X64D3d12BridgeConfig& cfg) : ex_(ex), cfg_(cfg) {
@@ -456,10 +537,7 @@ private:
     }
 
     // ---- objects ------------------------------------------------------------------------------
-    Obj* Find(uint64_t va) {
-        auto it = objs_.find(va);
-        return it == objs_.end() ? nullptr : it->second.get();
-    }
+    Obj* Find(uint64_t va) const { return va ? index_.Find(va) : nullptr; }   // also without the executor's lock
     Obj* Get(uint64_t va, Kind k) {
         Obj* o = Find(va);
         return o && o->kind == k ? o : nullptr;
@@ -475,6 +553,7 @@ private:
         W64(va + 8, kObjMagic);
         Obj* p = o.get();
         objs_.emplace(va, std::move(o));
+        index_.Set(va, p);
         if (device) { p->device = device; Hold(p, device); }
         return p;
     }
@@ -550,6 +629,22 @@ private:
         return vt && CallGuestFn(R64(vt + 8u * slot), {iface});
     }
 
+    // ---- without the executor's lock ----------------------------------------------------------
+    // D3D12 lets threads record at once, each on its own list, and create descriptors at once. Free registers a method that
+    // translated code runs without the executor's lock: it only touches objects its caller owns, state with its own lock, and
+    // what Find and HeapOf read. What it leaves to the locked version (Defer: a pending entry, an odd argument) comes before
+    // any effect; so does every read of guest memory.
+    template <class E> static void Defer(E&) {
+        if constexpr (std::is_same_v<E, const X64InlineArgs>) throw X64InlineMiss{};
+    }
+    template <class E> static uint32_t Rd32(E& e, uint64_t va) { uint32_t v = 0; e.ReadU32(va, v); return v; }
+    template <class E> static uint64_t Rd64(E& e, uint64_t va) { uint64_t v = 0; e.ReadU64(va, v); return v; }
+    template <class F> void Free(Impl& m, const char* name, F f) {
+        free_[name] = FreeBody(f);
+        m[name] = std::move(f);
+    }
+    std::map<std::string, FreeBody> free_;   // of the interface being built (BuildVtable takes them)
+
     // ---- vtables ------------------------------------------------------------------------------
     void EnsureVtables();
     uint64_t BuildVtable(Kind k, const std::vector<std::string>& names, const Impl& impl);
@@ -616,16 +711,20 @@ private:
     bool FireFenceEvents();   // SetEventOnCompletion events whose value was reached
     // The live heap whose CPU handles cover [handle, handle + count), or nullptr.
     D3D12DescriptorHeap* HeapOf(uint64_t handle, uint32_t count = 1) {
-        auto it = desc_heaps_.upper_bound(static_cast<size_t>(handle));
-        if (it == desc_heaps_.begin()) return nullptr;
+        const HeapList& list = *heap_list_.load(std::memory_order_acquire);
+        auto it = std::upper_bound(list.begin(), list.end(), static_cast<size_t>(handle),
+                                   [](size_t h, const HeapList::value_type& x) { return h < x.first; });
+        if (it == list.begin()) return nullptr;
         D3D12DescriptorHeap* h = std::prev(it)->second;
         return h->Contains({static_cast<size_t>(handle)}, count) ? h : nullptr;
     }
     // A CPU handle of a live CBV_SRV_UAV (sampler: SAMPLER) heap, or 0 (logged as pending).
-    size_t ViewHandle(uint64_t handle, bool sampler, const char* method) {
+    template <class E>
+    size_t ViewHandle(E&, uint64_t handle, bool sampler, const char* method) {
         D3D12DescriptorHeap* h = HeapOf(handle);
         const auto want = sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         if (!h || h->GetDesc().Type != want) {
+            if constexpr (std::is_same_v<E, const X64InlineArgs>) throw X64InlineMiss{};
             Pending(std::string("ID3D12Device::") + method + " with a handle outside a live heap of the right type", 0);
             return 0;
         }
@@ -656,6 +755,12 @@ private:
     // Live descriptor heaps by first CPU handle (heaps do not overlap): a renderer looks handles up thousands of times
     // per frame, among as many bridged objects as it has textures and buffers.
     std::map<size_t, D3D12DescriptorHeap*> desc_heaps_;
+    // The same, as the sorted list HeapOf reads without the executor's lock. Lists it replaced are kept for the readers.
+    using HeapList = std::vector<std::pair<size_t, D3D12DescriptorHeap*>>;
+    std::deque<HeapList> heap_lists_{1};
+    std::atomic<const HeapList*> heap_list_{&heap_lists_.front()};
+    void PublishHeaps() { heap_list_.store(&heap_lists_.emplace_back(desc_heaps_.begin(), desc_heaps_.end()), std::memory_order_release); }
+    PtrIndex<Obj> index_;   // objs_, for Find
     std::map<std::string, uint64_t> pending_;
     std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};
     uint64_t vtbl_check_ = 0;   // trampoline of IUnknown::QueryInterface when the vtables were built
@@ -701,6 +806,7 @@ uint32_t Bridge::Release(uint64_t va) {
     if (o->refs == 0) return 0;
     if (--o->refs) return o->refs;
     std::unique_ptr<Obj> owned = std::move(it->second);
+    index_.Erase(va);
     objs_.erase(it);
     Destroy(std::move(owned), true);
     return 0;
@@ -720,12 +826,14 @@ void Bridge::DropAll() {
     all(&Obj::alloc);
     all(&Obj::fence);
     desc_heaps_.clear();
+    PublishHeaps();
     all(&Obj::heap);
     all(&Obj::queue);
     all(&Obj::swap);
     all(&Obj::dev);
     all(&Obj::adapter);
     all(&Obj::factory);
+    index_.Clear();
     objs_.clear();
 }
 
@@ -747,7 +855,10 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
     o->list.reset();
     o->alloc.reset();
     o->fence.reset();
-    if (o->heap) desc_heaps_.erase(o->heap->GetCPUDescriptorHandleForHeapStart().ptr);
+    if (o->heap) {
+        desc_heaps_.erase(o->heap->GetCPUDescriptorHandleForHeapStart().ptr);
+        PublishHeaps();
+    }
     o->heap.reset();
     o->queue.reset();
     o->swap.reset();
@@ -813,8 +924,19 @@ uint64_t Bridge::BuildVtable(Kind k, const std::vector<std::string>& names, cons
             cpu.gpr[X64CpuState::RAX] = r;
             return true;
         });
+        const auto fr = free_.find(names[i]);
+        if (fr != free_.end() && it != impl.end() && !cfg_.trace && !d3d12::trace::Enabled())
+            ex_.SetInlineImport(std::string(kDll) + "!" + full, [body = std::move(fr->second)](X64InlineCall& c) {
+                try {
+                    c.Ret(body(X64InlineArgs{c}));
+                    return true;
+                } catch (const X64InlineMiss&) {
+                    return false;
+                }
+            });
         W64(table + 8 * i, tramp);
     }
+    free_.clear();
     return table;
 }
 
@@ -1825,12 +1947,13 @@ Impl Bridge::DeviceImpl() {
         if (!o) return kOutOfMemory;
         o->heap = std::move(h);
         desc_heaps_[o->heap->GetCPUDescriptorHandleForHeapStart().ptr] = o->heap.get();
+        PublishHeaps();
         return Out(o, e.Arg(2), e.Arg(3));
     };
-    m["GetDescriptorHandleIncrementSize"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "GetDescriptorHandleIncrementSize", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         return d ? d->dev->GetDescriptorHandleIncrementSize(static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(e.Arg(1))) : 0u;
-    };
+    });
     m["CreateFence"] = [this](X64HybridExecutor& e) -> uint64_t {   // (InitialValue, Flags, riid, ppFence)
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d) return kInvalidArg;
@@ -2198,7 +2321,7 @@ Impl Bridge::DeviceImpl() {
         return 0;
     };
     // CopyDescriptorsSimple(NumDescriptors, DestStart, SrcStart, HeapType): slots of live heaps.
-    m["CopyDescriptorsSimple"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "CopyDescriptorsSimple", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d) return 0;
         const auto n = static_cast<uint32_t>(e.Arg(1));
@@ -2207,16 +2330,16 @@ Impl Bridge::DeviceImpl() {
         D3D12DescriptorHeap* src = HeapOf(e.Arg(3), n);
         if (!n) return 0;
         if (!dst || !src || dst->GetDesc().Type != type || src->GetDesc().Type != type) {
-            Pending("ID3D12Device::CopyDescriptorsSimple handle outside a live heap", 0);
+            Defer(e), Pending("ID3D12Device::CopyDescriptorsSimple handle outside a live heap", 0);
             return 0;
         }
         d->dev->CopyDescriptorsSimple(n, {static_cast<size_t>(e.Arg(2))}, {static_cast<size_t>(e.Arg(3))}, type);
         return 0;
-    };
+    });
     // CopyDescriptors(NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
     //                 NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, HeapType):
     // the two range lists are walked in step, one descriptor at a time (sizes null = 1 each).
-    m["CopyDescriptors"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "CopyDescriptors", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d) return 0;
         const auto type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(e.Arg(7));
@@ -2224,17 +2347,17 @@ Impl Bridge::DeviceImpl() {
         const auto nd = static_cast<uint32_t>(e.Arg(1)), ns = static_cast<uint32_t>(e.Arg(4));
         uint32_t di = 0, si = 0, doff = 0, soff = 0;
         while (di < nd && si < ns) {
-            const uint32_t dsize = e.Arg(3) ? R32(e.Arg(3) + 4 * di) : 1u;
-            const uint32_t ssize = e.Arg(6) ? R32(e.Arg(6) + 4 * si) : 1u;
+            const uint32_t dsize = e.Arg(3) ? Rd32(e, e.Arg(3) + 4 * di) : 1u;
+            const uint32_t ssize = e.Arg(6) ? Rd32(e, e.Arg(6) + 4 * si) : 1u;
             if (doff >= dsize) { ++di; doff = 0; continue; }
             if (soff >= ssize) { ++si; soff = 0; continue; }
             const uint32_t run = std::min(dsize - doff, ssize - soff);
-            const uint64_t dh = R64(e.Arg(2) + 8 * di) + uint64_t(doff) * inc;
-            const uint64_t sh = R64(e.Arg(5) + 8 * si) + uint64_t(soff) * inc;
+            const uint64_t dh = Rd64(e, e.Arg(2) + 8 * di) + uint64_t(doff) * inc;
+            const uint64_t sh = Rd64(e, e.Arg(5) + 8 * si) + uint64_t(soff) * inc;
             D3D12DescriptorHeap* dst = HeapOf(dh, run);
             D3D12DescriptorHeap* src = HeapOf(sh, run);
             if (!dst || !src || dst->GetDesc().Type != type || src->GetDesc().Type != type) {
-                Pending("ID3D12Device::CopyDescriptors handle outside a live heap", 0);
+                Defer(e), Pending("ID3D12Device::CopyDescriptors handle outside a live heap", 0);
                 return 0;
             }
             d->dev->CopyDescriptorsSimple(run, {static_cast<size_t>(dh)}, {static_cast<size_t>(sh)}, type);
@@ -2242,44 +2365,44 @@ Impl Bridge::DeviceImpl() {
             soff += run;
         }
         return 0;
-    };
+    });
     // CreateConstantBufferView(pDesc, DestDescriptor)
-    m["CreateConstantBufferView"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "CreateConstantBufferView", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
-        const size_t dest = d ? ViewHandle(e.Arg(2), false, "CreateConstantBufferView") : 0;
+        const size_t dest = d ? ViewHandle(e, e.Arg(2), false, "CreateConstantBufferView") : 0;
         if (!dest) return 0;
         D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
         if (e.Arg(1)) e.ReadMem(e.Arg(1), &desc, sizeof(desc));
         d->dev->CreateConstantBufferView(e.Arg(1) ? &desc : nullptr, {dest});
         return 0;
-    };
+    });
     // CreateShaderResourceView(pResource, pDesc, DestDescriptor)
-    m["CreateShaderResourceView"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "CreateShaderResourceView", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
-        const size_t dest = d ? ViewHandle(e.Arg(3), false, "CreateShaderResourceView") : 0;
+        const size_t dest = d ? ViewHandle(e, e.Arg(3), false, "CreateShaderResourceView") : 0;
         if (!dest) return 0;
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
         if (e.Arg(2)) e.ReadMem(e.Arg(2), &desc, sizeof(desc));
         if (e.Arg(2) && desc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
-            Pending("ID3D12Device::CreateShaderResourceView RAYTRACING_ACCELERATION_STRUCTURE", 0);
+            Defer(e), Pending("ID3D12Device::CreateShaderResourceView RAYTRACING_ACCELERATION_STRUCTURE", 0);
         d->dev->CreateShaderResourceView(HostResource(e.Arg(1)), e.Arg(2) ? &desc : nullptr, {dest});
         return 0;
-    };
+    });
     // CreateUnorderedAccessView(pResource, pCounterResource, pDesc, DestDescriptor)
-    m["CreateUnorderedAccessView"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "CreateUnorderedAccessView", [this](auto& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
-        const size_t dest = d ? ViewHandle(e.Arg(4), false, "CreateUnorderedAccessView") : 0;
+        const size_t dest = d ? ViewHandle(e, e.Arg(4), false, "CreateUnorderedAccessView") : 0;
         if (!dest) return 0;
-        if (e.Arg(2)) Pending("ID3D12Device::CreateUnorderedAccessView with a counter (append/consume)", 0);
+        if (e.Arg(2)) Defer(e), Pending("ID3D12Device::CreateUnorderedAccessView with a counter (append/consume)", 0);
         D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
         if (e.Arg(3)) e.ReadMem(e.Arg(3), &desc, sizeof(desc));
         d->dev->CreateUnorderedAccessView(HostResource(e.Arg(1)), e.Arg(3) ? &desc : nullptr, {dest});
         return 0;
-    };
+    });
     // CreateSampler(pDesc, DestDescriptor)
     m["CreateSampler"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
-        const size_t dest = d && e.Arg(1) ? ViewHandle(e.Arg(2), true, "CreateSampler") : 0;
+        const size_t dest = d && e.Arg(1) ? ViewHandle(e, e.Arg(2), true, "CreateSampler") : 0;
         if (!dest) return 0;
         D3D12_SAMPLER_DESC desc{};
         e.ReadMem(e.Arg(1), &desc, sizeof(desc));
@@ -2918,24 +3041,24 @@ Impl Bridge::DescHeapImpl() {
     Impl m;
     BaseUnknown(m);
     BaseD3D12Object(m);
-    m["GetDesc"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "GetDesc", [this](auto& e) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         Obj* h = Get(e.Arg(0), Kind::DescHeap);
         if (h && ret) e.WriteMem(ret, &h->heap->GetDesc(), sizeof(D3D12_DESCRIPTOR_HEAP_DESC));
         return ret;
-    };
-    m["GetCPUDescriptorHandleForHeapStart"] = [this](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "GetCPUDescriptorHandleForHeapStart", [this](auto& e) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         Obj* h = Get(e.Arg(0), Kind::DescHeap);
-        if (ret) W64(ret, h ? h->heap->GetCPUDescriptorHandleForHeapStart().ptr : 0);
+        if (ret) e.WriteU64(ret, h ? h->heap->GetCPUDescriptorHandleForHeapStart().ptr : 0);
         return ret;
-    };
-    m["GetGPUDescriptorHandleForHeapStart"] = [this](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "GetGPUDescriptorHandleForHeapStart", [this](auto& e) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         Obj* h = Get(e.Arg(0), Kind::DescHeap);
-        if (ret) W64(ret, h ? h->heap->GetGPUDescriptorHandleForHeapStart().ptr : 0);
+        if (ret) e.WriteU64(ret, h ? h->heap->GetGPUDescriptorHandleForHeapStart().ptr : 0);
         return ret;
-    };
+    });
     return m;
 }
 
@@ -2987,10 +3110,10 @@ Impl Bridge::ResourceImpl() {
         if (o && ret) e.WriteMem(ret, &o->res->GetDesc(), sizeof(D3D12_RESOURCE_DESC));
         return ret;
     };
-    m["GetGPUVirtualAddress"] = [this](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "GetGPUVirtualAddress", [this](auto& e) -> uint64_t {
         Obj* o = Get(e.Arg(0), Kind::Resource);
         return o ? o->res->GetGPUVirtualAddress() : 0;
-    };
+    });
     m["GetHeapProperties"] = [this](X64HybridExecutor& e) -> uint64_t {   // (pHeapProperties, pHeapFlags)
         Obj* o = Get(e.Arg(0), Kind::Resource);
         if (!o) return kInvalidArg;
@@ -3163,7 +3286,7 @@ Impl Bridge::ListImpl() {
     Impl m;
     BaseUnknown(m);
     BaseD3D12Object(m);
-    auto L = [this](X64HybridExecutor& e) -> D3D12GraphicsCommandList* {
+    auto L = [this](auto& e) -> D3D12GraphicsCommandList* {
         Obj* o = Get(e.Arg(0), Kind::List);
         return o ? o->list.get() : nullptr;
     };
@@ -3183,24 +3306,24 @@ Impl Bridge::ListImpl() {
         if (Obj* o = Get(e.Arg(0), Kind::List)) o->graphics_root_sig = 0;
         return static_cast<uint32_t>(l->Reset(a->alloc.get(), p ? p->pso.get() : nullptr));
     };
-    m["DrawInstanced"] = [L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "DrawInstanced", [L](auto& e) -> uint64_t {
         if (auto* l = L(e))
             l->DrawInstanced(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
                              static_cast<uint32_t>(e.Arg(3)), static_cast<uint32_t>(e.Arg(4)));
         return 0;
-    };
-    m["DrawIndexedInstanced"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "DrawIndexedInstanced", [L](auto& e) -> uint64_t {
         if (auto* l = L(e))
             l->DrawIndexedInstanced(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
                                     static_cast<uint32_t>(e.Arg(3)), static_cast<int32_t>(e.Arg(4)),
                                     static_cast<uint32_t>(e.Arg(5)));
         return 0;
-    };
-    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "Dispatch", [L](auto& e) -> uint64_t {
         if (auto* l = L(e))
             l->Dispatch(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
         return 0;
-    };
+    });
     // ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
     // pCountBuffer, CountBufferOffset). The signature's argument descs were validated at creation
     // (one draw / dispatch, last); anything before it (constants, views, VB/IB) is reported to the
@@ -3304,11 +3427,11 @@ Impl Bridge::ListImpl() {
         else if (l) Pending("ID3D12GraphicsCommandList::CopyResource with an unbridged resource", 0);
         return 0;
     };
-    m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "IASetPrimitiveTopology", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(e.Arg(1)));
         return 0;
-    };
-    m["RSSetViewports"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "RSSetViewports", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(1) & 0xFFFFFFFFu;
         if (!l || !n || n > 16 || !e.Arg(2)) return 0;
@@ -3316,8 +3439,8 @@ Impl Bridge::ListImpl() {
         e.ReadMem(e.Arg(2), v, sizeof(D3D12_VIEWPORT) * n);
         l->RSSetViewports(static_cast<uint32_t>(n), v);
         return 0;
-    };
-    m["RSSetScissorRects"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "RSSetScissorRects", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(1) & 0xFFFFFFFFu;
         if (!l || !n || n > 16 || !e.Arg(2)) return 0;
@@ -3325,26 +3448,26 @@ Impl Bridge::ListImpl() {
         e.ReadMem(e.Arg(2), r, sizeof(D3D12_RECT) * n);
         l->RSSetScissorRects(static_cast<uint32_t>(n), r);
         return 0;
-    };
-    m["OMSetBlendFactor"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "OMSetBlendFactor", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         float f[4] = {1, 1, 1, 1};   // NULL = {1, 1, 1, 1}
         if (e.Arg(1)) e.ReadMem(e.Arg(1), f, sizeof(f));
         if (l) l->OMSetBlendFactor(f);
         return 0;
-    };
-    m["OMSetStencilRef"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "OMSetStencilRef", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->OMSetStencilRef(static_cast<uint32_t>(e.Arg(1)));
         return 0;
-    };
-    m["SetPipelineState"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetPipelineState", [this, L](auto& e) -> uint64_t {
         Obj* p = Get(e.Arg(1), Kind::Pso);
         if (auto* l = L(e)) l->SetPipelineState(p ? p->pso.get() : nullptr);
         return 0;
-    };
+    });
     // ResourceBarrier(NumBarriers, pBarriers): D3D12_RESOURCE_BARRIER is 32 bytes on x64
     // (Type, Flags, then the union at +8 whose resource pointers are guest objects).
-    m["ResourceBarrier"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "ResourceBarrier", [this, L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(1) & 0xFFFFFFFFu, p = e.Arg(2);
         if (!l || !p) return 0;
@@ -3352,65 +3475,65 @@ Impl Bridge::ListImpl() {
         for (uint64_t i = 0; i < n; ++i) {
             const uint64_t b = p + 32 * i;
             D3D12_RESOURCE_BARRIER x{};
-            x.Type = static_cast<D3D12_RESOURCE_BARRIER_TYPE>(R32(b));
-            x.Flags = static_cast<D3D12_RESOURCE_BARRIER_FLAGS>(R32(b + 4));
+            x.Type = static_cast<D3D12_RESOURCE_BARRIER_TYPE>(Rd32(e, b));
+            x.Flags = static_cast<D3D12_RESOURCE_BARRIER_FLAGS>(Rd32(e, b + 4));
             if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                x.Transition = {HostResource(R64(b + 8)), R32(b + 16), R32(b + 20), R32(b + 24)};
-                if (!x.Transition.pResource) { Pending("ResourceBarrier on an unbridged resource", 0); continue; }
+                x.Transition = {HostResource(Rd64(e, b + 8)), Rd32(e, b + 16), Rd32(e, b + 20), Rd32(e, b + 24)};
+                if (!x.Transition.pResource) { Defer(e), Pending("ResourceBarrier on an unbridged resource", 0); continue; }
             } else if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-                x.Aliasing = {HostResource(R64(b + 8)), HostResource(R64(b + 16))};
+                x.Aliasing = {HostResource(Rd64(e, b + 8)), HostResource(Rd64(e, b + 16))};
             } else {
-                x.UAV = {HostResource(R64(b + 8))};
+                x.UAV = {HostResource(Rd64(e, b + 8))};
             }
             bs.push_back(x);
         }
         if (!bs.empty()) l->ResourceBarrier(static_cast<uint32_t>(bs.size()), bs.data());
         return 0;
-    };
+    });
     // Root signatures, heaps and root arguments: the frontend keeps the top-level argument buffer
     // (D3D12GraphicsCommandList, "Root arguments"). A null or foreign root signature unbinds.
     auto root_sig = [this](uint64_t va) -> const D3D12RootSignature* {
         Obj* r = va ? Get(va, Kind::RootSig) : nullptr;
         return r ? r->root_sig_obj.get() : nullptr;
     };
-    m["SetGraphicsRootSignature"] = [this, L, root_sig](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "SetGraphicsRootSignature", [this, L, root_sig](auto& e) -> uint64_t {
         if (Obj* o = Get(e.Arg(0), Kind::List)) o->graphics_root_sig = e.Arg(1);
         if (auto* l = L(e)) l->SetGraphicsRootSignature(root_sig(e.Arg(1)));
         return 0;
-    };
-    m["SetComputeRootSignature"] = [L, root_sig](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRootSignature", [L, root_sig](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetComputeRootSignature(root_sig(e.Arg(1)));
         return 0;
-    };
+    });
     // SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps)
-    m["SetDescriptorHeaps"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "SetDescriptorHeaps", [this, L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = std::min<uint64_t>(e.Arg(1) & 0xFFFFFFFFu, 2);
         if (!l) return 0;
         D3D12DescriptorHeap* hs[2] = {};
         for (uint64_t i = 0; i < n && e.Arg(2); ++i) {
-            Obj* h = Get(R64(e.Arg(2) + 8 * i), Kind::DescHeap);
+            Obj* h = Get(Rd64(e, e.Arg(2) + 8 * i), Kind::DescHeap);
             hs[i] = h ? h->heap.get() : nullptr;
         }
         l->SetDescriptorHeaps(static_cast<uint32_t>(n), hs);
         return 0;
-    };
+    });
     // Set*RootDescriptorTable(RootParameterIndex, BaseDescriptor): the handle travels by value.
-    m["SetGraphicsRootDescriptorTable"] = [L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "SetGraphicsRootDescriptorTable", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetGraphicsRootDescriptorTable(static_cast<uint32_t>(e.Arg(1)), {e.Arg(2)});
         return 0;
-    };
-    m["SetComputeRootDescriptorTable"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRootDescriptorTable", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetComputeRootDescriptorTable(static_cast<uint32_t>(e.Arg(1)), {e.Arg(2)});
         return 0;
-    };
-    m["SetComputeRoot32BitConstant"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRoot32BitConstant", [L](auto& e) -> uint64_t {
         if (auto* l = L(e))
             l->SetComputeRoot32BitConstant(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
                                            static_cast<uint32_t>(e.Arg(3)));
         return 0;
-    };
-    m["SetComputeRoot32BitConstants"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRoot32BitConstants", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(2) & 0xFFFFFFFFu;
         if (!l || !e.Arg(3) || n > kMaxRoot32BitConstants) return 0;
@@ -3419,35 +3542,35 @@ Impl Bridge::ListImpl() {
         l->SetComputeRoot32BitConstants(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(n), v,
                                         static_cast<uint32_t>(e.Arg(4)));
         return 0;
-    };
-    m["SetComputeRootConstantBufferView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRootConstantBufferView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetComputeRootConstantBufferView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["SetGraphicsRootShaderResourceView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetGraphicsRootShaderResourceView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetGraphicsRootShaderResourceView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["SetComputeRootShaderResourceView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRootShaderResourceView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetComputeRootShaderResourceView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["SetGraphicsRootUnorderedAccessView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetGraphicsRootUnorderedAccessView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetGraphicsRootUnorderedAccessView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["SetComputeRootUnorderedAccessView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetComputeRootUnorderedAccessView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetComputeRootUnorderedAccessView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["SetGraphicsRoot32BitConstant"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetGraphicsRoot32BitConstant", [L](auto& e) -> uint64_t {
         if (auto* l = L(e))
             l->SetGraphicsRoot32BitConstant(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
                                             static_cast<uint32_t>(e.Arg(3)));
         return 0;
-    };
+    });
     // SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues)
-    m["SetGraphicsRoot32BitConstants"] = [L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "SetGraphicsRoot32BitConstants", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(2) & 0xFFFFFFFFu;
         if (!l || !e.Arg(3) || n > kMaxRoot32BitConstants) return 0;
@@ -3456,20 +3579,20 @@ Impl Bridge::ListImpl() {
         l->SetGraphicsRoot32BitConstants(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(n), v,
                                          static_cast<uint32_t>(e.Arg(4)));
         return 0;
-    };
-    m["SetGraphicsRootConstantBufferView"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "SetGraphicsRootConstantBufferView", [L](auto& e) -> uint64_t {
         if (auto* l = L(e)) l->SetGraphicsRootConstantBufferView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
-    };
-    m["IASetIndexBuffer"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "IASetIndexBuffer", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         if (!l) return 0;
         D3D12_INDEX_BUFFER_VIEW v{};
         if (e.Arg(1)) e.ReadMem(e.Arg(1), &v, sizeof(v));
         l->IASetIndexBuffer(e.Arg(1) ? &v : nullptr);
         return 0;
-    };
-    m["IASetVertexBuffers"] = [L](X64HybridExecutor& e) -> uint64_t {
+    });
+    Free(m, "IASetVertexBuffers", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(2) & 0xFFFFFFFFu;
         if (!l || n > gpu::kMaxVertexStreams) return 0;
@@ -3477,10 +3600,10 @@ Impl Bridge::ListImpl() {
         if (e.Arg(3)) e.ReadMem(e.Arg(3), v, sizeof(D3D12_VERTEX_BUFFER_VIEW) * n);
         l->IASetVertexBuffers(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(n), e.Arg(3) ? v : nullptr);
         return 0;
-    };
+    });
     // OMSetRenderTargets(NumRenderTargetDescriptors, pRenderTargetDescriptors,
     //                    RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor)
-    m["OMSetRenderTargets"] = [L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "OMSetRenderTargets", [L](auto& e) -> uint64_t {
         auto* l = L(e);
         const uint64_t n = e.Arg(1) & 0xFFFFFFFFu;
         if (!l || n > 8) return 0;
@@ -3491,7 +3614,7 @@ Impl Bridge::ListImpl() {
         if (e.Arg(4)) e.ReadMem(e.Arg(4), &ds, 8);
         l->OMSetRenderTargets(static_cast<uint32_t>(n), e.Arg(2) ? rt : nullptr, single, e.Arg(4) ? &ds : nullptr);
         return 0;
-    };
+    });
     // ClearRenderTargetView(RenderTargetView, ColorRGBA[4], NumRects, pRects)
     m["ClearRenderTargetView"] = [L](X64HybridExecutor& e) -> uint64_t {
         auto* l = L(e);
@@ -3553,7 +3676,7 @@ Impl Bridge::ListImpl() {
     }
     // Markers and discard hints have no effect the slice has to reproduce.
     for (const char* n : {"SetMarker", "BeginEvent", "EndEvent", "DiscardResource"})
-        m[n] = [](X64HybridExecutor&) -> uint64_t { return 0; };
+        Free(m, n, [](auto&) -> uint64_t { return 0; });
     return m;
 }
 

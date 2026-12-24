@@ -18,9 +18,9 @@ namespace {
 
 using E = X64HybridExecutor;
 
-uint64_t U64(E& e, uint64_t va) { uint64_t v = 0; e.ReadU64(va, v); return v; }
-int32_t I32(E& e, uint64_t va) { int32_t v = 0; e.ReadMem(va, &v, 4); return v; }
-uint32_t U32(E& e, uint64_t va) { uint32_t v = 0; e.ReadMem(va, &v, 4); return v; }
+template <class E> uint64_t U64(E& e, uint64_t va) { uint64_t v = 0; e.ReadU64(va, v); return v; }
+template <class E> int32_t I32(E& e, uint64_t va) { int32_t v = 0; e.ReadMem(va, &v, 4); return v; }
+template <class E> uint32_t U32(E& e, uint64_t va) { uint32_t v = 0; e.ReadMem(va, &v, 4); return v; }
 
 struct Col {
     uint64_t addr = 0, image = 0;
@@ -28,7 +28,7 @@ struct Col {
     int32_t p_type = 0, p_chd = 0;
 };
 
-bool ReadCol(E& e, uint64_t inptr, Col& c) {
+template <class E> bool ReadCol(E& e, uint64_t inptr, Col& c) {
     const uint64_t vptr = U64(e, inptr);
     if (!vptr) return false;
     c.addr = U64(e, vptr - 8);
@@ -43,15 +43,15 @@ bool ReadCol(E& e, uint64_t inptr, Col& c) {
     return true;
 }
 
-std::string TdName(E& e, uint64_t td) { return e.ReadCString(td + 0x10, 256); }
-bool TypeEq(E& e, uint64_t a, uint64_t b) {
+template <class E> std::string TdName(E& e, uint64_t td) { return e.ReadCString(td + 0x10, 256); }
+template <class E> bool TypeEq(E& e, uint64_t a, uint64_t b) {
     if (a == b) return true;
     if (!a || !b) return false;
     return TdName(e, a) == TdName(e, b);
 }
 
 // where{mdisp, pdisp, vdisp} -> displacement of the base inside the complete object.
-int64_t PmdOffset(E& e, uint64_t complete, uint64_t bcd) {
+template <class E> int64_t PmdOffset(E& e, uint64_t complete, uint64_t bcd) {
     int64_t off = I32(e, bcd + 8);
     const int32_t pdisp = I32(e, bcd + 0xC), vdisp = I32(e, bcd + 0x10);
     if (pdisp >= 0) {
@@ -68,9 +68,7 @@ struct Base {
     uint32_t num_contained, attrs;
 };
 
-} // namespace
-
-uint64_t DynamicCast(E& e, uint64_t inptr, int32_t vf_delta, uint64_t src_type, uint64_t target_type, bool* failed_ref) {
+template <class E> uint64_t DynamicCastIn(E& e, uint64_t inptr, int32_t vf_delta, uint64_t src_type, uint64_t target_type, bool* failed_ref) {
     if (failed_ref) *failed_ref = false;
     if (!inptr) return 0;
     if (vf_delta) inptr += static_cast<int64_t>(vf_delta);
@@ -138,6 +136,12 @@ uint64_t DynamicCast(E& e, uint64_t inptr, int32_t vf_delta, uint64_t src_type, 
         return 0;
     }
     return complete + static_cast<uint64_t>(result);
+}
+
+} // namespace
+
+uint64_t DynamicCast(E& e, uint64_t inptr, int32_t vf_delta, uint64_t src_type, uint64_t target_type, bool* failed_ref) {
+    return DynamicCastIn(e, inptr, vf_delta, src_type, target_type, failed_ref);
 }
 
 uint64_t CastToVoid(E& e, uint64_t inptr) {
@@ -211,6 +215,18 @@ void RegisterX64VcruntimeRttiShims(X64HybridExecutor& ex, X64VcruntimeHooks hook
         }
         Ret(cpu, r);
         return true;
+    });
+    ex.SetInlineImport("__RTDynamicCast", [](X64InlineCall& c) {
+        try {
+            const X64InlineArgs e{c};
+            bool failed = false;
+            const uint64_t r = vcruntime_rtti::DynamicCastIn(e, e.Arg(0), static_cast<int32_t>(e.Arg(1)), e.Arg(2), e.Arg(3), &failed);
+            if (failed && static_cast<uint32_t>(e.Arg(4)) != 0) return false; // the shim says so once
+            c.Ret(r);
+            return true;
+        } catch (const X64InlineMiss&) {
+            return false;
+        }
     });
     reg("__RTCastToVoid", [](R& cpu, E& e) { Ret(cpu, vcruntime_rtti::CastToVoid(e, e.Arg(0))); return true; });
     reg("__RTtypeid", [warned](R& cpu, E& e) {

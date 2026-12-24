@@ -198,6 +198,23 @@ struct X64InlineCall {
     void Freed(uint64_t lock) { freed = lock; } // after the release
 };
 
+// A shim body run as an inline import: what bodies use of X64HybridExecutor (Arg, ReadMem, WriteMem...), over X64InlineCall. An
+// access that translated code cannot make leaves the body with X64InlineMiss, and the shim makes the whole call: a body must
+// have no effect before its last access.
+struct X64InlineMiss {};
+struct X64InlineArgs {
+    static constexpr bool kInline = true;
+    X64InlineCall& c;
+    uint64_t Arg(int i) const;
+    bool ReadMem(uint64_t va, void* out, uint64_t n) const;
+    bool WriteMem(uint64_t va, const void* in, uint64_t n) const;
+    bool ReadU32(uint64_t va, uint32_t& v) const { return ReadMem(va, &v, 4); }
+    bool ReadU64(uint64_t va, uint64_t& v) const { return ReadMem(va, &v, 8); }
+    bool WriteU32(uint64_t va, uint32_t v) const { return WriteMem(va, &v, 4); }
+    bool WriteU64(uint64_t va, uint64_t v) const { return WriteMem(va, &v, 8); }
+    std::string ReadCString(uint64_t va, size_t max) const;
+};
+
 class X64HybridExecutor {
 public:
     using ImportHandler = std::function<bool(X64CpuState& cpu, X64HybridExecutor& exec)>;
@@ -293,7 +310,7 @@ public:
     void RegisterImport(const std::string& name, ImportHandler handler);
     // A second implementation of an import registered under exactly this name, for concurrent threads (X64InlineCall). False: the
     // handler makes the call. A later RegisterImport of the name removes it.
-    using InlineImport = bool (*)(X64InlineCall&);
+    using InlineImport = std::function<bool(X64InlineCall&)>;
     void SetInlineImport(const std::string& name, InlineImport fn);
     // New trampoline for (dll, function) outside any PE (synthetic tests, GetProcAddress results).
     uint64_t AddImportTrampoline(const std::string& dll, const std::string& function);
@@ -916,10 +933,11 @@ private:
     std::atomic<uint32_t> key_waiters_[kKeySlots] = {};
     // Trampoline index -> its inline implementation; a table of its own because translated code reads it without the lock.
     static constexpr size_t kInlineSlots = 16384;
-    std::unique_ptr<std::atomic<InlineImport>[]> inline_table_;
+    std::unique_ptr<std::atomic<const InlineImport*>[]> inline_table_;
+    std::deque<InlineImport> inline_fns_; // never shrinks: a thread may be inside one that was replaced
     mutable bool inline_table_used_ = false; // something in it (exec_lock_)
     void DropInlineTable();
-    std::unordered_map<std::string, InlineImport> inline_by_name_;
+    std::unordered_map<std::string, const InlineImport*> inline_by_name_;
     bool RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code);
     friend struct X64InlineCall;
     bool OnlyWaitersLeft();

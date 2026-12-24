@@ -286,6 +286,7 @@ uint64_t FloatBits(float f) {
 // ================================================================================================
 
 void D3D12DropCounter::Note(const std::string& reason) {
+    const std::lock_guard<std::recursive_mutex> lock(mu_);
     if (counts_[reason]++ == 0)
         std::fprintf(stderr, "[d3d12] dropped (first time; counted, summary every %llds): %s\n",
                      static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(interval).count()),
@@ -299,6 +300,7 @@ void D3D12DropCounter::Tick() {
 }
 
 void D3D12DropCounter::Summary(bool final) {
+    const std::lock_guard<std::recursive_mutex> lock(mu_);
     last_summary_ = std::chrono::steady_clock::now();
     if (total_ == 0 || (!final && total_ == total_at_summary_)) return;
     std::string line;
@@ -562,12 +564,14 @@ HRESULT D3D12CommandAllocator::Reset() {
 GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim, std::string* why) {
     const auto i = static_cast<size_t>(prim);
     if (i >= 5 || TypeOf(prim) != topology_type_) return nullptr;
-    if (!variants_[i]) {
+    GpuPipeline* p = variants_[i].load(std::memory_order_acquire);
+    if (!p) {
         GpuPipelineDesc d = desc_;
         d.topology = prim;
-        variants_[i] = compiler_.GetPipeline(d, why);
+        p = compiler_.GetPipeline(d, why);   // the same one for whoever asks
+        variants_[i].store(p, std::memory_order_release);
     }
-    return variants_[i];
+    return p;
 }
 
 // ================================================================================================
@@ -1264,13 +1268,11 @@ void D3D12GraphicsCommandList::ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Re
     if (!resource || !entry) return skip("null resource or descriptor");
     // The view as created (format, mip, slices, element size) when the slot still holds it;
     // otherwise what the entry and the resource say (resource format, mip 0, every slice).
+    D3D12UavView recorded;
     const D3D12UavView* view = nullptr;
-    if (uav_views_) {
-        auto it = uav_views_->find(cpu.ptr);
-        if (it != uav_views_->end() && it->second.resource == resource &&
-            std::memcmp(&it->second.entry, entry, sizeof(*entry)) == 0)
-            view = &it->second;
-    }
+    if (uav_views_ && uav_views_->Get(cpu.ptr, recorded) && recorded.resource == resource &&
+        std::memcmp(&recorded.entry, entry, sizeof(*entry)) == 0)
+        view = &recorded;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = view && view->has_desc ? &view->desc : nullptr;
     FlushBarriers();
     EndPass();
@@ -2677,7 +2679,38 @@ uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYP
                                      : sizeof(D3D12Descriptor));
 }
 
+void D3D12UavViews::Set(size_t handle, const D3D12UavView& v) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    map_[handle] = v;
+    any_.store(true, std::memory_order_release);
+}
+
+void D3D12UavViews::Erase(size_t handle) {
+    if (!any_.load(std::memory_order_acquire)) return;
+    const std::lock_guard<std::mutex> lock(mu_);
+    map_.erase(handle);
+}
+
+bool D3D12UavViews::Get(size_t handle, D3D12UavView& out) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = map_.find(handle);
+    if (it == map_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void D3D12UavViews::Copy(size_t dst, size_t src, uint32_t count, size_t increment) {
+    if (!any_.load(std::memory_order_acquire)) return;
+    const std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::pair<size_t, D3D12UavView>> moved;
+    for (uint32_t i = 0; i < count; ++i)
+        if (const auto it = map_.find(src + i * increment); it != map_.end()) moved.emplace_back(dst + i * increment, it->second);
+    for (uint32_t i = 0; i < count; ++i) map_.erase(dst + i * increment);
+    for (auto& m : moved) map_[m.first] = m.second;
+}
+
 void D3D12Device::Pending(const std::string& what) {
+    const std::lock_guard<std::mutex> lock(pending_mu_);
     if (pending_[what]++ == 0) std::fprintf(stderr, "[d3d12] pending (once): %s\n", what.c_str());
 }
 
@@ -2734,7 +2767,7 @@ uint64_t D3D12Device::StaticSamplerTable(const std::vector<StaticSampler>& sampl
 void D3D12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
-    if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
+    uav_views_.Erase(dest.ptr);
     *e = {};
     if (!desc) return;   // null CBV
     // IRDescriptorTableSetBuffer(entry, gpu_va, metadata = size).
@@ -2746,7 +2779,7 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
-    if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
+    uav_views_.Erase(dest.ptr);
     *e = {};
     if (!resource) return;   // null descriptor
     if (GpuBuffer* b = resource->Buffer()) {
@@ -2897,16 +2930,17 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
     if (!e) return;
     *e = {};
     if (!resource) {
-        if (!uav_views_.empty()) uav_views_.erase(dest.ptr);
+        uav_views_.Erase(dest.ptr);
         return;
     }
     WriteUnorderedAccessView(resource, desc, e);
     // Recorded even when the entry could not be filled (refused format): the clear then says why.
-    D3D12UavView& v = uav_views_[dest.ptr];
+    D3D12UavView v;
     v.resource = resource;
     v.has_desc = desc != nullptr;
     v.desc = desc ? *desc : D3D12_UNORDERED_ACCESS_VIEW_DESC{};
     v.entry = *e;
+    uav_views_.Set(dest.ptr, v);
 }
 
 void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
@@ -3005,16 +3039,8 @@ void D3D12Device::CopyDescriptorsSimple(uint32_t count, D3D12_CPU_DESCRIPTOR_HAN
     // Entries are plain data (no references held), so a copy is a byte copy, as on Windows.
     std::memmove(reinterpret_cast<void*>(dest.ptr), reinterpret_cast<const void*>(src.ptr),
                  size_t(count) * GetDescriptorHandleIncrementSize(type));
-    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || uav_views_.empty()) return;
-    // The UAV records travel with the entries (read all first: the ranges may overlap).
-    const size_t inc = sizeof(D3D12GpuDescriptor);
-    std::vector<std::pair<size_t, D3D12UavView>> moved;
-    for (uint32_t i = 0; i < count; ++i) {
-        auto it = uav_views_.find(src.ptr + i * inc);
-        if (it != uav_views_.end()) moved.emplace_back(dest.ptr + i * inc, it->second);
-    }
-    for (uint32_t i = 0; i < count; ++i) uav_views_.erase(dest.ptr + i * inc);
-    for (auto& m : moved) uav_views_[m.first] = m.second;
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        uav_views_.Copy(dest.ptr, src.ptr, count, sizeof(D3D12GpuDescriptor));   // the UAV records travel with the entries
 }
 
 void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,

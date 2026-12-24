@@ -6,6 +6,8 @@
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/gpu/gpu_device.hpp"
 
+#include <mutex>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -96,11 +98,12 @@ public:
     // summary (final: always when anything was ever dropped).
     void Summary(bool final);
     void Tick();   // Summary(false) once `interval` has passed since the last one
-    uint64_t Total() const { return total_; }
+    uint64_t Total() const { return total_; }   // Note may come from any recording thread; the rest from one
     const std::map<std::string, uint64_t>& Counts() const { return counts_; }
     std::chrono::steady_clock::duration interval = std::chrono::seconds(10);
 
 private:
+    std::recursive_mutex mu_;
     std::map<std::string, uint64_t> counts_;
     uint64_t total_ = 0;
     uint64_t total_at_summary_ = 0;
@@ -286,7 +289,19 @@ struct D3D12UavView {
     bool has_desc = false;               // pDesc was given
     D3D12GpuDescriptor entry{};
 };
-using D3D12UavViews = std::unordered_map<size_t, D3D12UavView>;
+// Behind its own lock: threads that create and copy descriptors at once share it (D3D12's device is free-threaded).
+class D3D12UavViews {
+public:
+    void Set(size_t handle, const D3D12UavView& v);
+    void Erase(size_t handle);
+    bool Get(size_t handle, D3D12UavView& out) const;
+    void Copy(size_t dst, size_t src, uint32_t count, size_t increment);   // the ranges may overlap
+
+private:
+    mutable std::mutex mu_;
+    std::unordered_map<size_t, D3D12UavView> map_;
+    std::atomic<bool> any_{false};
+};
 
 // The value FillTexture writes (raw bits in the storage's sample type, gpu_device.hpp) for a UAV
 // clear of a view of `view_format` over storage `storage`. Uint clears copy the low bits of each
@@ -465,7 +480,7 @@ private:
     explicit D3D12PipelineState(gpu::GpuCompiler& compiler) : compiler_(compiler) {}
     gpu::GpuCompiler& compiler_;
     gpu::GpuPipelineDesc desc_{};
-    gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
+    std::atomic<gpu::GpuPipeline*> variants_[5]{};   // indexed by gpu::GpuPrimitive; two lists may ask at once
     gpu::GpuComputePipeline* compute_pipeline_ = nullptr;
     gpu::GpuPipeline* emulation_ = nullptr;
     uint32_t control_points_ = 0;
@@ -907,6 +922,7 @@ private:
     std::shared_ptr<D3D12QueueHub> hub_;
     D3D12TimestampClock clock_;
     uint32_t next_occlusion_slot_ = 0;
+    std::mutex pending_mu_;
     std::map<std::string, uint64_t> pending_;
     // Static sampler tables by content, kept for the device's life: a recorded list may outlive its
     // root signature, and a game has only a handful of distinct sets.

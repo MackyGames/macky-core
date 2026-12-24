@@ -52,7 +52,7 @@ void X64HybridExecutor::SetThreadMode(X64ThreadMode mode) {
         const char* v = std::getenv("MACKY_X64_INLINE_IMPORTS");
         return v && *v == '0';
     }();
-    if (concurrent_ && !inline_table_ && !inline_off) inline_table_ = std::make_unique<std::atomic<InlineImport>[]>(kInlineSlots);
+    if (concurrent_ && !inline_table_ && !inline_off) inline_table_ = std::make_unique<std::atomic<const InlineImport*>[]>(kInlineSlots);
     ++handlers_gen_;
     exec_lock_.store(concurrent_ ? 1 : 0, std::memory_order_relaxed); // the host holds it outside Run
     if (concurrent_) {

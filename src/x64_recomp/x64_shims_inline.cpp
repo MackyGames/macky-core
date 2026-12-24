@@ -186,6 +186,31 @@ void RegisterX64InlineImports(X64HybridExecutor& ex) {
     reg("_wcsicmp", [](C& c) { return Compare<uint16_t, true>(c, ~0ull); });
     reg("_wcsnicmp", [](C& c) { return Compare<uint16_t, true>(c, c.Arg(2)); });
 
+    // ASCII text that fits, to CP_ACP or UTF-8 without flags or a default character: the same bytes in both.
+    reg("WideCharToMultiByte", [](C& c) {
+        try {
+            const X64InlineArgs a{c};
+            const auto cp = static_cast<uint32_t>(a.Arg(0));
+            const uint64_t src = a.Arg(2), dst = a.Arg(4);
+            const auto cch = static_cast<int32_t>(a.Arg(3)), cb = static_cast<int32_t>(a.Arg(5));
+            if ((cp != 0 && cp != 65001) || static_cast<uint32_t>(a.Arg(1)) || a.Arg(6) || a.Arg(7)) return false;
+            if (!src || cch == 0 || cch < -1 || cb < 0 || (cb > 0 && !dst) || dst == src) return false;
+            char out[1024];
+            size_t n = 0;
+            Chars<uint16_t> s{c, src};
+            for (uint16_t ch = 1; cch < 0 ? ch != 0 : n < static_cast<size_t>(cch); ++n) {
+                if (n == sizeof out || !s.Next(ch) || ch >= 0x80) return false;
+                out[n] = static_cast<char>(ch);
+            }
+            if (cb && n > static_cast<size_t>(cb)) return false; // ERROR_INSUFFICIENT_BUFFER
+            if (cb) a.WriteMem(dst, out, n);
+            c.Ret(n);
+            return true;
+        } catch (const X64InlineMiss&) {
+            return false;
+        }
+    });
+
     // Free locks. A lock somebody waits for is released by the shim, which hands it over; Freed() covers a waiter that arrived
     // between that check and the release.
     reg("EnterCriticalSection", [](C& c) { uint8_t* p = Lock(c, kCsBytes); return p && GuestCsTry(p, c.tid); });
