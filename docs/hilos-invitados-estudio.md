@@ -500,9 +500,31 @@ The flat profile of 12.2d hid its cause because `sample` names the function, not
 
 One run per side; the difference is far above the spread between intervals (24.4 to 24.7 ms). No audio underrun, exit 0.
 
-**The pause when Options opens** (7.7 s in run 10 of lote 127) is computation, not a wait: inside the click handler the game builds the whole page at once, walking its tree of interface elements recursively (`0x1412e09f0` > `0x1412e0170` > `0x1412e25a0` > `0x1412deba0` > `0x1412df6c0`), without disk, GPU or lock. It shrinks with the cost of translated code. The original does the same work in the same click.
+**The pause when Options opens** (7.7 s in run 10 of lote 127) is computation, not a wait: inside the click handler the game builds the whole page at once, walking its tree of interface elements recursively (`0x1412e09f0` > `0x1412e0170` > `0x1412e25a0` > `0x1412deba0` > `0x1412df6c0`), without disk, GPU or lock. It shrinks with the cost of translated code: 1.5 s without `sample`, with every graphics setting on High (run 17). The original does the same work in the same click.
 
-**Tests:** `x64_lifter_roots` (32 windows used in turn do not ask the executor again; an access across the end of a window; the end of a segment) and `x64_concurrent` (the compiled module has no `OUTLINED_FUNCTION`; fails without the flag).
+**Graphics settings, one more per run** (same script, 3024x1964, one run each, each map random, so differences under about 3 frames/s mean nothing):
+
+| Added setting (profile name `optiongrfx…`) | Frames/s |
+|---|---|
+| All low, shadows High, resolution scale 0.5 | 38.7 |
+| `resolutionscale` 1.0 | 30.3 |
+| `texturequality`, `modeltexquality` 2 | 32.8 |
+| `texfilterquality` 2 | 31.4 |
+| `shaderquality` 2 | 31.4 |
+| `terrainquality` 2 (tessellation; needs `54aff72`) | 28.9 |
+| `waterquality` 2 | 30.1 |
+| `foliagequality`, `clutterquality`, `terrainembellishmentquality` 2 | 24.7 |
+| `ambientocclusionquality` 2 | 25.9 |
+| `globalilluminationquality` 2 | 25.0 |
+| `dynamicreflections` 2 | 27.6 |
+| `dynamiclights` on, `particlequality` 2 | 26.9 |
+| `optionenableblooms` on, `optionantialiasing` 2 | **23.4** (21.6 on a map with water in view, run 19) |
+
+At full resolution with High textures the GPU was at 48 %: the processor is still the limit.
+
+**What limits it now:** the render thread waits 59 % of the time (it was 93 % busy). In the game's benchmark (profile of lote 127) the battle goes from 3.77 to about 8.0 frames/s, and there 3.4 threads at once wait for the executor lock against 2.3 in translated code (713,000 locks per second, 38 % contended). The lock is the next wall; its cheapest users to remove are the 144,000 window misses and 26,000 single steps per second of that scene.
+
+**Tests:** `x64_lifter_roots` (32 windows used in turn do not ask the executor again; fails with a table of 8; an access across the end of a window; the end of a segment) and `x64_concurrent` (the compiled module has no `OUTLINED_FUNCTION`; fails without the flag).
 
 ### 12.3 Tests
 
