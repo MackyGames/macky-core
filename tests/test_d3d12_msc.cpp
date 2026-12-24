@@ -35,6 +35,7 @@
 #include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/d3d12/hlsl_compiler.hpp"
 #include "macky/formats/dxbc.hpp"
 #include "macky/dxgi/dxgi_types.hpp"
 #include "macky/shader_prep.hpp"
@@ -892,10 +893,142 @@ void TestRootBinding(bool static_sampler) {
                 static_sampler ? "static samplers" : "sampler table");
 }
 
+// One quad patch over the whole target through VS + HS + DS + PS (HLSL compiled here by DXC): every
+// pixel is covered. The outer ring of a patch comes from the converter's tessellator tables; without
+// them only the interior was drawn (AoMRT's terrain showed a black grid).
+void TestTessellationDraw() {
+    auto dxc = CreateDxcHlslCompiler("");
+    if (!MetalShaderConverterLinked() || !dxc || !dxc->Available()) {
+        std::printf("[test_d3d12_msc] no DXC or no Metal Shader Converter: tessellation draw skipped\n");
+        return;
+    }
+    const char* source = R"(
+struct V { float2 p : POSITION; };
+struct F { float e[4] : SV_TessFactor; float i[2] : SV_InsideTessFactor; };
+cbuffer C : register(b0) { float outer_factor; float inner_factor; };
+V VSMain(V v) { return v; }
+F Patch(InputPatch<V, 4> p) {
+    F f;
+    f.e[0] = f.e[1] = f.e[2] = f.e[3] = outer_factor;
+    f.i[0] = f.i[1] = inner_factor;
+    return f;
+}
+[domain("quad")] [partitioning("integer")] [outputtopology("triangle_cw")]
+[outputcontrolpoints(4)] [patchconstantfunc("Patch")]
+V HSMain(InputPatch<V, 4> p, uint i : SV_OutputControlPointID) { return p[i]; }
+[domain("quad")]
+float4 DSMain(F f, float2 uv : SV_DomainLocation, const OutputPatch<V, 4> p) : SV_Position {
+    return float4(lerp(lerp(p[0].p, p[1].p, uv.x), lerp(p[2].p, p[3].p, uv.x), uv.y), 0.5, 1);
+}
+float4 PSMain() : SV_Target { return float4(1, 1, 1, 1); }
+)";
+    auto compile = [&](const char* entry, const char* target) {
+        HlslCompileRequest r;
+        r.source = source;
+        r.entry = entry;
+        r.target = target;
+        HlslCompileResult c = dxc->Compile(r);
+        if (!c.ok) std::fprintf(stderr, "%s: %s\n", entry, c.messages.c_str());
+        assert(c.ok);
+        return c.code;
+    };
+    const auto vs = compile("VSMain", "vs_5_0"), hs = compile("HSMain", "hs_5_0");
+    const auto ds = compile("DSMain", "ds_5_0"), ps = compile("PSMain", "ps_5_0");
+    RootSignatureDesc rsd;
+    rsd.version = kRootSignatureVersion1_1;
+    rsd.flags = 0x1;   // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    RootParameter factors;
+    factors.type = kRootParam32BitConstants;
+    factors.num_32bit_values = 2;
+    rsd.params = {factors};
+    D3D12MetallibPipelineDesc md;
+    md.root_signature = &rsd;
+    D3D12PsoState& s = md.state;
+    s.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    s.num_render_targets = 1;
+    s.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    s.sample_count = 1;
+    s.blend[0].write_mask = 0xF;
+    s.cull_mode = D3D12_CULL_MODE_NONE;
+    s.num_elements = 1;
+    s.elements[0] = {SemanticHash("POSITION"), 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, 0, 0};
+    NormalizePsoState(&s);
+    const DxilEmulation emu = PsoEmulation(s);
+    auto tr = CreateMetalShaderConverterTranslator("");
+    const DxilTranslation tv = tr->TranslateEmulated(vs.data(), vs.size(), d3d12::ShaderStage::Vertex, &rsd, emu);
+    const DxilTranslation th = tr->TranslateEmulated(hs.data(), hs.size(), d3d12::ShaderStage::Hull, &rsd, emu);
+    const DxilTranslation td = tr->TranslateEmulated(ds.data(), ds.size(), d3d12::ShaderStage::Domain, &rsd, emu);
+    const DxilTranslation tp = tr->TranslateEmulated(ps.data(), ps.size(), d3d12::ShaderStage::Pixel, &rsd, emu);
+    assert(tv.ok && th.ok && td.ok && tp.ok);
+    md.vs = &tv;
+    md.hs = &th;
+    md.ds = &td;
+    md.ps = &tp;
+    md.other_stages = true;
+    auto dev = D3D12Device::Create();
+    if (!dev) return;
+    std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+    if (!pso->Usable()) std::fprintf(stderr, "%s\n", pso->UnusableReason().c_str());
+    assert(pso->Usable() && pso->ControlPoints() == 4);
+    auto root = dev->CreateRootSignature(rsd);
+    constexpr uint32_t kN = 64;
+    D3D12_HEAP_PROPERTIES def;
+    D3D12_RESOURCE_DESC rd;
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = rd.Height = kN;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    void* p = nullptr;
+    auto vb = UploadBuffer(*dev, 32, &p);
+    const float quad[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    std::memcpy(p, quad, sizeof(quad));
+    D3D12_DESCRIPTOR_HEAP_DESC hd;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = 1;
+    auto rtvs = dev->CreateDescriptorHeap(hd);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    auto queue = dev->CreateCommandQueue(D3D12_COMMAND_QUEUE_DESC{});
+    const float cases[][2] = {{1, 1}, {4, 4}, {8, 3}, {3, 8}, {16, 16}};   // outer, inner
+    for (const auto& f : cases) {
+        auto rt = dev->CreateCommittedResource(def, 0, rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+        dev->CreateRenderTargetView(rt.get(), nullptr, rtv);
+        auto alloc = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        auto list = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.get(), pso.get());
+        list->OMSetRenderTargets(1, &rtv, false, nullptr);
+        const float black[4] = {0, 0, 0, 0};
+        list->ClearRenderTargetView(rtv, black, 0, nullptr);
+        D3D12_VIEWPORT vp;
+        vp.Width = vp.Height = kN;
+        D3D12_RECT sc;
+        sc.right = sc.bottom = kN;
+        list->RSSetViewports(1, &vp);
+        list->RSSetScissorRects(1, &sc);
+        list->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(36));   // 4_CONTROL_POINT_PATCHLIST
+        D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), 32, 8};
+        list->IASetVertexBuffers(0, 1, &vbv);
+        list->SetGraphicsRootSignature(root.get());
+        list->SetGraphicsRoot32BitConstants(0, 2, f, 0);
+        list->DrawInstanced(4, 1, 0, 0);
+        std::vector<uint32_t> px(kN * kN, 0xDEADBEEFu);
+        list->ReadbackTextureForTest(rt.get(), px.data(), kN * 4);
+        assert(list->Close() == S_OK);
+        D3D12GraphicsCommandList* l = list.get();
+        queue->ExecuteCommandLists(1, &l);
+        dev->Gpu().Wait(queue->LastSubmitted());
+        size_t missing = 0;
+        for (uint32_t v : px) missing += v != 0xFFFFFFFFu;
+        if (missing) std::fprintf(stderr, "tessellation outer %g inner %g: %zu of %u pixels not covered\n", f[0], f[1], missing, kN * kN);
+        assert(!missing);
+    }
+    assert(dev->Drops().Total() == 0 && dev->Gpu().GetFeedback().errors == 0);
+    std::printf("[test_d3d12_msc] tessellation draw: whole patch covered with 5 factor pairs OK\n");
+}
+
 int main() {
     TestPsoList();
     TestRootBinding(false);
     TestRootBinding(true);
+    TestTessellationDraw();
     std::unique_ptr<D3D12Device> dev = D3D12Device::Create();
     TestFormats(dev ? &dev->Gpu() : nullptr);
     TestConverter();

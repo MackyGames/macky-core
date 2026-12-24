@@ -92,6 +92,7 @@ add_library(macky_core STATIC
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/render_core/gpu/gpu_metal4.mm
+    src/render_core/gpu/tessellator_tables.cpp
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
     src/render_core/frontends/dxgi/present_dump.cpp
@@ -256,6 +257,7 @@ set_source_files_properties(
 
 set_source_files_properties(
     src/render_core/gpu/gpu_metal4.mm
+    src/render_core/gpu/tessellator_tables.cpp
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc -mmacosx-version-min=26.0"
 )
@@ -309,6 +311,8 @@ find_path(MACKY_METAL_IRCONVERTER_INCLUDE metal_irconverter/metal_irconverter.h 
 if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
     message(STATUS "Metal Shader Converter: ${MACKY_METAL_IRCONVERTER_LIB}")
     target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/dxil_translator_msc.cpp)
+    set_source_files_properties(src/render_core/gpu/tessellator_tables.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${MACKY_METAL_IRCONVERTER_INCLUDE}")
     set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator_msc.cpp
         PROPERTIES INCLUDE_DIRECTORIES "${MACKY_METAL_IRCONVERTER_INCLUDE}")
     set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator.cpp

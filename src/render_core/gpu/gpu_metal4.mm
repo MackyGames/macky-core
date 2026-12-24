@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "tessellator_tables.hpp"
 #include "macky/gpu/gpu_device.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
 #include "macky/shader_prep.hpp"
@@ -504,6 +505,17 @@ struct GpuDevice::Impl {
         if (!copy_scratch) copy_scratch = [NSMutableArray array];
         [copy_scratch addObject:b];
         return b;
+    }
+    id<MTLBuffer> tess_tables = nil;
+    id<MTLBuffer> TessTables() {
+        if (tess_tables || !TessellatorTablesSize()) return tess_tables;
+        tess_tables = [device newBufferWithLength:TessellatorTablesSize()
+                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!tess_tables) return nil;
+        tess_tables.label = @"macky.gpu.tessellator_tables";
+        LoadTessellatorTables(tess_tables.contents);
+        AddResident(tess_tables);
+        return tess_tables;
     }
     std::deque<PendingReadback> readbacks;
 
@@ -2357,7 +2369,12 @@ void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
     [L.mtable setAddress:a.gpu_address atIndex:4];                   // kIRArgumentBufferDrawArgumentsBindPoint
     [L.mtable setAddress:a.gpu_address + sizeof(dp) atIndex:5];      // kIRArgumentBufferUniformsBindPoint
     if (d.vertex_buffers) [L.mtable setAddress:d.vertex_buffers atIndex:6];   // kIRVertexBufferBindPoint
-    if (tess) [L.render setObjectThreadgroupMemoryLength:15360 atIndex:0];
+    if (tess) {
+        id<MTLBuffer> tables = L.dev->TessTables();
+        if (!tables) return;
+        [L.mtable setAddress:tables.gpuAddress atIndex:kTessellatorTablesSlot];
+        [L.render setObjectThreadgroupMemoryLength:15360 atIndex:0];
+    }
     [L.render drawMeshThreadgroups:MTLSizeMake(groups, d.instances, 1)
        threadsPerObjectThreadgroup:MTLSizeMake(object_tg_threads, 1, 1)
          threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg_threads, 1, 1)];

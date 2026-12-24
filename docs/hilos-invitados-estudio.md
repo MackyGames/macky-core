@@ -377,7 +377,7 @@ Code: `src/x64_recomp/x64_concurrent.cpp`, the hooks in `x64_native.cpp`. `seria
 - **It is fair past 1 ms.** A sleeper takes microseconds to wake up and loses the lock again and again to threads that are awake: a 200 us sleep took over a second among four interpreted threads. A release therefore wakes only the oldest sleeper, and gives it the lock directly once it has waited 1 ms. (A first version made everybody else stand back instead and woke them all at each release: with 40 threads it fell to 3,000 locks per second and the game stood still.)
 - **Time-critical threads go first.** A thread at `THREAD_PRIORITY_TIME_CRITICAL` (an audio mixer) stays awake for up to 200 us while the others do not try, and enters the queue at its front; a release then gives it the lock. The others still get it after 10 ms.
 - **`in_native`** is set only with the lock held (`EnterGuestCode`) and cleared at a safe point (`LeaveGuestCode`). **`StopNative`** sets `poke` and a zero budget and waits for every `in_native` to clear. Translated code re-reads the budget at every check (`MX_BUDGET`).
-- **Without the lock:** the code itself, its 8 windows, its second level of 4,096 windows (one table per thread) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call. Writable pages of the image have a small cache of their own (1,024 pages per thread), because each write there is also compared with the functions the thread is running.
+- **Without the lock:** the code itself, its memory windows (a table of 4,096 per thread since lote 129, 12.2e; before, 8 with a second level behind a call) and direct calls into verified functions. **With it:** a window miss (walks the memory map), a stepped instruction, any other call. Writable pages of the image have a small cache of their own (1,024 pages per thread), because each write there is also compared with the functions the thread is running.
 - **Inline imports** (`x64_shims_inline.cpp`, `X64InlineCall`): pure functions (libm, `towlower`, string and memory primitives, `GetCurrentThreadId`), `QueryPerformanceCounter` and `_Query_perf_counter` (the real clock at 10 MHz, the one `rdtsc` and the shims read) and the uncontended path of `CRITICAL_SECTION`, `SRWLOCK` and `_Mtx` run from the call hook without the lock, reaching guest memory under the rules of translated code. One that cannot be sure of the shim's answer returns false before any side effect and the shim makes the call. `MACKY_X64_INLINE_IMPORTS=0` turns them off. An inline version belongs to its handler: replacing the handler, or `Reset`, empties the table.
 - **Guest lock words** change only through `x64_guest_locks.hpp`, in shims and inline alike: one atomic operation decides the owner.
 - **Waits for a guest lock carry its address** (`BlockCurrentThread(..., key)`); who frees it calls `WakeKey`, and nothing else looks at them. A waiter counts itself in `key_waiters_` before its last look, and who frees looks there afterwards, both sequentially consistent, so no wake is lost. Before this, every `LeaveCriticalSection` evaluated some 40 waits (475 ms of lock per second in AoM after its splash).
@@ -482,6 +482,27 @@ Menu, online and complete. Same module, profile copy, 3024x1964 window and built
 **Next steps:** the translated code of that thread (what it computes, and why its accesses miss the 8 windows), before entries without the lock or splitting it: those can give back at most the 9 % it waits and the 3 % it spends in entries and misses.
 
 **In a skirmish (2026-12-24, lote 128, `sample` of 8 s with shadows on, about 10 frames/s):** the render thread (`0x141bbe160`) is 93 % busy and waits 7 %. Its cost is flat: no translated function holds more than 0.5 % by itself, `mx_tr_slow` 6 %, `NativeTranslate` 1 %. So there is no single function to fix: what is left is cheaper translated code in general and fewer misses of the first level of windows. The next thread is 50 % busy.
+
+### 12.2e The module without the outliner, and its windows at hand (2026-12-24, lote 129)
+
+The flat profile of 12.2d hid its cause because `sample` names the function, not the instruction. By address, 75 % of the render thread was not in the translated functions themselves: 54.5 % in **branch islands** (the linker's relay jumps, needed when a call spans more than the 128 MB an ARM64 `bl` reaches), 20.3 % in `OUTLINED_FUNCTION_n`, 14.8 % in the `F_` functions and 6.2 % in `mx_tr_slow`. On ARM64, clang's **machine outliner** moves every repeated sequence of instructions to a shared function to save size. Translated code repeats itself everywhere (window check, flags), so almost each guest instruction became one or more calls, and in a module of more than 128 MB many of them took two jumps.
+
+- **`-mno-outline`** in `macky_recomp` and `x64_certify`. The module got smaller, not larger, together with the next change: 2.34 → 1.94 GB.
+- **Windows at hand.** `X64State` had 8 windows searched in order, then a call. Now an access computes its slot in the thread's table of 4,096 and compares once; accesses through `rsp` have a window of their own (`X64State::stk`). The slow path keeps the caller's registers (`preserve_most`). A window still dies with the memory map's epoch.
+- A function entered at its start skips the resume `switch`.
+- **The native module ABI changes** (its hash covers the prelude): modules of lote 125 do not load any more.
+
+| Same scripted skirmish, 3024x1964, sound, shadows on | Before (run 1) | After (run 2) |
+|---|---|---|
+| Frames/s over the script | 12.01 (845 in 70.4 s) | **38.69** (2,324 in 60.1 s) |
+| Median frame, worst frame | ~76 ms, 427 ms | 24.5 ms, 62 ms |
+| Opening Options in the match, with a 6 s `sample` running | 11.1 s | 4.1 s |
+
+One run per side; the difference is far above the spread between intervals (24.4 to 24.7 ms). No audio underrun, exit 0.
+
+**The pause when Options opens** (7.7 s in run 10 of lote 127) is computation, not a wait: inside the click handler the game builds the whole page at once, walking its tree of interface elements recursively (`0x1412e09f0` > `0x1412e0170` > `0x1412e25a0` > `0x1412deba0` > `0x1412df6c0`), without disk, GPU or lock. It shrinks with the cost of translated code. The original does the same work in the same click.
+
+**Tests:** `x64_lifter_roots` (32 windows used in turn do not ask the executor again; an access across the end of a window; the end of a segment) and `x64_concurrent` (the compiled module has no `OUTLINED_FUNCTION`; fails without the flag).
 
 ### 12.3 Tests
 
