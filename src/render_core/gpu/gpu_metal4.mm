@@ -3660,7 +3660,8 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list, bool hold) {
         I.fb->errors.fetch_add(1, std::memory_order_relaxed);
         I.fb->last_failed.store(t, std::memory_order_relaxed);
     } else {
-        // A list that opened no encoder is not sent: the GPU spends about 15 us on each one, and AoM closes some 60 a frame (0.2-0.9 ms less in the match).
+        // A list that opened no encoder is not sent: the GPU spends about 15 us on each one, and AoM closes some 60 a frame (0.73 ms for 48 lists
+        // in a micro-test; in the match, median 17.89 -> 17.69 ms with about 1 ms of noise: not proven there).
         if (L.has_work || L.drawable) I.held.push_back(L.cb);
         if (I.held_work.size() < 60000) I.held_work += L.work;
         if (!hold || L.drawable || t - I.committed >= Impl::kMostHeld) I.CommitHeld();
