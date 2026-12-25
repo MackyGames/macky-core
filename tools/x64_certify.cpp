@@ -67,7 +67,7 @@ struct St {
 };
 static_assert(sizeof(St) == kStSize, "slot layout");
 
-enum class K { Arith, Logic, Keep, Mul, Div, IDiv, Shift, Bt, Bsf, Shd };
+enum class K { Arith, Logic, Keep, Mul, Div, IDiv, Shift, Bt, Bsf, Shd, Ptest };
 
 struct Form {
     std::string name;
@@ -346,6 +346,14 @@ std::vector<Form> Forms() {
         b.push_back(0x0F); b.push_back(static_cast<uint8_t>(0xC8 + (r & 7)));
         add(std::string("bswap32 ") + kN64[r], b, K::Keep, 32, r, -1, r >= 8);
     }
+    // rep stos over [m]: mov ecx, n; lea rdi, [r15 + kMem]; rep stos.
+    for (auto [n, op, nm] : std::vector<std::tuple<int, std::vector<uint8_t>, const char*>>{
+             {13, {0xF3, 0xAA}, "b"}, {5, {0x66, 0xF3, 0xAB}, "w"}, {4, {0xF3, 0xAB}, "d"}, {2, {0xF3, 0x48, 0xAB}, "q"}, {0, {0xF3, 0xAB}, "d"}, {1, {0xF3, 0xAB}, "d"}}) {
+        std::vector<uint8_t> b = {0xB9, static_cast<uint8_t>(n), 0, 0, 0, 0x49, 0x8D, 0xBF};
+        Put32(b, kMem);
+        b.insert(b.end(), op.begin(), op.end());
+        add(std::string("rep stos") + nm + " x" + std::to_string(n), b, K::Keep, 64, MEM, 0, false);
+    }
     add("xchg rax,r9", {0x49, 0x91}, K::Keep, 64, 0, 9, true);
     add("xchg eax,ebx", {0x93}, K::Keep, 32, 0, 3, false);
     add("cbw", {0x66, 0x98}, K::Keep, 16, 0, -1, false);
@@ -427,6 +435,8 @@ std::vector<Form> Forms() {
         for (const Fo& o : std::vector<Fo>{
                  {0, {0x0F, 0x52}, "rsqrtps", 32, -1}, {0xF3, {0x0F, 0x52}, "rsqrtss", 32, -1}, {0, {0x0F, 0x53}, "rcpps", 32, -1},
                  {0xF3, {0x0F, 0x53}, "rcpss", 32, -1}, {0x66, {0x0F, 0xE6}, "cvttpd2dq", 64, -1}, {0x66, {0x0F, 0x38, 0x2B}, "packusdw", 0, -1},
+                 {0x66, {0x0F, 0x63}, "packsswb", 0, -1}, {0x66, {0x0F, 0x67}, "packuswb", 0, -1}, {0x66, {0x0F, 0x6B}, "packssdw", 0, -1},
+                 {0x66, {0x0F, 0xE4}, "pmulhuw", 0, -1}, {0x66, {0x0F, 0xE5}, "pmulhw", 0, -1},
                  {0x66, {0x0F, 0xD8}, "psubusb", 0, -1}, {0x66, {0x0F, 0xD9}, "psubusw", 0, -1}, {0x66, {0x0F, 0xDC}, "paddusb", 0, -1},
                  {0x66, {0x0F, 0xDD}, "paddusw", 0, -1}, {0x66, {0x0F, 0xE8}, "psubsb", 0, -1}, {0x66, {0x0F, 0xE9}, "psubsw", 0, -1},
                  {0x66, {0x0F, 0xEC}, "paddsb", 0, -1}, {0x66, {0x0F, 0xED}, "paddsw", 0, -1}, {0xF2, {0x0F, 0xD0}, "addsubps", 32, -1},
@@ -442,6 +452,7 @@ std::vector<Form> Forms() {
             fo.push_back({0x66, {0x0F, 0x3A, 0x0A}, "roundss", 32, im});
             fo.push_back({0x66, {0x0F, 0x3A, 0x0B}, "roundsd", 64, im});
         }
+        for (auto [r, m] : xp) add("66 ptest " + xn(r) + "," + xn(m), enc(0x66, {0x0F, 0x38, 0x17}, r, m, false, -1), K::Ptest, 128, m, r, false);
         for (const Fo& o : fo)
             for (auto [r, m] : xp)
                 add(pf(o.pfx) + o.n + " " + xn(r) + "," + xn(m) + (o.imm >= 0 ? "," + std::to_string(o.imm) : ""), enc(o.pfx, o.op, r, m, false, o.imm),
@@ -826,6 +837,8 @@ std::vector<Form> Forms() {
         for (const Vo& o : std::vector<Vo>{
                  {0, 1, 0x52, "vrsqrtps", 32, -1, true, true}, {2, 1, 0x52, "vrsqrtss", 32, -1, false, false}, {0, 1, 0x53, "vrcpps", 32, -1, true, true},
                  {2, 1, 0x53, "vrcpss", 32, -1, false, false}, {1, 1, 0xE6, "vcvttpd2dq", 64, -1, true, true}, {1, 2, 0x2B, "vpackusdw", 0, -1, false, false},
+                 {1, 1, 0x63, "vpacksswb", 0, -1, false, false}, {1, 1, 0x67, "vpackuswb", 0, -1, false, false}, {1, 1, 0x6B, "vpackssdw", 0, -1, false, false},
+                 {1, 1, 0xE4, "vpmulhuw", 0, -1, false, false},
                  {1, 1, 0xDC, "vpaddusb", 0, -1, false, false}, {1, 1, 0xDD, "vpaddusw", 0, -1, false, false}, {1, 1, 0xD9, "vpsubusw", 0, -1, false, false},
                  {1, 1, 0xE9, "vpsubsw", 0, -1, false, false}, {1, 1, 0xED, "vpaddsw", 0, -1, false, false}, {3, 1, 0xD0, "vaddsubps", 32, -1, true, false},
                  {1, 1, 0xD0, "vaddsubpd", 64, -1, true, false}, {1, 1, 0x5B, "vcvtps2dq", 32, -1, true, true}, {3, 1, 0xE6, "vcvtpd2dq", 64, -1, true, true}})
@@ -875,6 +888,9 @@ std::vector<Form> Forms() {
             add("vbroadcastsd " + xn(x, true) + ",[m]", venc(1, 2, 0x19, x, 15, MEM, true, false, -1), K::Keep, 128, MEM, x, false);
             add("vbroadcastf128 " + xn(x, true) + ",[m]", venc(1, 2, 0x1A, x, 15, MEM, true, false, -1), K::Keep, 128, MEM, x, false);
         }
+        for (bool l : {false, true})
+            for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {1, 1}, {9, MEM}})
+                add("vptest " + xn(r, l) + "," + xn(m, l), venc(1, 2, 0x17, r, 15, m, l, false, -1), K::Ptest, 128, m, r, false);
         // The whole table of rcpps and rsqrtps (4,096 inputs each), 8 lanes per state.
         for (uint8_t op : {uint8_t(0x53), uint8_t(0x52)})
             for (int k = 0; k < 12; ++k)
@@ -1073,6 +1089,7 @@ uint64_t FlagMask(const Form& f, const St& in) {
         case K::Div: case K::IDiv: return 0;
         case K::Bt: return CF;
         case K::Bsf: return ZF;
+        case K::Ptest: return ZF | CF; // the others are cleared (Intel SDM, PTEST); Rosetta leaves them as they were
         case K::Shift: case K::Shd: {
             const uint64_t raw = f.cnt >= 0 ? static_cast<uint64_t>(f.cnt) : (in.r[RegIdx(1)] & 0xFF);
             const uint64_t c = raw & (f.w == 64 ? 63u : 31u);

@@ -389,6 +389,8 @@ struct Roots {
     bool IsRoot(uint64_t va) const { return range.count(va) != 0; }
 };
 
+const char* RejectAsCode(const Image& img, uint64_t va);
+
 struct FnCode {
     uint64_t entry = 0, end = 0;
     std::map<uint64_t, Insn> insns;
@@ -414,6 +416,7 @@ std::set<uint64_t> SwitchTargetsIn(const Image& img, const FnCode& f, uint64_t a
     if (jmp == f.insns.end() || jmp->second.Mem()) return {};
     const Insn *load = nullptr, *bytes = nullptr;
     uint64_t count = 0;
+    int mask_reg = -1; // register whose `and` bounds the switch when there is no `ja` (`switch (x & 7)`)
     auto it = jmp;
     for (int k = 0; k < kBack && it != f.insns.begin() && !count; ++k) {
         --it;
@@ -423,6 +426,10 @@ std::set<uint64_t> SwitchTargetsIn(const Image& img, const FnCode& f, uint64_t a
             if (d.map == 0 && (d.op == 0x8B || d.op == 0x63) && indexed && d.scale == 2) load = &d;
         } else if (!bytes && d.map == 1 && d.op == 0xB6 && indexed && d.scale == 0 && (d.reg == load->index)) {
             bytes = &d;
+        } else if (d.map == 0 && (d.op == 0x83 || d.op == 0x81) && (d.reg & 7) == 4 && !d.Mem() && !d.o16 && d.rm == (bytes ? bytes->index : load->index) &&
+                   d.imm > 0 && static_cast<uint64_t>(d.imm) < kMaxCases && (d.imm & (d.imm + 1)) == 0 && mask_reg < 0) {
+            mask_reg = d.rm;
+            count = static_cast<uint64_t>(d.imm) + 1;
         } else if ((d.map == 0 && d.op == 0x77) || (d.map == 1 && d.op == 0x87)) {
             if (it == f.insns.begin()) return {};
             const Insn& c = std::prev(it)->second;
@@ -464,6 +471,44 @@ std::set<uint64_t> SwitchTargetsIn(const Image& img, const FnCode& f, uint64_t a
     return out;
 }
 
+// The same jump when its bound or its base is out of sight (compared far above, or in another chunk): an MSVC table is made of
+// image offsets and lies in the code section next to its function, so it is read while its entries are code near the jump.
+// It may take in entries of the table that follows. That is harmless: a case only says where native code can be entered,
+// the jump compares the address it really computed, and each case is translated from the bytes at its own address.
+std::set<uint64_t> SwitchTargetsNear(const Image& img, const FnCode& f, uint64_t at) {
+    constexpr uint64_t kNear = 0x8000;
+    constexpr size_t kMaxCases = 256;
+    auto it = f.insns.find(at);
+    if (it == f.insns.end() || it->second.Mem()) return {};
+    const int target = it->second.rm;
+    const Insn* add = nullptr;
+    for (int k = 0; k < 8 && it != f.insns.begin(); ++k) {
+        --it;
+        const Insn& d = it->second;
+        if (!add) { // add target, base
+            if (d.map == 0 && (d.op == 0x03 || d.op == 0x01) && !d.Mem() && d.W() && (d.op == 0x03 ? d.reg : d.rm) == target) add = &d;
+            continue;
+        }
+        if (d.map != 0 || (d.op != 0x8B && d.op != 0x63) || !d.Mem() || d.reg != target || d.base < 0 || d.index < 0 || d.scale != 2 || d.a32 || d.seg >= 0) continue;
+        if (d.base != (add->op == 0x03 ? add->rm : add->reg)) return {};
+        const uint64_t table = img.Base() + static_cast<uint64_t>(d.disp);
+        if (d.disp <= 0 || (table - at + kNear) >= 2 * kNear) return {};
+        std::set<uint64_t> out;
+        for (size_t i = 0; i < kMaxCases; ++i) {
+            size_t avail = 0;
+            const uint8_t* p = img.At(table + 4 * i, avail);
+            if (!p || avail < 4) break;
+            uint32_t e = 0;
+            std::memcpy(&e, p, 4);
+            const uint64_t t = img.Base() + e;
+            if (t - at + kNear >= 2 * kNear || !img.IsCode(t) || RejectAsCode(img, t)) break;
+            out.insert(t);
+        }
+        return out;
+    }
+    return {};
+}
+
 std::set<uint64_t> SwitchTargets(const Image& img, const Roots& roots, const FnCode& f, uint64_t at) {
     std::set<uint64_t> out = SwitchTargetsIn(img, f, at);
     FnCode g;
@@ -478,7 +523,7 @@ std::set<uint64_t> SwitchTargets(const Image& img, const Roots& roots, const FnC
             size_t avail = 0;
             const uint8_t* p = img.At(a, avail);
             Insn d;
-            if (!p || !Decode(p, avail, a, d) || !d.len) return {};
+            if (!p || !Decode(p, avail, a, d) || !d.len) return SwitchTargetsNear(img, f, at);
             g.insns[a] = d;
             a = d.Next();
         }
@@ -486,7 +531,7 @@ std::set<uint64_t> SwitchTargets(const Image& img, const Roots& roots, const FnC
         start = prev->first;
         out = SwitchTargetsIn(img, g, at);
     }
-    return out;
+    return out.empty() ? SwitchTargetsNear(img, f, at) : out;
 }
 
 bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, size_t max_insns, bool switches, FnCode& f) {
@@ -1538,7 +1583,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
     if (d.map >= 1 && d.map <= 3 && !d.lock) done = Sse(d);
     else if (d.map >= 5 && d.map <= 7) done = Vex(d);
     if (!done && d.rep && d.map == 0 && d.op == 0x90) done = true; // pause
-    if (!done && !d.repne && (!d.rep || (d.map == 1 && (d.op == 0xB8 || d.op == 0xBC || d.op == 0xBD)))) {
+    if (!done && !d.repne && (!d.rep || (d.map == 0 && (d.op == 0xAA || d.op == 0xAB)) || (d.map == 1 && (d.op == 0xB8 || d.op == 0xBC || d.op == 0xBD)))) {
         if (d.map == 0) done = Map0(d);
         else if (d.map == 1) done = Map1(d);
     }
@@ -1599,6 +1644,13 @@ bool FnEmitter::Map0(const struct Insn& d) {
     if (o == 0xA8 || o == 0xA9) {
         const int w = Width8(o == 0xA8);
         Line("(void)mx_logic<" + std::to_string(w) + ">(" + Rd(0, w) + " & " + ImmW(w) + ", MXFA);");
+        return true;
+    }
+    if ((o == 0xAA || o == 0xAB) && d.rep && !d.a32) { // rep stos, one step as in the interpreter; backwards, or into bytes no window covers, is its own
+        const int w = Width8(o == 0xAA);
+        const std::string S = std::to_string(w / 8);
+        Line("const uint64_t c_ = r1, a_ = r7, v_ = r0; uint8_t* q_ = c_ == 0 ? s.ymm : c_ < 0x1000000 && !(s.rflags & 0x400) ? mx_trn(s, a_, c_ * " + S +
+             ", 1) : 0; if (__builtin_expect(!q_, 0)) MX_X(" + Hex(d.va) + ", kX64ExitInterp) mx_fill<" + std::to_string(w) + ">(q_, v_, c_); r7 = a_ + c_ * " + S + "; r1 = 0;");
         return true;
     }
     if (o == 0x86 || o == 0x87) {
@@ -1893,6 +1945,11 @@ bool BinExpr(int map, uint8_t o, int pfx, unsigned imm, bool hi, SseBin& r) {
             case 0xEC: return set("(mxq)__builtin_elementwise_add_sat((mxsb)a_, (mxsb)b_)", false);
             case 0xED: return set("(mxq)__builtin_elementwise_add_sat((mxsw)a_, (mxsw)b_)", false);
             case 0xE6: return set("mx_cvttpd2dq(b_)", false);
+            case 0x63: return set("mx_packsswb(a_, b_)", false);
+            case 0x67: return set("mx_packuswb(a_, b_)", false);
+            case 0x6B: return set("mx_packssdw(a_, b_)", false);
+            case 0xE4: return set("mx_pmulhuw(a_, b_)", false);
+            case 0xE5: return set("mx_pmulhw(a_, b_)", false);
             case 0x64: return set("(mxq)((mxsb)a_ > (mxsb)b_)", false);
             case 0x65: return set("(mxq)((mxsw)a_ > (mxsw)b_)", false);
             case 0x66: return set("(mxq)((mxsd)a_ > (mxsd)b_)", false);
@@ -2018,6 +2075,11 @@ bool FnEmitter::SimdShared(const struct Insn& d, int map, int pfx, int first, Wr
     if (map == 1 && (o == 0x13 || o == 0x17) && (pfx == 0 || pfx == 0x66)) { // movlps / movhps store
         if (!d.Mem()) return done = false, true;
         Line("uint8_t* p_ = " + P(8, true) + "; mx_st64(p_, (" + XR(R) + ")[" + (o == 0x17 ? "1" : "0") + "]);");
+        return true;
+    }
+    if (map == 2 && o == 0x17 && pfx == 0x66 && (d.map < 4 || !d.vl)) { // ptest / vptest xmm: ModRM.reg against r/m
+        const std::string pre = d.Mem() ? "uint8_t* p_ = " + P(16, false) + "; const mxq b_ = mx_vl(p_); " : "const mxq b_ = " + XR(M) + "; ";
+        Line(pre + "const mxq a_ = " + XR(R) + "; mx_ptest(a_ & b_, ~a_ & b_, MXFA);");
         return true;
     }
     if (map == 1 && (o == 0x2E || o == 0x2F) && (pfx == 0 || pfx == 0x66)) { // (u)comiss / (u)comisd: ModRM.reg against r/m, also in VEX
@@ -2238,6 +2300,11 @@ bool FnEmitter::Vex(const struct Insn& d) {
         };
         Line((d.Mem() ? "uint8_t* p_ = " + P(32, false) + "; (void)p_; " : "") + "const mxq lo_ = " + half(imm & 15) + "; const mxq hi_ = " + half(imm >> 4) + "; " +
              XS(R, "lo_") + " " + YS(R, "hi_"));
+        return true;
+    }
+    if (map == 2 && o == 0x17 && pfx == 0x66 && L && V == 0) { // vptest ymm: ModRM.reg against r/m
+        Line((d.Mem() ? "uint8_t* p_ = " + P(32, false) + "; const mxq b_ = mx_vl(p_), h_ = mx_vl(p_ + 16); " : "const mxq b_ = " + XL(M) + ", h_ = " + YH(M) + "; ") +
+             "const mxq a_ = " + XL(R) + ", g_ = " + YH(R) + "; mx_ptest((a_ & b_) | (g_ & h_), (~a_ & b_) | (~g_ & h_), MXFA);");
         return true;
     }
     if (map == 2 && pfx == 0x66 && o >= 0x2C && o <= 0x2F && d.Mem() && !d.W()) { // vmaskmovps / vmaskmovpd: a lane masked out is not accessed
@@ -2512,6 +2579,13 @@ MXI uint8_t* mx_tr(X64State& s, uint64_t va, uint64_t n, int w) {
     if (__builtin_expect(va - c.base < c.lim, 1)) return (uint8_t*)(va + c.delta);
     return mx_tr_slow(s, va, n, w);
 }
+// mx_tr for any length (its window check stands for accesses of up to 32 bytes).
+MXI uint8_t* mx_trn(X64State& s, uint64_t va, uint64_t n, int w) {
+    const X64Window& c = mx_slot(s, va);
+    const uint64_t o = va - c.base;
+    if (o < c.lim && n <= c.lim - o) return (uint8_t*)(va + c.delta);
+    return mx_tr_slow(s, va, n, w);
+}
 // Guest memory order. x86 keeps every load after the loads before it and every store after all of them (TSO); ARM64 does
 // not. MX_ORDER 1 (default): acquire loads and release stores (LDAPR / STLR), which only leave store -> load free, as x86
 // does. They fault across a 16-byte boundary, so those accesses, and 16-byte vectors, use a plain access and a barrier.
@@ -2566,6 +2640,14 @@ template <int W> MXI bool mx_cas(uint8_t* p, uint64_t& e, uint64_t v) {
     const bool ok = __atomic_compare_exchange_n((T*)p, &x, (T)v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     if (__builtin_expect(!ok, 0)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
     e = x; return ok;
+}
+// rep stos: ordered against what comes before and after it, not inside (as the processor's fast strings).
+template <int W> static __attribute__((noinline)) void mx_fill(uint8_t* p, uint64_t v, uint64_t n) {
+    if (!n) return;
+    if (MX_ORDER) __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (W == 8 || (uint8_t)v * 0x0101010101010101ull << (64 - W) == v << (64 - W)) __builtin_memset(p, (int)(uint8_t)v, n * (W / 8));
+    else for (uint64_t i = 0; i < n; ++i) __builtin_memcpy(p + i * (W / 8), &v, W / 8);
+    if (MX_ORDER) __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 // SSE: xmm i is the low 16 bytes of s.ymm + 32 * i (the interpreter's registers); clang vector types.
 typedef uint64_t mxq __attribute__((vector_size(16)));
@@ -2740,6 +2822,24 @@ MXI mxq mx_packusdw(mxq a, mxq b) {
     const mxsd l = (lo & (lo < m)) | (m & ~(lo < m)), h = (hi & (hi < m)) | (m & ~(hi < m));
     return (mxq)__builtin_shufflevector((mxw)l, (mxw)h, 0, 2, 4, 6, 8, 10, 12, 14);
 }
+MXI mxq mx_packssdw(mxq a, mxq b) {
+    const mxsd hi = {32767, 32767, 32767, 32767}, lo = {-32768, -32768, -32768, -32768};
+    const mxsd x = __builtin_elementwise_max(__builtin_elementwise_min((mxsd)a, hi), lo), y = __builtin_elementwise_max(__builtin_elementwise_min((mxsd)b, hi), lo);
+    return (mxq)__builtin_shufflevector((mxw)x, (mxw)y, 0, 2, 4, 6, 8, 10, 12, 14);
+}
+MXI mxq mx_packb(mxq a, mxq b, int16_t l, int16_t h) {
+    const mxsw hi = {h, h, h, h, h, h, h, h}, lo = {l, l, l, l, l, l, l, l};
+    const mxsw x = __builtin_elementwise_max(__builtin_elementwise_min((mxsw)a, hi), lo), y = __builtin_elementwise_max(__builtin_elementwise_min((mxsw)b, hi), lo);
+    return (mxq)__builtin_shufflevector((mxb)x, (mxb)y, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+}
+MXI mxq mx_packsswb(mxq a, mxq b) { return mx_packb(a, b, -128, 127); }
+MXI mxq mx_packuswb(mxq a, mxq b) { return mx_packb(a, b, 0, 255); }
+typedef uint32_t mxd8 __attribute__((vector_size(32)));
+typedef int32_t mxsd8 __attribute__((vector_size(32)));
+MXI mxq mx_pmulhuw(mxq a, mxq b) { return (mxq)__builtin_convertvector((__builtin_convertvector((mxw)a, mxd8) * __builtin_convertvector((mxw)b, mxd8)) >> 16, mxw); }
+MXI mxq mx_pmulhw(mxq a, mxq b) { return (mxq)__builtin_convertvector((__builtin_convertvector((mxsw)a, mxsd8) * __builtin_convertvector((mxsw)b, mxsd8)) >> 16, mxsw); }
+// ptest: z = the bits of both, c = the bits of the source missing in the first operand.
+MXI void mx_ptest(mxq z, mxq c, MXF) { zf = (z[0] | z[1]) == 0; cf = (c[0] | c[1]) == 0; of = false; sf = false; af = false; pf = false; }
 // div / idiv of hi:lo by d: false = #DE.
 template <int W> MXI bool mx_div(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& q, uint64_t& m) {
     if (d == 0 || hi >= d) return false;
