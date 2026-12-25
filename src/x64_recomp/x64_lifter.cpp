@@ -547,7 +547,10 @@ bool DecodeFunctionWith(const Image& img, const Roots& roots, uint64_t entry, si
                         f.leaders.insert(t);
                         work.push_back(t);
                         if (t <= a) { f.back_targets.insert(t); f.resume.insert(t); }
-                    } else f.out.insert(t);
+                    } else {
+                        f.out.insert(t);
+                        if (img.IsCode(t)) f.lea_targets.push_back(t); // a tail call: judged like a function pointer
+                    }
                     stop = true;
                     break;
                 case Flow::Call:
@@ -658,7 +661,7 @@ public:
         const std::string name = "F_" + HexName(f_.entry);
         o_ += "int " + name + "(X64State* __restrict sp) {\n  X64State& s = *sp;\n"
               "  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < s.host_stack_guard, 0)) return kX64ExitInterp;\n"
-              "  MX_LOCALS\n  uint32_t ic_ = 0; (void)ic_;\n";
+              "  uint32_t ic_ = 0; (void)ic_;\n  /*locals*/\n";
         // Nearly every entry is a call: the switch below costs some 30 instructions to find the entry among its cases.
         if (f_.leaders.count(f_.entry)) o_ += "  if (__builtin_expect(s.rip == " + Hex(f_.entry) + ", 1)) goto L_" + HexName(f_.entry) + ";\n";
         o_ += "  switch (s.rip) {\n";
@@ -688,11 +691,12 @@ public:
                 last_ic_ = pend_;
             }
             EmitInsn(d);
-            if (d.fall_tail) Tail(d.Next(), d.va, pend_);
+            if (d.fall_tail) { Tail(d.Next(), d.va, pend_); o_ += "  /*end*/\n"; }
         }
         CloseCheck();
         o_ += "}\n";
         DeclarePointers(start);
+        KeepRegisters(start);
     }
 
 private:
@@ -731,10 +735,502 @@ private:
         out.append(o_, last, std::string::npos);
         o_.replace(start, std::string::npos, out);
     }
+    // Turns the guest registers of this function's text into locals. Bits: 0-15 r, 16-31 x (ymm low), 32-47 y (ymm high), 48 flags,
+    // 49 the instruction count (n_).
+    // Forward, the registers that may have changed since X64State was last right (what each exit writes back); backward, the ones
+    // something still reads (what each reload needs; an exit reads what it writes back, so a register written on one path only is
+    // loaded on the other). A write under a condition does not end the life of the old value.
+    struct Ev {
+        enum K : uint8_t { Read, Write, May, Exit, Spill, Load, Goto, Label, End, Vzero, Order } k;
+        uint64_t m = 0;   // registers; Goto / Label: the address
+        size_t pos = 0, len = 0;
+        uint64_t d = 0;   // Exit, Spill: write back; Load: read
+        bool f = false;   // Exit, Spill: pack the flags
+        // Exit of a memory access (its text is at `at`): base register (16: a constant address), displacement, bytes.
+        int base = -1;
+        int64_t disp = 0;
+        uint32_t n = 0;
+        bool gpr = false; // moves a general register or memory operand, not a vector
+        size_t at = 0;
+        // Write: the register changed by a constant (adj), so its checked window goes on.
+        bool by_const = false;
+        // Filled by GroupChecks.
+        int group = -1;
+        int check = 0;    // 0 none, 1 here, 2 here if it is not known already
+        bool aligned = false;
+        int64_t from = 0; // the check's address, from the base
+        uint64_t zero = 0; // Write, May, Load, Label: groups to forget
+    };
+    struct Group {
+        int base = 0;
+        int64_t lo = 0, hi = 0; // bytes covered, from the base (from the stack pointer of the entry for rsp)
+        uint32_t align = 1;
+        bool on = false;
+    };
+    static constexpr uint64_t kFl = 1ull << 48, kIc = 1ull << 49; // the flags; the instruction count
+    static bool IdCh(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+    void ScanEvents(size_t body, std::vector<Ev>& ev) const {
+        const std::string& t = o_;
+        int depth = 0;                // braces inside the function body
+        bool cond = false, at_start = true;
+        std::vector<std::pair<int, bool>> open; // (depth, conditional) of the open conditional blocks
+        struct Pending { uint64_t m; bool sure; bool by_const = false; int64_t adj = 0; };
+        std::set<std::string> checked; // pointers that came from MX_PD(S): "<p>k" says whether the address is known to be aligned
+        std::vector<Pending> pend;
+        auto in_cond = [&] { return cond || !open.empty(); };
+        auto num = [&](size_t& i) { uint64_t v = 0; while (std::isdigit(static_cast<unsigned char>(t[i]))) v = v * 10 + static_cast<uint64_t>(t[i++] - '0'); return v; };
+        int paren = 0;
+        for (size_t i = body; i < t.size();) {
+            const char c = t[i];
+            if (c == '/' && t[i + 1] == '*') {
+                if (t.compare(i, 7, "/*end*/") == 0) ev.push_back({Ev::End, 0, i, 0});
+                i = t.find("*/", i) + 2;
+                continue;
+            }
+            if (c == '(') { ++paren; ++i; continue; }
+            if (c == ')') { --paren; ++i; continue; }
+            if (c == '{' && paren == 0) {
+                ++depth;
+                if (cond) { open.push_back({depth, true}); cond = false; }
+                at_start = true; ++i;
+                continue;
+            }
+            if (c == '}' && paren == 0) {
+                if (!open.empty() && open.back().first == depth) open.pop_back();
+                --depth; at_start = true; ++i;
+                continue;
+            }
+            if (c == ';' && paren == 0) {
+                for (const Pending& p : pend) {
+                    ev.push_back({p.sure ? Ev::Write : Ev::May, p.m, i, 0});
+                    ev.back().by_const = p.by_const;
+                    ev.back().disp = p.adj;
+                }
+                pend.clear();
+                cond = false; at_start = true; ++i;
+                continue;
+            }
+            if (!IdCh(c)) { if (c != ' ' && c != '\n') at_start = false; ++i; continue; }
+            if (std::isdigit(static_cast<unsigned char>(c))) { while (IdCh(t[i])) ++i; at_start = false; continue; }
+            size_t e = i;
+            while (IdCh(t[e])) ++e;
+            const size_t n = e - i;
+            const auto is = [&](const char* w) { return t.compare(i, n, w) == 0; };
+            const bool first = at_start;
+            at_start = false;
+            if (is("if") || is("for") || is("while") || is("else") || is("switch")) { cond = true; i = e; continue; }
+            if (is("case") || is("default")) { while (t[i] != ':') ++i; ++i; at_start = true; continue; }
+            if (n > 2 && t[i] == 'L' && t[i + 1] == '_' && t[e] == ':') {
+                ev.push_back({Ev::Label, std::strtoull(t.c_str() + i + 2, nullptr, 16), i, 0});
+                i = e + 1; at_start = true;
+                continue;
+            }
+            if (is("goto")) {
+                ev.push_back({Ev::Goto, std::strtoull(t.c_str() + e + 3, nullptr, 16), i, 0});
+                i = t.find(';', e);
+                continue;
+            }
+            // Registers.
+            uint64_t bit = 0;
+            size_t after = e;
+            bool call_write = false;
+            if (c == 'r' && n <= 3 && n >= 2 && std::isdigit(static_cast<unsigned char>(t[i + 1]))) {
+                size_t j = i + 1;
+                const uint64_t v = num(j);
+                if (j == e && v < 16) bit = 1ull << v;
+            } else if (is("mx_xl") || is("mx_yl")) {
+                size_t j = e + 4; // "(s, "
+                const uint64_t v = num(j);
+                ev.push_back({Ev::Read, 1ull << (v + (t[i + 3] == 'x' ? 16 : 32)), i, j + 1 - i});
+                i = j + 1;
+                continue;
+            } else if (is("mx_xs") || is("mx_ys") || is("mx_xz")) {
+                size_t j = e + 4;
+                const uint64_t v = num(j);
+                bit = t[i + 3] == 'y' ? 1ull << (v + 32) : t[i + 4] == 's' ? 1ull << (v + 16) : (1ull << (v + 16)) | (1ull << (v + 32));
+                ev.push_back({Ev::Read, 0, i, j + 1 - i, bit});
+                after = j + 1; // past "N,"
+                ++paren;
+                call_write = true;
+            } else if (is("MXFA")) {
+                // The flags of an operation: all six written by these, whatever they were before; the others keep or read some.
+                size_t b = i;
+                int q = 0;
+                for (; b > body; --b) { if (t[b - 1] == ')') ++q; else if (t[b - 1] == '(' && q-- == 0) break; }
+                size_t g = b - 1; // the '(' of the call; before it "mx_name<W>"
+                size_t h = g;
+                while (h > body && (IdCh(t[h - 1]) || t[h - 1] == '<' || t[h - 1] == '>')) --h;
+                const std::string fn = t.substr(h, g - h);
+                const bool all = fn.rfind("mx_logic<", 0) == 0 || fn.rfind("mx_neg<", 0) == 0 ||
+                                 (fn.rfind("mx_alu<", 0) == 0 && t[b + 1] == ',' && t[b] != '2' && t[b] != '3');
+                if (!all) ev.push_back({Ev::Read, kFl, i, 0});
+                pend.push_back({kFl, all && !in_cond()});
+                i = e;
+                continue;
+            } else if (n == 2 && t[i + 1] == 'f' && std::strchr("cpazso", c)) {
+                size_t j = e;
+                while (t[j] == ' ') ++j;
+                if (t[j] == '=' && t[j + 1] != '=') pend.push_back({kFl, false});
+                else ev.push_back({Ev::Read, kFl, i, 0});
+                i = e;
+                continue;
+            } else if (is("MX_SPILL")) {
+                ev.push_back({Ev::Spill, ~0ull, i, 11}); // "MX_SPILL();"
+                i += 11; at_start = true;
+                continue;
+            } else if (is("MX_WBR")) { // the registers alone: the function called does not read the flags
+                ev.push_back({Ev::Spill, ~kFl, i, 9});
+                i += 9; at_start = true;
+                continue;
+            } else if (c == 's' && n == 1 && t.compare(e, 7, ".icount") == 0) {
+                ev.push_back({Ev::Read, kIc, i, 8});
+                size_t j = e + 7;
+                while (t[j] == ' ') ++j;
+                if (t[j] == '+' && t[j + 1] == '=') pend.push_back({kIc, first && !in_cond()});
+                i = e + 7;
+                continue;
+            } else if (is("MX_LOAD")) {
+                ev.push_back({Ev::Load, 0, i, 10});
+                i += 10; at_start = true;
+                continue;
+            } else if (is("MX_X") || is("MX_XB") || is("MX_PD") || is("MX_PDS")) {
+                // The operands are read before the exit; none of them writes. Here only the place: the registers in it follow.
+                const bool mem = is("MX_PD") || is("MX_PDS");
+                const size_t at = i;
+                ev.push_back({Ev::Exit, is("MX_X") && (t.find("kX64ExitInterp", e) > t.find(')', e) || t.find("/*flags*/", e) < t.find(')', e)) ? kFl : 0, e + 1, 0});
+                if (mem) {
+                    Ev& x = ev.back();
+                    x.at = at;
+                    size_t j = t.find(", ", e);
+                    checked.insert(t.substr(e + 1, j - e - 1));
+                    const size_t ea = j + 2;
+                    int q = 0;
+                    for (j = ea; t[j] != ',' || q; ++j) q += t[j] == '(' ? 1 : t[j] == ')' ? -1 : 0;
+                    ParseEa(t.substr(ea, j - ea), x);
+                    x.n = static_cast<uint32_t>(std::strtoul(t.c_str() + j + 2, nullptr, 10));
+                    x.gpr = t.substr(at, t.find('\n', at) - at).find("mx_x") == std::string::npos;
+                }
+                i = e;
+                // MX_X and MX_XB are whole statements with no ';'.
+                if (t[e - 1] == 'X' || t[e - 1] == 'B') {
+                    int q = 0;
+                    size_t j = e;
+                    do { if (t[j] == '(') ++q; else if (t[j] == ')') --q; ++j; } while (q);
+                    i = j; cond = false; at_start = true;
+                }
+                continue;
+            } else if (is("uint8_t") && t[e] == '*' && t[e + 1] == ' ') { // a pointer from elsewhere
+                size_t j = e + 2;
+                while (IdCh(t[j])) ++j;
+                checked.erase(t.substr(e + 2, j - e - 2));
+                i = e;
+                continue;
+            } else if (n >= 5 && (t.compare(i, 5, "mx_ld") == 0 || t.compare(i, 5, "mx_st") == 0 || is("mx_vl") || is("mx_vs"))) {
+                size_t j = e + 1;
+                while (IdCh(t[j])) ++j;
+                const std::string ptr = t.substr(e + 1, j - e - 1);
+                ev.push_back({Ev::Order, checked.count(ptr) && t[j] != '[' ? 1u : 0u, e + 1, 0});
+                i = e;
+                continue;
+            } else if (is("mx_vzu") || is("mx_vza")) {
+                ev.push_back({Ev::Vzero, (0xFFFFull << 32) | (c == 'm' && t[i + 5] == 'a' ? 0xFFFFull << 16 : 0), i, n + 4}); // "(s);"
+                i += n + 4; at_start = true;
+                continue;
+            }
+            if (!bit) { i = e; continue; }
+            if (call_write) { pend.push_back({bit, first && !in_cond()}); i = after; continue; }
+            size_t j = after;
+            while (t[j] == ' ') ++j;
+            const bool rmw = (t[j] == '+' || t[j] == '-') && t[j + 1] == '=';
+            const bool write = rmw || (t[j] == '=' && t[j + 1] != '=');
+            if (!write || rmw) ev.push_back({Ev::Read, bit, i, 0});
+            if (write) {
+                Pending w{bit, first && !in_cond()};
+                if (w.sure) w.by_const = ByConst(bit, rmw, t.substr(j, t.find(';', j) - j), w.adj);
+                pend.push_back(w);
+            }
+            i = after;
+        }
+    }
+    // "r3 + 0x10ull", "r3", "0x145...ull", and "ns_" (r4 - 8, a push): base and displacement.
+    static void ParseEa(const std::string& ea, Ev& x) {
+        const char* c = ea.c_str();
+        char* end = nullptr;
+        if (ea == "ns_") { x.base = 4; x.disp = -8; return; }
+        if (c[0] == '0') {
+            x.disp = static_cast<int64_t>(std::strtoull(c, &end, 0));
+            if (std::strcmp(end, "ull") == 0) x.base = 16;
+            return;
+        }
+        if (c[0] != 'r' || !std::isdigit(static_cast<unsigned char>(c[1]))) return;
+        const long b = std::strtol(c + 1, &end, 10);
+        if (*end == 0) { x.base = static_cast<int>(b); return; }
+        if (std::strncmp(end, " + 0x", 5) != 0) return;
+        x.disp = static_cast<int64_t>(std::strtoull(end + 3, &end, 0));
+        if (std::strcmp(end, "ull") == 0) x.base = static_cast<int>(b);
+    }
+    // rsp moved by a constant: "= ns_", "+= 8", "= (r4 + 0x28ull)".
+    static bool ByConst(uint64_t bit, bool rmw, const std::string& rhs, int64_t& adj) {
+        if (bit != 1ull << 4) return false;
+        const char* c = rhs.c_str();
+        char* end = nullptr;
+        if (rhs == "= ns_") adj = -8;
+        else if (rmw && rhs[0] == '+') { adj = static_cast<int64_t>(std::strtoull(c + 2, &end, 0)); if (*end && std::strcmp(end, "ull")) return false; }
+        else if (rhs.rfind("= (r4 + 0x", 0) == 0) { adj = static_cast<int64_t>(std::strtoull(c + 8, &end, 0)); if (std::strcmp(end, "ull)")) return false; }
+        else return false;
+        return (adj & 7) == 0;
+    }
+    // One window check for many accesses. The accesses of this function through one register, or to constant addresses, that lie
+    // close together make a group; the first one checks all its bytes and keeps the window's delta (d<g>, 0: not known), and the
+    // rest only add it, until the register or a call may have changed something. Windows cannot change in between: other threads
+    // wait for this one to leave translated code before they drop any (StopNative), and the translate hook leaves if they did.
+    // The group's alignment is checked with it, so its ordered accesses need no test of their own.
+    void GroupChecks(std::vector<Ev>& ev, std::vector<Group>& groups) const {
+        // The stack pointer at each point, from the entry's. Where two paths differ the group is forgotten.
+        std::unordered_map<uint64_t, int64_t> sp;
+        std::set<uint64_t> differ;
+        int64_t f = 0;
+        for (Ev& e : ev) {
+            if (e.k == Ev::Write && e.by_const) f += e.disp;
+            else if (e.k == Ev::Goto) { auto [at, fresh] = sp.emplace(e.m, f); if (!fresh && at->second != f) differ.insert(e.m); }
+            else if (e.k == Ev::Label) { auto [at, fresh] = sp.emplace(e.m, f); if (!fresh && at->second != f) { differ.insert(e.m); f = at->second; } }
+            else if (e.k == Ev::Exit && e.base == 4) e.disp += f;
+            if (e.k == Ev::Exit) e.from = f;
+        }
+        // Clusters: the most accesses inside kSpan bytes; a second one for constant addresses.
+        for (int b = 0; b <= 17; ++b) {
+            const int base = std::min(b, 16);
+            const int64_t span = base == 4 ? 8192 : base == 16 ? 65536 : 2048;
+            std::vector<std::pair<int64_t, int64_t>> at;
+            for (const Ev& e : ev) if (e.k == Ev::Exit && e.base == base && e.group < 0) at.push_back({e.disp, e.disp + e.n});
+            if (at.size() < 2) continue;
+            std::sort(at.begin(), at.end());
+            size_t best = 0, from = 0;
+            for (size_t i = 0, j = 0; i < at.size(); ++i) {
+                while (at[i].second - at[j].first > span) ++j;
+                if (i - j + 1 > best) best = i - j + 1, from = j;
+            }
+            if (best < 2) continue;
+            Group g;
+            g.base = base;
+            g.lo = at[from].first;
+            for (size_t i = from; i < from + best; ++i) g.hi = i == from ? at[i].second : std::max(g.hi, at[i].second);
+            if (base == 4) g.align = 8;
+            const int id = static_cast<int>(groups.size());
+            for (Ev& e : ev) {
+                if (e.k != Ev::Exit || e.base != base || e.group >= 0 || e.disp < g.lo || e.disp + e.n > g.hi) continue;
+                e.group = id;
+                const uint32_t a = std::min(e.n, 8u);
+                if (base < 16 && e.disp % a == 0 && (a <= 4 || e.gpr)) g.align = std::max(g.align, a);
+            }
+            for (Ev& e : ev) {
+                if (e.k != Ev::Exit || e.group != id) continue;
+                const uint32_t a = std::min(e.n, 8u);
+                e.aligned = e.disp % a == 0 && (base == 16 || g.align >= a);
+            }
+            g.on = true;
+            groups.push_back(g);
+        }
+        // Where each one may and must have been checked already. A group nobody reuses is given up.
+        for (int round = 0; round < 2; ++round) {
+            std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> in; // may, must
+            std::vector<uint32_t> again(groups.size(), 0);
+            for (bool more = true; more;) {
+                more = false;
+                std::fill(again.begin(), again.end(), 0);
+                uint64_t may = 0, must = 0;
+                bool falls = false;
+                const auto merge = [&](uint64_t l) {
+                    auto [at, fresh] = in.emplace(l, std::make_pair(may, must));
+                    if (fresh) { more = true; return; }
+                    auto& [a, u] = at->second;
+                    if ((may & ~a) || (u & ~must)) { a |= may; u &= must; more = true; }
+                };
+                for (Ev& e : ev) {
+                    switch (e.k) {
+                        case Ev::Write: case Ev::May:
+                            e.zero = 0;
+                            if (!e.by_const && e.m <= 0xFFFF) for (size_t g = 0; g < groups.size(); ++g) if (groups[g].on && groups[g].base < 16 && (e.m >> groups[g].base & 1)) e.zero |= 1ull << g;
+                            may &= ~e.zero; must &= ~e.zero;
+                            break;
+                        case Ev::Load:
+                            e.zero = 0;
+                            for (size_t g = 0; g < groups.size(); ++g) if (groups[g].on) e.zero |= 1ull << g;
+                            may = must = 0;
+                            break;
+                        case Ev::Goto: merge(e.m); break;
+                        case Ev::Label: {
+                            if (falls) merge(e.m);
+                            falls = true;
+                            const auto at = in.find(e.m);
+                            may = at == in.end() ? 0 : at->second.first;
+                            must = at == in.end() || f_.resume.count(e.m) ? 0 : at->second.second;
+                            e.zero = 0;
+                            if (differ.count(e.m)) for (size_t g = 0; g < groups.size(); ++g) if (groups[g].on && groups[g].base == 4) e.zero |= 1ull << g;
+                            may &= ~e.zero; must &= ~e.zero;
+                            break;
+                        }
+                        case Ev::End: falls = false; may = must = 0; break;
+                        case Ev::Exit: {
+                            if (e.group < 0 || !groups[static_cast<size_t>(e.group)].on) break;
+                            const uint64_t g = 1ull << e.group;
+                            e.check = !(may & g) ? 1 : !(must & g) ? 2 : 0;
+                            if (may & g) ++again[static_cast<size_t>(e.group)];
+                            may |= g; must |= g;
+                            break;
+                        }
+                        default: break;
+                    }
+                }
+            }
+            if (round == 0) for (size_t g = 0; g < groups.size(); ++g) groups[g].on = again[g] != 0;
+        }
+        for (Ev& e : ev) if (e.k == Ev::Exit && e.group >= 0 && !groups[static_cast<size_t>(e.group)].on) e.group = -1;
+    }
+    static std::string Moves(uint64_t m, bool store) {
+        static const char* const kS[3] = {"G", "GX", "GY"};
+        static const char* const kL[3] = {"R", "RX", "RY"};
+        std::string s;
+        if (m & kIc) s += store ? "GN " : "RN ";
+        for (int b = 0; b < 48; ++b) if (m >> b & 1) s += (store ? kS : kL)[b / 16] + std::to_string(b % 16) + " ";
+        return s;
+    }
+    static std::string Deltas(const std::vector<Group>& groups) {
+        std::string s;
+        for (size_t g = 0; g < groups.size(); ++g) if (groups[g].on) s += (s.empty() ? " uint64_t d" : ", d") + std::to_string(g) + " = 0";
+        return s.empty() ? s : s + ";";
+    }
+    void KeepRegisters(size_t start) {
+        const size_t body = o_.find("    default: return kX64Exit;\n  }\n", start) + 34;
+        std::vector<Ev> ev;
+        ScanEvents(body, ev);
+        std::unordered_map<uint64_t, uint64_t> dirty, live; // at each label
+        uint64_t used = 0;
+        for (const Ev& e : ev) if (e.k <= Ev::May) used |= e.m | e.d;
+        for (bool more = true; more;) {
+            more = false;
+            uint64_t d = 0;
+            bool falls = false;
+            for (Ev& e : ev) {
+                switch (e.k) {
+                    case Ev::Write: case Ev::May: d |= e.m; break;
+                    case Ev::Vzero: d &= ~e.m; break;
+                    case Ev::Exit: e.d = d; break;
+                    case Ev::Spill: e.d = d & e.m; break;
+                    case Ev::Load: d = 0; break;
+                    case Ev::Goto: { uint64_t& to = dirty[e.m]; if (d & ~to) { to |= d; more = true; } break; }
+                    case Ev::Label: { uint64_t& in = dirty[e.m]; if (falls) in |= d; d = in; falls = true; break; }
+                    case Ev::End: falls = false; d = 0; break;
+                    default: break;
+                }
+            }
+        }
+        for (bool more = true; more;) {
+            more = false;
+            uint64_t l = 0;
+            for (size_t k = ev.size(); k-- > 0;) {
+                Ev& e = ev[k];
+                switch (e.k) {
+                    case Ev::Read: l |= e.m; break;
+                    case Ev::Write: l &= ~e.m; break;
+                    // An exit goes on in the interpreter: it packs the flags only if something reads them before they change.
+                    case Ev::Exit: e.f = (e.d & kFl) && ((l | e.m) & kFl); l |= e.d & ~(e.f ? 0 : kFl); break;
+                    case Ev::Spill: e.f = (e.d & kFl) != 0; l |= e.d; break;
+                    case Ev::Vzero: l &= ~e.m; break;
+                    case Ev::Load: e.d = l & ~kFl; e.f = (l & kFl) != 0; l = 0; break;
+                    case Ev::Goto: l |= live[e.m]; break;
+                    case Ev::Label: { uint64_t& in = live[e.m]; if (l & ~in) { in |= l; more = true; } break; }
+                    case Ev::End: l = 0; break;
+                    default: break;
+                }
+            }
+        }
+        std::vector<Group> groups;
+        GroupChecks(ev, groups);
+        const auto forget = [](uint64_t z, const char* sep) {
+            std::string s;
+            for (int g = 0; g < 64; ++g) if (z >> g & 1) s += sep + std::string("d") + std::to_string(g) + " = 0";
+            return s;
+        };
+        std::string out;
+        out.reserve(o_.size() - body + ev.size() * 8);
+        size_t last = body;
+        for (const Ev& e : ev) {
+            if (e.k == Ev::Read && !e.len) continue;
+            if (e.k == Ev::Goto || e.k == Ev::End || ((e.k == Ev::Write || e.k == Ev::May || e.k == Ev::Label) && !e.zero)) continue;
+            if (e.k == Ev::Write || e.k == Ev::May) { // before the ';': the write may be the branch of an if with an else
+                out.append(o_, last, e.pos - last);
+                last = e.pos;
+                out += forget(e.zero, ", ");
+                continue;
+            }
+            if (e.k == Ev::Label) {
+                const size_t colon = o_.find(':', e.pos) + 1;
+                out.append(o_, last, colon - last);
+                last = colon;
+                out += forget(e.zero, "; ").substr(1) + ";";
+                continue;
+            }
+            if (e.k == Ev::Order) {
+                out.append(o_, last, e.pos - last);
+                last = e.pos;
+                if (e.m) { size_t j = e.pos; while (IdCh(o_[j])) ++j; out.append(o_, e.pos, j - e.pos); out += "k, "; }
+                else out += "0, ";
+                continue;
+            }
+            if (e.k == Ev::Exit && e.n) {
+                out.append(o_, last, e.at - last);
+                last = e.pos;
+                if (e.group < 0) {
+                    out += o_.substr(e.at, e.pos - e.at);
+                } else {
+                    const Group& g = groups[static_cast<size_t>(e.group)];
+                    const std::string d = "d" + std::to_string(e.group), b = g.base < 16 ? Reg(g.base) : "";
+                    const int64_t off = g.lo - (g.base == 4 ? e.from : 0);
+                    const std::string a = b.empty() ? Hex(static_cast<uint64_t>(off)) : b + " + " + Hex(static_cast<uint64_t>(off));
+                    if (e.check) out += std::string(e.check == 1 ? "MX_CK(" : "MX_CM(") + d + ", " + a + ", " + std::to_string(g.hi - g.lo) + ", " +
+                                        (b.empty() || g.align == 1 ? "1" : "(" + b + " & " + std::to_string(g.align - 1) + ") == 0") + ", " + (g.base == 4 ? "s.stk" : "mx_slot(s, a_)") + ") ";
+                    out += "MX_PG(" + d + ", " + (e.aligned ? "1" : "0") + ", " + (g.base == 4 ? "mx_trs_slow" : "mx_tr_slow") + ", ";
+                }
+            }
+            out.append(o_, last, e.pos - last);
+            last = e.pos + e.len;
+            const uint64_t regs = e.d & ~kFl;
+            if (e.k == Ev::Exit) out += Moves(regs, true) + (e.f ? ", MX_RF, " : ", MX_RN, ");
+            else if (e.k == Ev::Spill) out += Moves(regs, true) + (e.f ? "MX_SPILL();" : "");
+            else if (e.k == Ev::Load) out += Moves(regs, false) + (e.f ? "MX_LOAD();" : "") + (e.zero ? forget(e.zero, "; ").substr(1) + ";" : "");
+            else if (e.k == Ev::Vzero) {
+                out += o_.substr(e.pos, e.len);
+                for (int b = 16; b < 48; ++b) if ((e.m & used) >> b & 1) out += (b < 32 ? " x" : " y") + std::to_string(b % 16) + " = (mxq){0, 0};";
+            } else if (!e.m) { // a write: mx_xs(s, N, -> mx_xw(xN,
+                const int b = __builtin_ctzll(e.d);
+                const std::string n = std::to_string(b % 16);
+                out += (e.d >> 32 && b < 32) ? "mx_xzw(x" + n + ", y" + n + "," : (b < 32 ? "mx_xw(x" : "mx_xw(y") + n + ",";
+            } else if (e.m == kIc) {
+                out += "n_";
+            } else {
+                const int b = __builtin_ctzll(e.m);
+                out += (b < 32 ? "x" : "y") + std::to_string(b % 16);
+            }
+        }
+        out.append(o_, last, std::string::npos);
+        o_.replace(body, std::string::npos, out);
+        // Entry: the declarations, and what the entry (nearly every call) or, on the rare path, any resume point reads.
+        uint64_t any = 0;
+        for (uint64_t r : f_.resume) if (f_.leaders.count(r)) any |= live[r];
+        std::string dr, dx;
+        for (int b = 0; b < 48; ++b) if ((used | any) >> b & 1) (b < 16 ? dr : dx) += ((b < 16 ? dr : dx).empty() ? "" : ", ") + std::string(b < 16 ? "r" : b < 32 ? "x" : "y") + std::to_string(b % 16);
+        const std::string decl = (dr.empty() ? "" : "uint64_t " + dr + "; ") + (dx.empty() ? "" : "mxq " + dx + "; ") + "bool cf, pf, af, zf, sf, of; uint64_t n_; MX_LOAD();" + Deltas(groups);
+        const size_t sw = o_.find("  switch (s.rip) {\n", start);
+        o_.insert(sw, "  " + Moves(any & ~kFl, false) + "\n");
+        const size_t fast = o_.find(", 1)) goto L_", start);
+        if (fast < sw) o_.insert(fast + 6, "{ " + Moves(live[f_.entry] & ~kFl, false)), o_.insert(o_.find(";\n", fast) + 1, " }");
+        o_.replace(o_.find("/*locals*/", start), 10, decl);
+    }
     void OpenCheck(uint64_t va) {
         o_ += "  if (__builtin_expect(s.icount + ";
         kpos_ = o_.size();
-        o_ += "          > MX_BUDGET, 0)) return mx_xc(s, " + Hex(va) + ", 0, kX64ExitInterp, MXFA);\n";
+        o_ += "          > MX_BUDGET, 0)) MX_XB(" + Hex(va) + ")\n";
         kcount_ = 0;
     }
     void CloseCheck() {
@@ -891,6 +1387,29 @@ private:
         o_ += "    uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(" + Hex(t) + ", kX64Exit)\n"
               "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(from) + "; int st_ = s.call(&s, " + Hex(t) + ", ra_, r4 + 8); if (st_) return st_; return kX64Ret;\n  }\n";
     }
+    // The code at va writes all the flags before it reads any (nearly every function: "sub rsp, n").
+    bool FlagsDeadAt(uint64_t va) const {
+        for (int k = 0; k < 12; ++k) {
+            size_t avail = 0;
+            const uint8_t* p = c_.img.At(va, avail);
+            Insn d;
+            uint64_t t = 0;
+            if (!p || !Decode(p, avail, va, d) || d.len == 0 || Classify(d, t) != Flow::Normal) return false;
+            const uint8_t o = d.op;
+            if (d.map == 0) {
+                const bool group = o == 0x80 || o == 0x81 || o == 0x83;
+                const int op = group ? d.reg & 7 : o >> 3;
+                if (group || (o < 0x40 && (o & 7) < 6)) return op != 2 && op != 3;
+                if (o == 0x84 || o == 0x85 || o == 0xA8 || o == 0xA9) return true;
+                // push, pop, movsxd, mov, lea: no flags. Anything else: not looked into.
+                if (!((o >= 0x50 && o <= 0x5F) || o == 0x63 || (o >= 0x88 && o <= 0x8B) || o == 0x8D || (o >= 0xB0 && o <= 0xBF) || o == 0xC6 || o == 0xC7)) return false;
+            } else if (d.map != 1 || !((o >= 0x10 && o <= 0x17) || o == 0x28 || o == 0x29 || o == 0x57 || o == 0x6F || o == 0x7F || o == 0xB6 || o == 0xB7 || o == 0xBE || o == 0xBF)) {
+                return false;
+            }
+            va = d.Next();
+        }
+        return false;
+    }
     // Pushes the return address, then calls t (an expression) natively or through the hook.
     void CallTo(const std::string& target_expr, uint64_t direct) {
         const Insn& d = *d_;
@@ -900,13 +1419,13 @@ private:
         auto it = direct ? c_.fn_index.find(direct) : c_.fn_index.end();
         if (it != c_.fn_index.end()) {
             c_.callees.insert(direct);
-            o_ += "    if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { MX_SPILL(); s.rip = ct_; int st_ = F_" + HexName(direct) +
-                  "(&s); if (st_ != kX64Ret || s.rip != " + Hex(d.Next()) + ") return st_ == kX64Ret ? kX64Exit : st_; MX_LOAD(); }\n"
+            o_ += std::string(FlagsDeadAt(direct) ? "    MX_WBR();" : "    MX_SPILL();") + " if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { s.rip = ct_; int st_ = F_" + HexName(direct) +
+                  "(&s); if (st_ != kX64Ret || s.rip != " + Hex(d.Next()) + ") return st_ == kX64Ret ? kX64Exit : st_; }\n"
                   "    else ";
         } else {
-            o_ += "    ";
+            o_ += "    MX_SPILL(); ";
         }
-        o_ += "{ MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, ct_, " + Hex(d.Next()) + ", ns_ + 8); if (st_) return st_; MX_LOAD(); }\n  }\n";
+        o_ += "{ s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, ct_, " + Hex(d.Next()) + ", ns_ + 8); if (st_) return st_; }\n    MX_LOAD();\n  }\n";
         pend_ = 0; // the return site is a block of its own (budget check there)
     }
 
@@ -931,7 +1450,8 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
     switch (fl) {
         case Flow::Exit:
             ++c_.st.exits;
-            Out(d.va, "kX64ExitInterp");
+            Out(d.va, "/*flags*/kX64ExitInterp"); // a trap: its handler may look at them
+            o_ += "  /*end*/\n";
             return;
         case Flow::Jcc: {
             ++c_.st.native;
@@ -963,6 +1483,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
         case Flow::Jmp:
             ++c_.st.native;
             Jump(t, d.va);
+            o_ += "  /*end*/\n";
             pend_ = 0;
             return;
         case Flow::Call:
@@ -998,7 +1519,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
                 cases += " if (t_ - " + Hex(f_.entry) + " < " + Hex(f_.end - f_.entry) + ") { MX_SPILL(); s.rip = t_; __attribute__((musttail)) return F_" +
                          HexName(f_.entry) + "(sp); }";
             o_ += "  { " + t_ + " s.icount += " + std::to_string(pend_ + 1) + ";" + cases + " ic_ = 0; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
-                  "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
+                  "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n  /*end*/\n";
             return;
         }
         case Flow::Ret: {
@@ -1006,7 +1527,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             const uint64_t extra = d.op == 0xC2 ? (static_cast<uint64_t>(d.imm) & 0xFFFF) : 0;
             if (d.o16) { --c_.st.native; Step(); return; }
             o_ += "  { uint8_t* q_ = MX_PA(r4, 8, 0, " + Hex(d.va) + "); uint64_t t_ = mx_ld64(q_); r4 += " + Hex(8 + extra) +
-                  "; s.icount += " + std::to_string(pend_ + 1) + "; MX_SPILL(); s.rip = t_; return kX64Ret; }\n";
+                  "; s.icount += " + std::to_string(pend_ + 1) + "; MX_SPILL(); s.rip = t_; return kX64Ret; }\n  /*end*/\n";
             return;
         }
         case Flow::Normal:
@@ -1064,7 +1585,9 @@ bool FnEmitter::Map0(const struct Insn& d) {
             return true;
         }
         std::string s = LoadRm(w, "a_", op != 7) + " uint64_t r_ = mx_alu<" + std::to_string(w) + ">(" + std::to_string(op) + ", a_, " + ImmW(w) + ", MXFA);";
-        if (op != 7) s += " " + StoreRm(w, "r_");
+        if (w == 64 && !d.Mem() && d.rm == 4 && (op == 0 || op == 5)) // the stack pointer by a constant: KeepRegisters follows it
+            s += " (void)r_; r4 = (r4 + " + Hex(op == 0 ? static_cast<uint64_t>(d.imm) : 0 - static_cast<uint64_t>(d.imm)) + ");";
+        else if (op != 7) s += " " + StoreRm(w, "r_");
         Line(s);
         return true;
     }
@@ -1571,7 +2094,7 @@ bool FnEmitter::Sse(const struct Insn& d) {
     const auto Src = [&](int bytes) {
         if (!d.Mem()) { src = XR(M); return; }
         pre = "uint8_t* p_ = " + P(bytes, false) + "; ";
-        src = bytes == 16 ? "mx_vl(p_)" : bytes == 8 ? "(mxq){mx_ld64(p_), 0}" : "(mxq){mx_ld32(p_), 0}";
+        src = bytes == 16 ? "mx_vl(p_)" : bytes == 8 ? "(mxq){mx_ld64(p_), 0}" : "mx_q32(mx_ld32(p_))";
     };
     bool shared = false;
     if (SimdShared(d, d.map, pfx, R, XW, shared)) return shared;
@@ -1600,7 +2123,7 @@ bool FnEmitter::Sse(const struct Insn& d) {
                 if (d.Mem()) { Src(n); Line(pre + XW(R, src)); }
                 else Line("mxq a_ = " + X + "; const mxq b_ = " + XR(M) + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XW(R, "a_"));
             } else {
-                if (d.Mem()) Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + X + "; __builtin_memcpy(p_, &b_, " + ns + ");");
+                if (d.Mem()) Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + X + "; " + (n == 4 ? "mx_st32(p_, ((mxd)b_)[0]);" : "mx_st64(p_, b_[0]);"));
                 else Line("mxq a_ = " + XR(M) + "; const mxq b_ = " + X + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XW(M, "a_"));
             }
             return true;
@@ -1722,8 +2245,8 @@ bool FnEmitter::Vex(const struct Insn& d) {
         const int es = dbl ? 8 : 4, n = (L ? 32 : 16) / es;
         const std::string N = std::to_string(n), E = std::to_string(es);
         const std::string t = dbl ? "uint64_t" : "uint32_t", ld = dbl ? "mx_ld64" : "mx_ld32", st = dbl ? "mx_st64" : "mx_st32";
-        Line(t + " m_[" + N + "], v_[" + N + "]; uint8_t* q_[" + N + "]; const uint64_t ea_ = " + Ea() + "; __builtin_memcpy(m_, s.ymm + " + std::to_string(32 * V) + ", sizeof m_); " +
-             (store ? "__builtin_memcpy(v_, s.ymm + " + std::to_string(32 * R) + ", sizeof v_); " : "__builtin_memset(v_, 0, sizeof v_); ") +
+        Line(t + " m_[" + N + "], v_[" + N + "]; uint8_t* q_[" + N + "]; const uint64_t ea_ = " + Ea() + "; const mxq mm_[2] = {" + XL(V) + ", " + YH(V) + "}; __builtin_memcpy(m_, mm_, sizeof m_); " +
+             (store ? "const mxq vv_[2] = {" + XL(R) + ", " + YH(R) + "}; __builtin_memcpy(v_, vv_, sizeof v_); " : "__builtin_memset(v_, 0, sizeof v_); ") +
              "for (int i = 0; i < " + N + "; ++i) if (m_[i] >> " + std::to_string(8 * es - 1) + ") { q_[i] = mx_tr(s, ea_ + " + E + " * i, " + E + ", " + (store ? "1" : "0") +
              "); if (__builtin_expect(!q_[i], 0)) MX_X(" + Hex(d.va) + ", kX64ExitInterp) } " +
              "for (int i = 0; i < " + N + "; ++i) if (m_[i] >> " + std::to_string(8 * es - 1) + ") " + (store ? st + "(q_[i], v_[i]);" : "v_[i] = " + ld + "(q_[i]);") +
@@ -1761,8 +2284,8 @@ bool FnEmitter::Vex(const struct Insn& d) {
             const int n = pfx == 0xF3 ? 4 : 8;
             const std::string ns = std::to_string(n);
             if (d.Mem()) {
-                if (o == 0x10) Line("uint8_t* p_ = " + P(n, false) + "; " + XZ(R, n == 4 ? "(mxq){mx_ld32(p_), 0}" : "(mxq){mx_ld64(p_), 0}"));
-                else Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + XL(R) + "; __builtin_memcpy(p_, &b_, " + ns + ");");
+                if (o == 0x10) Line("uint8_t* p_ = " + P(n, false) + "; " + XZ(R, n == 4 ? "mx_q32(mx_ld32(p_))" : "(mxq){mx_ld64(p_), 0}"));
+                else Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + XL(R) + "; " + (n == 4 ? "mx_st32(p_, ((mxd)b_)[0]);" : "mx_st64(p_, b_[0]);"));
             } else {
                 const int src = o == 0x10 ? M : R, dst = o == 0x10 ? R : M;
                 Line("mxq a_ = " + XL(V) + "; const mxq b_ = " + XL(src) + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XZ(dst, "a_"));
@@ -1777,7 +2300,7 @@ bool FnEmitter::Vex(const struct Insn& d) {
         std::string pre, lo, hi;
         if (d.Mem()) {
             pre = "uint8_t* p_ = " + P(wide ? 32 : b.src, false) + "; ";
-            lo = b.src == 16 ? "mx_vl(p_)" : b.src == 8 ? "(mxq){mx_ld64(p_), 0}" : "(mxq){mx_ld32(p_), 0}";
+            lo = b.src == 16 ? "mx_vl(p_)" : b.src == 8 ? "(mxq){mx_ld64(p_), 0}" : "mx_q32(mx_ld32(p_))";
             hi = "mx_vl(p_ + 16)";
         } else {
             lo = XL(M);
@@ -1971,13 +2494,13 @@ std::string PreludeText() {
 // the thread's direct-mapped table for the rest. A function touches the stack, its objects and globals in turn: one "last
 // used" window missed most of the time. The last 31 bytes of a window, and a miss, go out of line.
 MXI X64Window& mx_slot(X64State& s, uint64_t va) { return s.win[((va >> 20) ^ (va >> 32)) & 4095]; }
-static __attribute__((noinline, preserve_most)) uint8_t* mx_tr_slow(X64State& s, uint64_t va, uint64_t n, int w) {
+static __attribute__((noinline, preserve_all)) uint8_t* mx_tr_slow(X64State& s, uint64_t va, uint64_t n, int w) {
     const X64Window& c = mx_slot(s, va);
     const uint64_t off = va - c.base;
     if (off < c.size && n <= c.size - off) return (uint8_t*)(va + c.delta);
     return s.translate(&s, va, n, w);
 }
-static __attribute__((noinline, preserve_most)) uint8_t* mx_trs_slow(X64State& s, uint64_t va, uint64_t n, int w) {
+static __attribute__((noinline, preserve_all)) uint8_t* mx_trs_slow(X64State& s, uint64_t va, uint64_t n, int w) {
     uint8_t* const p = mx_tr_slow(s, va, n, w);
     const X64Window& c = mx_slot(s, va); // read after the hook, which may have dropped every window
     const uint64_t off = va - c.base;
@@ -2004,18 +2527,19 @@ MX_PLAIN(uint16_t, 16)
 MX_PLAIN(uint32_t, 32)
 MX_PLAIN(uint64_t, 64)
 #if MX_ORDER
+// k: the address is known to be a multiple of min(size, 8) (a group's check, MX_CK).
 #define MX_FITS(p, n) __builtin_expect(((uintptr_t)(p) & 15) <= 16 - (n), 1)
 #define MX_ORDERED(T, W) \
-    MXI uint64_t mx_ld##W(const uint8_t* p) { \
-        if (sizeof(T) == 1 || MX_FITS(p, sizeof(T))) return __atomic_load_n((const T*)p, __ATOMIC_ACQUIRE); \
+    MXI uint64_t mx_ld##W(bool k, const uint8_t* p) { \
+        if (sizeof(T) == 1 || k || MX_FITS(p, sizeof(T))) return __atomic_load_n((const T*)p, __ATOMIC_ACQUIRE); \
         const uint64_t v = mx_ldp##W(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; } \
-    MXI void mx_st##W(uint8_t* p, uint64_t v) { \
-        if (sizeof(T) == 1 || MX_FITS(p, sizeof(T))) { __atomic_store_n((T*)p, (T)v, __ATOMIC_RELEASE); return; } \
+    MXI void mx_st##W(bool k, uint8_t* p, uint64_t v) { \
+        if (sizeof(T) == 1 || k || MX_FITS(p, sizeof(T))) { __atomic_store_n((T*)p, (T)v, __ATOMIC_RELEASE); return; } \
         __atomic_thread_fence(__ATOMIC_RELEASE); mx_stp##W(p, v); }
 #else
 #define MX_ORDERED(T, W) \
-    MXI uint64_t mx_ld##W(const uint8_t* p) { return mx_ldp##W(p); } \
-    MXI void mx_st##W(uint8_t* p, uint64_t v) { mx_stp##W(p, v); }
+    MXI uint64_t mx_ld##W(bool, const uint8_t* p) { return mx_ldp##W(p); } \
+    MXI void mx_st##W(bool, uint8_t* p, uint64_t v) { mx_stp##W(p, v); }
 #endif
 MX_ORDERED(uint8_t, 8)
 MX_ORDERED(uint16_t, 16)
@@ -2051,25 +2575,25 @@ typedef uint8_t mxb __attribute__((vector_size(16)));
 typedef int32_t mxsd __attribute__((vector_size(16)));
 typedef int16_t mxsw __attribute__((vector_size(16)));
 typedef int8_t mxsb __attribute__((vector_size(16)));
-MXI mxq mx_xl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i, 16); return v; }
-MXI void mx_xs(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); }
+typedef uint64_t mxqu __attribute__((vector_size(16), aligned(8), may_alias)); // in s.ymm
+// The low lane, zeros above (clang makes three instructions of (mxq){v, 0} for a 32-bit v).
+MXI mxq mx_q32(uint64_t v) { mxq r; __asm__("fmov %d0, %1" : "=w"(r) : "r"(v)); return r; }
+#define mx_xw(r, ...) r = (__VA_ARGS__)
+#define mx_xzw(x, y, ...) x = (__VA_ARGS__), y = (mxq){0, 0}
 #if MX_ORDER // two ordered halves: x86 promises no more for 16 bytes, and a barrier per access is ~14x slower in a copy loop
-MXI mxq mx_vl(const uint8_t* p) {
-    if (__builtin_expect(((uintptr_t)p & 7) == 0, 1)) { const uint64_t a = __atomic_load_n((const uint64_t*)p, __ATOMIC_ACQUIRE), b = __atomic_load_n((const uint64_t*)(p + 8), __ATOMIC_ACQUIRE); return (mxq){a, b}; }
+MXI mxq mx_vl(bool k, const uint8_t* p) {
+    if (k || __builtin_expect(((uintptr_t)p & 7) == 0, 1)) { const uint64_t a = __atomic_load_n((const uint64_t*)p, __ATOMIC_ACQUIRE), b = __atomic_load_n((const uint64_t*)(p + 8), __ATOMIC_ACQUIRE); return (mxq){a, b}; }
     mxq v; __builtin_memcpy(&v, p, 16); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
-MXI void mx_vs(uint8_t* p, mxq v) {
-    if (__builtin_expect(((uintptr_t)p & 7) == 0, 1)) { __atomic_store_n((uint64_t*)p, v[0], __ATOMIC_RELEASE); __atomic_store_n((uint64_t*)(p + 8), v[1], __ATOMIC_RELEASE); return; }
+MXI void mx_vs(bool k, uint8_t* p, mxq v) {
+    if (k || __builtin_expect(((uintptr_t)p & 7) == 0, 1)) { __atomic_store_n((uint64_t*)p, v[0], __ATOMIC_RELEASE); __atomic_store_n((uint64_t*)(p + 8), v[1], __ATOMIC_RELEASE); return; }
     __atomic_thread_fence(__ATOMIC_RELEASE); __builtin_memcpy(p, &v, 16); }
 #else
-MXI mxq mx_vl(const uint8_t* p) { mxq v; __builtin_memcpy(&v, p, 16); return v; }
-MXI void mx_vs(uint8_t* p, mxq v) { __builtin_memcpy(p, &v, 16); }
+MXI mxq mx_vl(bool, const uint8_t* p) { mxq v; __builtin_memcpy(&v, p, 16); return v; }
+MXI void mx_vs(bool, uint8_t* p, mxq v) { __builtin_memcpy(p, &v, 16); }
 #endif
 // AVX: bits 255:128 of ymm i; a 128-bit VEX write zeroes them (mx_xz).
-MXI mxq mx_yl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i + 16, 16); return v; }
-MXI void mx_ys(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i + 16, &v, 16); }
-MXI void mx_xz(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); __builtin_memset(s.ymm + 32 * i + 16, 0, 16); }
-static __attribute__((noinline)) void mx_vzu(X64State& s) { for (int i = 0; i < 16; ++i) __builtin_memset(s.ymm + 32 * i + 16, 0, 16); }
-static __attribute__((noinline)) void mx_vza(X64State& s) { __builtin_memset(s.ymm, 0, 32 * 16); }
+static __attribute__((noinline, preserve_all)) void mx_vzu(X64State& s) { for (int i = 0; i < 16; ++i) { volatile uint64_t* p = (volatile uint64_t*)(s.ymm + 32 * i + 16); p[0] = 0; p[1] = 0; } }
+static __attribute__((noinline, preserve_all)) void mx_vza(X64State& s) { for (int i = 0; i < 64; ++i) ((volatile uint64_t*)s.ymm)[i] = 0; }
 // Float arithmetic as Interp::Simd does it: the host IEEE operation (round to nearest even, denormals kept),
 // then x86 NaN rules: a NaN result takes the first NaN source, quieted, else the negative default QNaN.
 typedef float mxf __attribute__((vector_size(16)));
@@ -2333,15 +2857,112 @@ template <int W> MXI uint64_t mx_imul(uint64_t a, uint64_t b, MXF) {
     cf = of = ((__int128)mx_sx<W>(r) != p); mx_szp<W>(r, pf, zf, sf); return r;
 }
 #define MX_LOADF() { const uint64_t f_ = s.rflags; cf = f_ & 1; pf = (f_ >> 2) & 1; af = (f_ >> 4) & 1; zf = (f_ >> 6) & 1; sf = (f_ >> 7) & 1; of = (f_ >> 11) & 1; }
-// Guest registers live in X64State (r0..r15 are references; the state pointer is __restrict, so clang keeps
-// them in host registers and stores only where needed). Only the six flags are locals: MX_SPILL packs them,
-// MX_LOAD reloads them. Every exit spills and returns on its own: one shared exit block merging thousands
-// of edges made clang's register allocator and value propagation take minutes per big function.
+// Guest registers are locals of the function (r, x: bits 127:0 of ymm, y: bits 255:128), so they live in host registers: as
+// memory they were read and written again around every guest access, which is atomic and nothing moves across it. The emitter
+// (KeepRegisters) writes back at each exit and call the ones changed since the last time (G, GX, GY) and reads after it the
+// ones still used (R, RX, RY). The flags are locals too: MX_SPILL packs them, MX_LOAD reloads them. Every exit spills and
+// returns on its own: one shared exit block merging thousands of edges made clang's register allocator and value propagation
+// take minutes per big function.
 #define MX_LOAD() MX_LOADF()
 #define MX_SPILL() s.rflags = (s.rflags & ~0x8D5ull) | (uint64_t)cf | ((uint64_t)pf << 2) | ((uint64_t)af << 4) | ((uint64_t)zf << 6) | ((uint64_t)sf << 7) | ((uint64_t)of << 11)
-#define MX_LOCALS uint64_t &r0 = s.gpr[0], &r1 = s.gpr[1], &r2 = s.gpr[2], &r3 = s.gpr[3], &r4 = s.gpr[4], &r5 = s.gpr[5], &r6 = s.gpr[6], &r7 = s.gpr[7], \
-    &r8 = s.gpr[8], &r9 = s.gpr[9], &r10 = s.gpr[10], &r11 = s.gpr[11], &r12 = s.gpr[12], &r13 = s.gpr[13], &r14 = s.gpr[14], &r15 = s.gpr[15]; \
-    bool cf, pf, af, zf, sf, of; MX_LOAD();
+#define GN s.icount = n_;
+#define RN n_ = s.icount;
+#define G0 s.gpr[0] = r0;
+#define R0 r0 = s.gpr[0];
+#define GX0 *(mxqu*)(s.ymm + 0) = x0;
+#define RX0 x0 = *(const mxqu*)(s.ymm + 0);
+#define GY0 *(mxqu*)(s.ymm + 16) = y0;
+#define RY0 y0 = *(const mxqu*)(s.ymm + 16);
+#define G1 s.gpr[1] = r1;
+#define R1 r1 = s.gpr[1];
+#define GX1 *(mxqu*)(s.ymm + 32) = x1;
+#define RX1 x1 = *(const mxqu*)(s.ymm + 32);
+#define GY1 *(mxqu*)(s.ymm + 48) = y1;
+#define RY1 y1 = *(const mxqu*)(s.ymm + 48);
+#define G2 s.gpr[2] = r2;
+#define R2 r2 = s.gpr[2];
+#define GX2 *(mxqu*)(s.ymm + 64) = x2;
+#define RX2 x2 = *(const mxqu*)(s.ymm + 64);
+#define GY2 *(mxqu*)(s.ymm + 80) = y2;
+#define RY2 y2 = *(const mxqu*)(s.ymm + 80);
+#define G3 s.gpr[3] = r3;
+#define R3 r3 = s.gpr[3];
+#define GX3 *(mxqu*)(s.ymm + 96) = x3;
+#define RX3 x3 = *(const mxqu*)(s.ymm + 96);
+#define GY3 *(mxqu*)(s.ymm + 112) = y3;
+#define RY3 y3 = *(const mxqu*)(s.ymm + 112);
+#define G4 s.gpr[4] = r4;
+#define R4 r4 = s.gpr[4];
+#define GX4 *(mxqu*)(s.ymm + 128) = x4;
+#define RX4 x4 = *(const mxqu*)(s.ymm + 128);
+#define GY4 *(mxqu*)(s.ymm + 144) = y4;
+#define RY4 y4 = *(const mxqu*)(s.ymm + 144);
+#define G5 s.gpr[5] = r5;
+#define R5 r5 = s.gpr[5];
+#define GX5 *(mxqu*)(s.ymm + 160) = x5;
+#define RX5 x5 = *(const mxqu*)(s.ymm + 160);
+#define GY5 *(mxqu*)(s.ymm + 176) = y5;
+#define RY5 y5 = *(const mxqu*)(s.ymm + 176);
+#define G6 s.gpr[6] = r6;
+#define R6 r6 = s.gpr[6];
+#define GX6 *(mxqu*)(s.ymm + 192) = x6;
+#define RX6 x6 = *(const mxqu*)(s.ymm + 192);
+#define GY6 *(mxqu*)(s.ymm + 208) = y6;
+#define RY6 y6 = *(const mxqu*)(s.ymm + 208);
+#define G7 s.gpr[7] = r7;
+#define R7 r7 = s.gpr[7];
+#define GX7 *(mxqu*)(s.ymm + 224) = x7;
+#define RX7 x7 = *(const mxqu*)(s.ymm + 224);
+#define GY7 *(mxqu*)(s.ymm + 240) = y7;
+#define RY7 y7 = *(const mxqu*)(s.ymm + 240);
+#define G8 s.gpr[8] = r8;
+#define R8 r8 = s.gpr[8];
+#define GX8 *(mxqu*)(s.ymm + 256) = x8;
+#define RX8 x8 = *(const mxqu*)(s.ymm + 256);
+#define GY8 *(mxqu*)(s.ymm + 272) = y8;
+#define RY8 y8 = *(const mxqu*)(s.ymm + 272);
+#define G9 s.gpr[9] = r9;
+#define R9 r9 = s.gpr[9];
+#define GX9 *(mxqu*)(s.ymm + 288) = x9;
+#define RX9 x9 = *(const mxqu*)(s.ymm + 288);
+#define GY9 *(mxqu*)(s.ymm + 304) = y9;
+#define RY9 y9 = *(const mxqu*)(s.ymm + 304);
+#define G10 s.gpr[10] = r10;
+#define R10 r10 = s.gpr[10];
+#define GX10 *(mxqu*)(s.ymm + 320) = x10;
+#define RX10 x10 = *(const mxqu*)(s.ymm + 320);
+#define GY10 *(mxqu*)(s.ymm + 336) = y10;
+#define RY10 y10 = *(const mxqu*)(s.ymm + 336);
+#define G11 s.gpr[11] = r11;
+#define R11 r11 = s.gpr[11];
+#define GX11 *(mxqu*)(s.ymm + 352) = x11;
+#define RX11 x11 = *(const mxqu*)(s.ymm + 352);
+#define GY11 *(mxqu*)(s.ymm + 368) = y11;
+#define RY11 y11 = *(const mxqu*)(s.ymm + 368);
+#define G12 s.gpr[12] = r12;
+#define R12 r12 = s.gpr[12];
+#define GX12 *(mxqu*)(s.ymm + 384) = x12;
+#define RX12 x12 = *(const mxqu*)(s.ymm + 384);
+#define GY12 *(mxqu*)(s.ymm + 400) = y12;
+#define RY12 y12 = *(const mxqu*)(s.ymm + 400);
+#define G13 s.gpr[13] = r13;
+#define R13 r13 = s.gpr[13];
+#define GX13 *(mxqu*)(s.ymm + 416) = x13;
+#define RX13 x13 = *(const mxqu*)(s.ymm + 416);
+#define GY13 *(mxqu*)(s.ymm + 432) = y13;
+#define RY13 y13 = *(const mxqu*)(s.ymm + 432);
+#define G14 s.gpr[14] = r14;
+#define R14 r14 = s.gpr[14];
+#define GX14 *(mxqu*)(s.ymm + 448) = x14;
+#define RX14 x14 = *(const mxqu*)(s.ymm + 448);
+#define GY14 *(mxqu*)(s.ymm + 464) = y14;
+#define RY14 y14 = *(const mxqu*)(s.ymm + 464);
+#define G15 s.gpr[15] = r15;
+#define R15 r15 = s.gpr[15];
+#define GX15 *(mxqu*)(s.ymm + 480) = x15;
+#define RX15 x15 = *(const mxqu*)(s.ymm + 480);
+#define GY15 *(mxqu*)(s.ymm + 496) = y15;
+#define RY15 y15 = *(const mxqu*)(s.ymm + 496);
 // Exits (one per memory access and per budget check) call one cold out-of-line routine: packing the flags
 // inline at every site was a large share of the module's IR (about 10 % of the compile time).
 static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint32_t ic, int code, bool cf, bool pf, bool af,
@@ -2350,16 +2971,32 @@ static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint3
 }
 // Another thread may zero it to make this one leave (X64HybridExecutor::StopNative): a real load at every check.
 #define MX_BUDGET __atomic_load_n(&s.budget, __ATOMIC_RELAXED)
-#define MX_X(rp, code) { return mx_xc(s, (rp), ic_, (code), MXFA); }
+static __attribute__((noinline, cold)) int mx_xn(X64State& s, uint64_t rp, uint32_t ic, int code) { s.icount += ic; s.rip = rp; return code; }
+// ret: MX_RF packs the flags; MX_RN does not (they did not change since the last time, or nothing reads them before they change).
+#define MX_RF(rp, ic, code) return mx_xc(s, (rp), (ic), (code), MXFA);
+#define MX_RN(rp, ic, code) return mx_xn(s, (rp), (ic), (code));
+#define MX_X(wb, ret, rp, code) { wb ret(rp, ic_, code) }
+#define MX_XB(wb, ret, rp) { wb ret(rp, 0, kX64ExitInterp) }
 // Declares v = the host address of [ea, ea + n) or leaves for the interpreter. A statement, not a statement
 // expression: clang gives each ({ ... }) result its own temporary, and with the entry switch every one of
 // them became phi nodes in hundreds of blocks (300,000 in one AoM function, most of its compile time).
 // Only the slow path can fail, so the fast one does not test its result. MX_PDS: the same through rsp.
-#define MX_PDW(v, ea, n, w, rp, win_, slow_) uint8_t* v; { const uint64_t mxa_ = (ea); const X64Window& mxw_ = win_; \
+#define MX_PDW(wb, ret, v, ea, n, w, rp, win_, slow_) const bool v##k = false; uint8_t* v; { const uint64_t mxa_ = (ea); const X64Window& mxw_ = win_; \
     if (__builtin_expect(mxa_ - mxw_.base < mxw_.lim, 1)) v = (uint8_t*)(mxa_ + mxw_.delta); \
-    else { v = slow_(s, mxa_, (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(rp, kX64ExitInterp) } }
-#define MX_PD(v, ea, n, w, rp) MX_PDW(v, ea, n, w, rp, mx_slot(s, mxa_), mx_tr_slow)
-#define MX_PDS(v, ea, n, w, rp) MX_PDW(v, ea, n, w, rp, s.stk, mx_trs_slow)
+    else { v = slow_(s, mxa_, (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(wb, ret, rp, kX64ExitInterp) } }
+// A group's check: d = the window's delta if [a, a + span) lies in it and the base is aligned, else 0. MX_CM: only if d is not known.
+#define MX_CK(d, a, span, al, win_) { const uint64_t a_ = (a); const X64Window& w_ = win_; const uint64_t o_ = a_ - w_.base; \
+    d = __builtin_expect((al) && o_ < w_.lim && o_ + (span) < w_.lim, 1) ? w_.delta : 0; }
+#define MX_CM(d, a, span, al, win_) if (__builtin_expect(d == 0, 0)) { const uint64_t a_ = (a); if (al) d = mx_ck(win_, a_, (span)); }
+static __attribute__((noinline, preserve_most)) uint64_t mx_ck(const X64Window& w, uint64_t a, uint64_t span) {
+    const uint64_t o = a - w.base;
+    return o < w.lim && o + span < w.lim ? w.delta : 0;
+}
+#define MX_PG(d, al, slow_, wb, ret, v, ea, n, w, rp) uint8_t* v; const bool v##k = (al) && d != 0; \
+    if (__builtin_expect(d != 0, 1)) v = (uint8_t*)((ea) + d); \
+    else { v = slow_(s, (ea), (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(wb, ret, rp, kX64ExitInterp) }
+#define MX_PD(wb, ret, v, ea, n, w, rp) MX_PDW(wb, ret, v, ea, n, w, rp, mx_slot(s, mxa_), mx_tr_slow)
+#define MX_PDS(wb, ret, v, ea, n, w, rp) MX_PDW(wb, ret, v, ea, n, w, rp, s.stk, mx_trs_slow)
 )PRE";
     return p;
 }
@@ -2572,6 +3209,21 @@ const Pe64Image* CodeImage(const Pe64Image& pe, const X64LiftOptions& opt, std::
 uint64_t X64Lifter::HashBytes(const uint8_t* p, size_t n, uint64_t seed) {
     uint64_t h = seed ^ (n * 0x9E3779B97F4A7C15ull);
     size_t i = 0;
+    if (n >= 64) { // four lanes at once: the bytes of code on writable pages are compared at every entry
+        uint64_t l[4] = {h, h ^ 0x9E3779B97F4A7C15ull, h ^ 0xC2B2AE3D27D4EB4Full, h ^ 0x165667B19E3779F9ull};
+        for (; i + 32 <= n; i += 32) {
+            uint64_t v[4];
+            std::memcpy(v, p + i, 32);
+            for (int k = 0; k < 4; ++k) {
+                l[k] = (l[k] ^ v[k]) * 0x100000001B3ull;
+                l[k] ^= l[k] >> 29;
+            }
+        }
+        for (const uint64_t x : l) {
+            h = (h ^ x) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+    }
     for (; i + 8 <= n; i += 8) {
         uint64_t v;
         std::memcpy(&v, p + i, 8);

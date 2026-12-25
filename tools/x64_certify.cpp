@@ -914,6 +914,76 @@ std::vector<Form> Forms() {
         add("vzeroall", {0xC5, 0xFC, 0x77}, K::Keep, 128, -1, -1, false);
         (void)ppn;
     }
+    // Programs: what the module keeps from one instruction to the next (registers and flags in locals, one window check for
+    // several accesses) shows only in sequences. Random forms of the above whose flags are defined, with other displacements
+    // of [m], forward jumps over some, and pieces with pointers of any alignment, the stack and loops.
+    {
+        uint64_t seed = 0xA0761D6478BD642Full;
+        auto rnd = [&](uint64_t n) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return (seed >> 11) % n; };
+        std::vector<size_t> pool;
+        for (size_t i = 0; i < f.size(); ++i) {
+            const Form& x = f[i];
+            if ((x.k != K::Arith && x.k != K::Logic && x.k != K::Keep) || x.cmpxchg || x.bt_mem_reg || x.sweep) continue;
+            if (x.name.find("lahf") != std::string::npos || x.name.find("pushf") != std::string::npos) continue; // they show AF
+            pool.push_back(i);
+        }
+        auto put = [](std::vector<uint8_t>& b, std::initializer_list<int> v) { for (int x : v) b.push_back(static_cast<uint8_t>(x)); };
+        auto item = [&]() {
+            std::vector<uint8_t> b;
+            const int kind = static_cast<int>(rnd(10));
+            if (kind < 6) {
+                const Form& x = f[pool[rnd(pool.size())]];
+                b = x.bytes;
+                size_t at = 0;
+                int hits = 0;
+                for (size_t i = 0; i + 4 <= b.size(); ++i) if (b[i] == kMem && !b[i + 1] && !b[i + 2] && !b[i + 3]) at = i, ++hits;
+                if (hits == 1 && x.w <= 64) b[at] = static_cast<uint8_t>(kMem + (rnd(2) ? 8 * rnd(4) : rnd(25)));
+            } else if (kind < 8) { // a pointer in r14 or rbx, accesses through it, and the pointer gone at the end
+                const bool r14 = rnd(2);
+                const int off = static_cast<int>(rnd(2) ? 0 : rnd(9)), rm = r14 ? 6 : 3, B = r14 ? 1 : 0;
+                put(b, {0x49 | (r14 ? 4 : 0), 0x8D, 0x80 | (rm << 3) | 7});
+                Put32(b, kMem + static_cast<uint32_t>(off));
+                for (uint64_t k = 2 + rnd(6); k; --k) {
+                    const int way = static_cast<int>(rnd(5)), size = way == 4 ? 16 : 1 << way;
+                    const int d = size * static_cast<int>(rnd(static_cast<uint64_t>((24 - off) / size + (24 - off < size ? 1 : 0))));
+                    const bool store = rnd(2);
+                    if (way == 4) { if (d + off <= 16) put(b, {0x44 | B, 0x0F, store ? 0x11 : 0x10, 0x48 | rm, d}); continue; } // xmm9
+                    const int reg = std::vector<int>{0, 2, 9, 5}[rnd(4)];
+                    if (way == 1) put(b, {0x66});
+                    put(b, {0x40 | (way == 3 ? 8 : 0) | (reg > 7 ? 4 : 0) | B, (store ? 0x88 : 0x8A) + (way ? 1 : 0), 0x40 | ((reg & 7) << 3) | rm, d});
+                    if (rnd(6) == 0) put(b, {0x66, 0x90});
+                }
+                if (r14) put(b, {0x4D, 0x31, 0xF6}); else put(b, {0x48, 0x31, 0xDB}); // xor: the address differs between the engines
+            } else if (kind == 8) { // the stack
+                put(b, {0x50, 0x52, 0x48, 0x8B, 0x4C, 0x24, 0x08});               // push rax, push rdx, mov rcx, [rsp + 8]
+                put(b, {0x4C, 0x89, 0x0C, 0x24, 0x48, 0x83, 0xEC, 0x20});         // mov [rsp], r9; sub rsp, 32
+                put(b, {0x0F, 0x11, 0x4C, 0x24, 0x10, 0x44, 0x89, 0x54, 0x24, 0x08}); // movups [rsp + 16], xmm1; mov [rsp + 8], r10d
+                put(b, {0x44, 0x0F, 0x10, 0x74, 0x24, 0x10, 0x8B, 0x6C, 0x24, 0x08}); // movups xmm14, [rsp + 16]; mov ebp, [rsp + 8]
+                put(b, {0x48, 0x83, 0xC4, 0x20, 0x41, 0x58, 0x5E, 0x48, 0x09, 0xC1}); // add rsp, 32; pop r8; pop rsi; or rcx, rax (flags that do not come from an address)
+            } else { // a loop with a pointer that moves by 4
+                put(b, {0x4D, 0x8D, 0xB7});
+                Put32(b, kMem);
+                put(b, {0xB9, 3, 0, 0, 0});
+                put(b, {0x49, 0x8B, 0x16, 0x49, 0x31, 0x56, 0x08, 0x49, 0x83, 0xC6, 0x04, 0xFF, 0xC9, 0x75, 0xF1}); // mov rdx, [r14]; xor [r14 + 8], rdx; add r14, 4; dec ecx; jnz
+                put(b, {0x4D, 0x31, 0xF6});
+            }
+            return b;
+        };
+        for (int n = 0; n < 600; ++n) {
+            std::vector<uint8_t> b;
+            for (uint64_t k = 3 + rnd(16); k; --k) {
+                std::vector<uint8_t> one = item();
+                if (rnd(4) == 0) {
+                    for (uint64_t j = rnd(3); j; --j) { const std::vector<uint8_t> more = item(); one.insert(one.end(), more.begin(), more.end()); }
+                    int cc = static_cast<int>(rnd(16));
+                    if (one.size() < 128) { b.push_back(static_cast<uint8_t>(0x70 | cc)); b.push_back(static_cast<uint8_t>(one.size())); }
+                }
+                b.insert(b.end(), one.begin(), one.end());
+            }
+            put(b, {0x48, 0x01, 0xD0}); // add rax, rdx: every flag defined
+            add("program " + std::to_string(n), b, K::Arith, 64, 0, 2, true);
+        }
+    }
     return f;
 }
 

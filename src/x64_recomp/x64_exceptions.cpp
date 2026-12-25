@@ -1351,6 +1351,28 @@ bool X64HybridExecutor::DeliverException(const X64CpuException& e) {
     uint64_t hook = 0;
     if (st->trace_on) ReadU64(Wow64PrepareForExceptionSlot(), hook); // only the log names it
     TraceDeliver(*this, *st, e.code, e.address, hook);
+    // The first seven instructions of KiUserExceptionDispatcher, up to `call rax` with a hook in place, as long as its
+    // bytes are ours: a protection that runs one instruction per exception comes through here thousands of times a second.
+    // Only with concurrent threads, where no event depends on the exact step.
+    static constexpr uint8_t kHead[4] = {0xFC, 0x48, 0x8B, 0x05};
+    static constexpr uint8_t kTail[18] = {0x48, 0x85, 0xC0, 0x74, 0x0D, 0x48, 0x89, 0xE2, 0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, 0xFF, 0xD0};
+    if (uint8_t b[26]; concurrent_ && rip_history_.empty() && ReadMem(entry.rip, b, sizeof b) && !std::memcmp(b, kHead, 4) && !std::memcmp(b + 8, kTail, 18)) {
+        int32_t disp;
+        std::memcpy(&disp, b + 4, 4);
+        uint64_t to = 0;
+        const uint64_t rsp = entry.gpr[R::RSP], ret = entry.rip + sizeof b;
+        if (ReadU64(entry.rip + 8 + static_cast<uint64_t>(static_cast<int64_t>(disp)), to) && to && WriteMem(rsp - 8, &ret, 8)) {
+            entry.gpr[R::RAX] = to;
+            entry.gpr[R::RDX] = rsp;
+            entry.gpr[R::RCX] = rsp + kRecordOffset;
+            entry.gpr[R::RSP] = rsp - 8;
+            entry.rflags &= ~uint64_t{0x8D5}; // test rax, rax
+            if (to >> 63) entry.rflags |= 0x80;
+            if (!(__builtin_popcountll(to & 0xFF) & 1)) entry.rflags |= 0x04;
+            T().prev_rip = ret - 2;
+            entry.rip = to;
+        }
+    }
     T().cpu = entry;
     return true;
 }

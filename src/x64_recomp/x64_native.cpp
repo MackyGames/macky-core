@@ -41,6 +41,9 @@ struct X64HybridExecutor::NativeModule {
     // answered without a page scan.
     std::vector<uint8_t> page_nocache;
     std::vector<uint16_t> chunk_nocache;
+    // Where the bytes of a function on writable pages are (set by EnterNative with the lock, only for the exe, whose
+    // image never moves): NativeCall compares them and calls it without the lock.
+    std::unique_ptr<std::atomic<const uint8_t*>[]> bytes;
     void SetPageWritable(size_t p, bool w) {
         page_writable[p] = w ? 1 : 0;
         const uint8_t nc = w ? 1 : 0;
@@ -252,6 +255,7 @@ bool X64HybridExecutor::AttachNativeModule(std::shared_ptr<NativeModule> m, uint
     }
     m->size = image_size;
     m->state.assign(m->nfns, 0);
+    if (image_base == image_base_) m->bytes = std::make_unique<std::atomic<const uint8_t*>[]>(m->nfns);
     m->entry_bits.assign((m->size + 63) / 64, 0);
     for (size_t i = 0; i < m->nentries; ++i) {
         const uint64_t off = m->entries[i].va - m->base;
@@ -566,6 +570,7 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     const bool writable = st == 0 && m.AnyWritable(f.begin, f.end);
     const uint8_t* late_check = nullptr; // concurrent: compared below, without the lock (it is most of the anti-tamper's time)
     if (writable && concurrent_ && (late_check = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin)))) {
+        if (m.bytes) m.bytes[static_cast<size_t>(fi)].store(late_check, std::memory_order_relaxed);
     } else if (st == 0) {
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (bytes && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) {
@@ -647,11 +652,23 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     // With concurrent threads this part runs without the lock: what it reads only changes under StopNative.
     if (NativeModule* const mod = all.At(target); mod && target != return_rip && !(s.rflags & x64flags::TF)) {
         const int fi = mod->Lookup(target);
-        if (fi >= 0 && __atomic_load_n(&mod->state[static_cast<size_t>(fi)], __ATOMIC_RELAXED) == 1) {
+        const uint8_t st = fi >= 0 ? __atomic_load_n(&mod->state[static_cast<size_t>(fi)], __ATOMIC_RELAXED) : 2;
+        const X64ModuleFunction* writable = nullptr; // code on a writable page: its bytes are compared at every call, as EnterNative does
+        if (st == 0 && concurrent_ && mod->bytes) {
+            const X64ModuleFunction& f = mod->fns[fi];
+            const uint8_t* const bytes = mod->bytes[static_cast<size_t>(fi)].load(std::memory_order_relaxed);
+            if (bytes && mod->AnyWritable(f.begin, f.end) && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) writable = &f;
+        }
+        if (st == 1 || writable) {
             ++t.counts.direct_calls;
             const uint8_t* const caller_ok = s.fn_ok;
             s.fn_ok = mod->state.data();
+            if (writable) {
+                t.native_running.push_back(writable);
+                ++t.counts.writable_enters;
+            }
             const int code = mod->fns[fi].code(&s);
+            if (writable) t.native_running.pop_back();
             s.fn_ok = caller_ok;
             if (code == macky_x64::kX64Stop || t.native_pending) return code; // native_stop / the exception wait for EnterNative
             if (code == macky_x64::kX64Ret && s.rip == return_rip && s.gpr[X64CpuState::RSP] == frame_rsp) {
@@ -782,7 +799,11 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     X64Thread& t = T();
     ++t.counts.translates;
     // The thread's own table, looked up without the lock (the epoch only changes under StopNative).
-    if (const uint64_t epoch = WindowEpoch(); t.native_window_epoch != epoch) DropThreadWindows(t, epoch);
+    // The code that called keeps windows it already checked (X64Lifter's groups): if they are gone, it leaves.
+    if (const uint64_t epoch = WindowEpoch(); t.native_window_epoch != epoch) {
+        DropThreadWindows(t, epoch);
+        return nullptr;
+    }
     X64Window* const pages = s.win + m.kWindowSlots;
     X64Window& slot = s.win[NativeModules::WindowSlot(va)];
     if (const uint64_t off = va - slot.base; off < slot.size && size <= slot.size - off) return reinterpret_cast<uint8_t*>(va + slot.delta);
