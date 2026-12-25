@@ -557,6 +557,16 @@ Everything on High, 3024x1964, 14-inch M4 Pro on its charger, energy mode Automa
 
 The lower GPU power leaves the CPU its clock (3.86 GHz in run 39), so the match no longer falls. Not covered: combat, large armies, a match really played. Run 41 counted 50 audio underruns, not looked into; it was so long because `sk-quieto.sh` waits for music that never sounded. `GraphicalProfile.xml` is UTF-16: `sed` changes nothing in it and says nothing (run 38, void).
 
+**The same scene under NotProton (2026-12-25; CrossOver 27.0.0.40643, Apple's D3DMetal, Rosetta).** Same `GraphicalProfile.xml` (High, internal resolution 100 %, limit 60), window 3024x1964, still village, charger, High Power mode, from thermal level 0. Frames come from the Metal HUD log (`MTL_HUD_LOG_ENABLED=1`), which stops after a second window resize; maps are random. Not a like-for-like of every instruction: `energia` counts only the game's process, not `wineserver`.
+
+| | frames/s | max thermal level | GPU busy | system W | G instructions per frame |
+| --- | --- | --- | --- | --- | --- |
+| NotProton, first run (178 s) | 32.6 (26 rising to 34.8 while the GPU clock ramped) | 0 | 100 % | 46.0 | 0.25 |
+| NotProton, second run (175 s) | 35.7 (33-38) | 2 | 99 % | 71.4 | 0.31 |
+| Ours, run 40 | 55 cold, 38-41 hot | 2 | 91 % | 60.4 | 0.51 |
+
+NotProton does not hold 60 at 100 % either: it is limited by the GPU, below our cold and hot figures, and it also reaches level 2. What it does better is the CPU: about 40 % fewer instructions per frame. That is the part of our cost worth attacking to hold the frame rate at 100 %. By default NotProton gives games a non-Retina screen, so they draw far fewer pixels; that, with low settings, is the likely reason it feels cool in normal use (not measured).
+
 ### 12.3 Tests
 
 `x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
