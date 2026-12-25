@@ -32,7 +32,18 @@ constexpr uint64_t kStarveCriticalNs = 10000000; // ... before a time-critical t
 constexpr uint64_t kCriticalSpinNs = 200000;     // such a thread stays awake this long: waking up costs it more than most holds
 constexpr int kSpins = 200;                     // tries before sleeping on the lock: most holds last under a microsecond
 
-uint64_t NowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+// Time between two points of this file, read several times per lock: the counter itself, without the barrier and the call of
+// mach_absolute_time. Not the clock the guest sees.
+uint64_t NowNs() {
+#if defined(__aarch64__)
+    static const uint64_t freq = __builtin_arm_rsr64("cntfrq_el0");
+    const uint64_t t = __builtin_arm_rsr64("cntvct_el0");
+    if (freq == 1000000000) return t;
+    return t / freq * 1000000000 + t % freq * 1000000000 / freq;
+#else
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+}
 
 void Pause() {
 #if defined(__aarch64__)
@@ -57,7 +68,7 @@ void X64HybridExecutor::SetThreadMode(X64ThreadMode mode) {
     exec_lock_.store(concurrent_ ? 1 : 0, std::memory_order_relaxed); // the host holds it outside Run
     if (concurrent_) {
         clock_bump_ = now;
-        real_anchor_ns_ = NowNs();
+        real_anchor_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); // RealNanos
     } else {
         clock_bump_ = now - StepsExecuted() / steps_per_us_;
     }
@@ -294,12 +305,13 @@ void X64HybridExecutor::GiveWay(X64Thread& t) {
 void X64HybridExecutor::WakeReady(X64Thread& cur) {
     const size_t n = threads_.size();
     const uint64_t from = WakeTrace() ? NowNs() : 0;
-    uint64_t asked = 0;
+    uint64_t asked = 0, now = 0;
     for (size_t k = 1; k < n; ++k) {
         X64Thread& t = *threads_[(cur.index + k) % n];
         if (t.state != X64Thread::State::Blocked || t.host_wait || t.wait_key) continue; // the host ends that one, and it looks by itself
         ++asked;
-        if (Eligible(t)) Unpark(t);
+        if (!t.wait_infinite && !now) now = VirtualNow(); // one reading for the whole scan
+        if (Eligible(t, now)) Unpark(t);
     }
     if (from) {
         ++wake_stats_.scans;

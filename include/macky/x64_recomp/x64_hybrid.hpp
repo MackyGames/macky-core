@@ -859,7 +859,7 @@ private:
     void ThreadHost(X64Thread* t);                   // body of a secondary thread's pthread
     void RunThreadBody(X64Thread& t);
     void FinishThread(X64Thread& t);
-    bool Eligible(X64Thread& t);                     // token holder only: can t run now (may satisfy its wait)
+    bool Eligible(X64Thread& t, uint64_t now = 0); // token holder only: can t run now (may satisfy its wait); now: VirtualNow, if the caller has it
     X64Thread* PickNext(X64Thread& cur, bool cur_runnable);
     X64Thread* PickNextThread(X64Thread& cur, bool cur_runnable);
     void SwitchTo(X64Thread& cur, X64Thread& next);  // hands the token over, returns when cur has it again

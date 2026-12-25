@@ -4555,7 +4555,7 @@ void X64HybridExecutor::SwitchTo(X64Thread& cur, X64Thread& next) {
     WaitForToken(cur);
 }
 
-bool X64HybridExecutor::Eligible(X64Thread& t) {
+bool X64HybridExecutor::Eligible(X64Thread& t, uint64_t now) {
     if (t.suspend_count > 0) return false;
     switch (t.state) {
         case X64Thread::State::Created:
@@ -4563,7 +4563,7 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
         case X64Thread::State::Blocked:
             if (t.wait_ready && t.wait_ready()) {
                 t.wait_result = WaitResult::Ready;
-            } else if (!t.wait_infinite && VirtualNow() >= t.wait_deadline) {
+            } else if (!t.wait_infinite && (now ? now : VirtualNow()) >= t.wait_deadline) {
                 t.wait_result = WaitResult::Timeout;
             } else {
                 return false;

@@ -3437,7 +3437,7 @@ Impl Bridge::ListImpl() {
     // pCountBuffer, CountBufferOffset). The signature's argument descs were validated at creation
     // (one draw / dispatch, last); anything before it (constants, views, VB/IB) is reported to the
     // list, which drops such calls (D3D12IndirectSignature::other_arguments).
-    m["ExecuteIndirect"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+    Free(m, "ExecuteIndirect", [this, L](auto& e) -> uint64_t {
         auto* l = L(e);
         Obj* cs = Get(e.Arg(1), Kind::CommandSignature);
         if (!l || !cs || cs->desc_bytes.size() < 8 || cs->arg_descs.empty()) return 0;
@@ -3464,7 +3464,7 @@ Impl Bridge::ListImpl() {
         l->ExecuteIndirect(sig, static_cast<uint32_t>(e.Arg(2)), HostResource(e.Arg(3)), e.Arg(4),
                            e.Arg(5) ? HostResource(e.Arg(5)) : nullptr, e.Arg(6));
         return 0;
-    };
+    });
     // CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes)
     m["CopyBufferRegion"] = [this, L](X64HybridExecutor& e) -> uint64_t {
         auto* l = L(e);
