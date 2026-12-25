@@ -547,6 +547,16 @@ Everything on High, 3024x1964, 14-inch M4 Pro on its charger, energy mode Automa
 - **Hot, the limit moves to the CPU:** at thermal level 2 the P cores fall from about 3.5 to 1.9 GHz and the match to 33-37 frames/s with the GPU 72-77 % busy. High Power mode does not prevent it.
 - **CPU profile (run 30, waits excluded):** 57 % translated game code, 28 % the executor, spread over many small functions. The thread that interprets the anti-tamper's code is about 12 %.
 
+**Internal resolution at 67 % (runs 39-41, everything else on High, window 3024x1964, High Power mode, charger, each from thermal level 0).** The game's own `optiongrfxresolutionscale`, its upscaler on. Idle village, a random map per run, 0 GPU failures.
+
+| Run | Scale | Frames/s | Thermal level | GPU busy |
+|---|---|---|---|---|
+| 40 | 1.0 | 56 at the start, 38-41 from about 100 s | 0, then 2 | 91 % (average) |
+| 39 | 0.67 | 58.8 for about 2 min; 43 once, then 55-57, after the camera moved | 0 | 72 % |
+| 41 | 0.67 | 57.0-57.5 for the last 17 min (p95 20-21 ms, lowest 3 s interval 45.7) | 0 throughout | 66 % |
+
+The lower GPU power leaves the CPU its clock (3.86 GHz in run 39), so the match no longer falls. Not covered: combat, large armies, a match really played. Run 41 counted 50 audio underruns, not looked into; it was so long because `sk-quieto.sh` waits for music that never sounded. `GraphicalProfile.xml` is UTF-16: `sed` changes nothing in it and says nothing (run 38, void).
+
 ### 12.3 Tests
 
 `x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
