@@ -20,9 +20,11 @@
 #include "macky/guion.hpp"
 #include "macky/boot_screen.hpp"
 #include "macky/locale.hpp"
+#include "macky/dxgi/dxgi_device.hpp"
 #include "macky/x64_game_host.hpp"
 
 #include <pthread/qos.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <SDL.h>
 #include <algorithm>
 #include <atomic>
@@ -5941,8 +5943,17 @@ void TestAomRetoldPrologue() {
                             it->second.pt_w = pw;
                             it->second.pt_h = ph;
                             it->second.scale = static_cast<float>(dw) / static_cast<float>(pw);
-                            std::fprintf(stderr, "[x64 window] resized by the player: %dx%d pt, client %dx%d px\n", pw, ph, dw, dh);
-                            windowing->ResizeClient(hwnd, dw, dh);
+                            // The panel's own pixels, as DXGI reports it: a scaled desktop has a larger drawable than the panel.
+                            int cw = dw, ch = dh;
+                            SDL_Rect screen{};
+                            if (SDL_GetDisplayBounds(SDL_GetWindowDisplayIndex(sw), &screen) == 0)
+                                for (const auto& o : macky::dxgi::EnumerateOutputs()) {
+                                    const CGRect b = CGDisplayBounds(o.display_id);
+                                    if (!o.synthetic && static_cast<int>(b.origin.x) == screen.x && static_cast<int>(b.origin.y) == screen.y)
+                                        macky::game::ClientPixels(pw, ph, dw, dh, screen.w, static_cast<int>(o.width), &cw, &ch);
+                                }
+                            std::fprintf(stderr, "[x64 window] resized by the player: %dx%d pt, client %dx%d px (drawable %dx%d)\n", pw, ph, cw, ch, dw, dh);
+                            windowing->ResizeClient(hwnd, cw, ch);
                         }
                     }
                 }

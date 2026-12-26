@@ -103,6 +103,15 @@ static void TestRetinaMapping() {
     // point window; point (972.5, 576) is the guest pixel (1945, 1152) (the Welcome screen's Continue button).
     assert(PixelsToPoints(3024, 2.0f) == 1512 && PixelsToPoints(1964, 2.0f) == 982);
     assert(PixelsToPoints(853, 2.0f) == 427 && PixelsToPoints(0, 2.0f) == 1 && PixelsToPoints(640, 0.0f) == 640);
+    int cw = 0, ch = 0;
+    ClientPixels(1800, 1130, 3600, 2260, 1800, 3024, &cw, &ch); // scaled desktop, full screen
+    assert(cw == 3024 && ch == 1898);
+    ClientPixels(1512, 982, 3024, 1964, 1512, 3024, &cw, &ch); // the panel's own 2x desktop
+    assert(cw == 3024 && ch == 1964);
+    ClientPixels(800, 600, 800, 600, 1920, 3840, &cw, &ch); // never above the drawable
+    assert(cw == 800 && ch == 600);
+    ClientPixels(1800, 1130, 3600, 2260, 1800, 0, &cw, &ch); // unknown panel
+    assert(cw == 3600 && ch == 2260);
     GamePoint p = WindowToClient(972.5f, 576.0f, 1512, 982, 3024, 1964);
     assert(p.inside && p.x == 1945 && p.y == 1152);
     p = WindowToClient(0.0f, 0.0f, 1512, 982, 3024, 1964);

@@ -26,6 +26,17 @@ Shown ShownIn(int win_w, int win_h, int client_w, int client_h) {
 
 } // namespace
 
+void ClientPixels(int pt_w, int pt_h, int px_w, int px_h, int screen_pt_w, int panel_px_w, int* cw, int* ch) {
+    *cw = px_w;
+    *ch = px_h;
+    if (pt_w <= 0 || pt_h <= 0 || screen_pt_w <= 0 || panel_px_w <= 0) return;
+    const double scale = static_cast<double>(panel_px_w) / screen_pt_w;
+    const int w = static_cast<int>(pt_w * scale + 0.5), h = static_cast<int>(pt_h * scale + 0.5);
+    if (w >= px_w || h >= px_h) return;
+    *cw = w;
+    *ch = h;
+}
+
 GamePoint WindowToClient(float wx, float wy, int win_w, int win_h, int client_w, int client_h) {
     GamePoint p;
     if (win_w <= 0 || win_h <= 0 || client_w <= 0 || client_h <= 0) {

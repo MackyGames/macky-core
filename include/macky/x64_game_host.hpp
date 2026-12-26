@@ -25,6 +25,12 @@ class X64HybridExecutor;
 
 namespace macky::game {
 
+// Client size, in guest pixels, for a window the player resized to pt_w x pt_h points with a px_w x px_h drawable.
+// With a scaled desktop ("More Space") the drawable has more pixels than the panel shows (3600 over 3024); DXGI
+// reports the panel's native mode, so the client gets the pixels the panel gives that window, never more.
+// screen_pt_w: width of the window's screen in points; panel_px_w: its native width (0 = unknown: the drawable's size).
+void ClientPixels(int pt_w, int pt_h, int px_w, int px_h, int screen_pt_w, int panel_px_w, int* cw, int* ch);
+
 // Window point (SDL points, origin at the client's top left) -> guest client pixel. The window is win_w x win_h
 // points, the guest client client_w x client_h pixels. In a window of another shape the image is centered with black bars
 // (GpuPresenter), and the point is measured on the image. inside = false on the bars and outside (motion still clamped).
