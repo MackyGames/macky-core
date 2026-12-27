@@ -49,6 +49,16 @@ int main() {
     // Policy.
     CHECK(ParseMsgBoxPolicy(nullptr).ask && ParseMsgBoxPolicy("").ask && ParseMsgBoxPolicy("ask").ask);
     CHECK(ParseMsgBoxPolicy("bogus").ask);
+    // The app's own answer goes first; 0 leaves the message to the usual path.
+    std::string seen;
+    macky::SetMessageBoxFilter([&](const std::string& text, const std::string& caption, uint32_t) {
+        if (caption != "Steam Error") return 0;
+        seen = text;
+        return static_cast<int>(kIdOk);
+    });
+    CHECK(macky::HostMessageBox("no", "Steam Error", 0x10, "cancel") == kIdOk && seen == "no");
+    CHECK(macky::HostMessageBox("save?", "Game", 0x4, "no") == kIdNo && seen == "no");
+    macky::SetMessageBoxFilter({});
     CHECK(!ParseMsgBoxPolicy("YES").ask && ParseMsgBoxPolicy("yes").wanted_id == kIdYes);
     CHECK(ParseMsgBoxPolicy("no").wanted_id == kIdNo);
     CHECK(ParseMsgBoxPolicy("ok").wanted_id == kIdOk);
