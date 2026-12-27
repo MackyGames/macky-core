@@ -45,6 +45,10 @@ return static_cast<int>(list.Run(out));   // 0 ready, 1 failed, 2 stopped
 - **Protected code** (`macky/x64_recomp/x64_code_capture.hpp`): the capture is complete when the game reached its first picture and no new code appears. Cut short, it writes nothing.
 - Test: `ctest -R step_list` stops and kills the helper in every step.
 
+## One window
+
+The launcher and the game are two programs, and macOS cannot share a window between them, so the game takes the launcher's place: its window appears exactly over the launcher's once it has something drawn, the launcher hides, and the window grows to its size or goes to full screen. On closing, the launcher comes back. `GameWindow` in `LauncherHelper.swift` is the launcher's half; `HideUntilTakeOver`, `TakeOverLauncherWindow` and `ReturnToLauncherWindow` in `macky/window_layer.hpp` are the game's.
+
 ## A launcher for another game
 
 1. A helper, `tools/launcher_helper.*`, that answers with step lines. Reuse the command names of The Sims 2 (`scan`, `check`, `copy`, `remove`, `prepare`, `settings`, `set`, `texts`, `before_play`, `report`) so MackyStore can drive any game the same way.
@@ -54,6 +58,7 @@ return static_cast<int>(list.Run(out));   // 0 ready, 1 failed, 2 stopped
 
 ## Rules
 
+- The game is installed in `<disk>/Library/Application Support/MackyGames/<Game>/Game` (the player's own Library on this Mac's disk): `GamePlace` in `LauncherHelper.swift`. A launcher never makes up another place. A Steam copy stays in Steam's folder.
 - Offer only what works. A setting that the game does not read is not shown.
 - The original copy is never changed and uninstalling never touches it, nor the saved games. It asks first.
 - Nothing is sent alone. The failure report is a `.zip` on the Desktop, without the user name or paths.
