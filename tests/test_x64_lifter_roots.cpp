@@ -698,6 +698,35 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         for (uint32_t i = 3; i < 40; ++i) assert(g.Swap(ww + 0x3000, i + 1) == i);
         assert(g.Stats().window_walks == walks);
     }
+    { // Two MiB that share a slot of the table stay at hand together, and both go when their memory does.
+        Guest g(file, mod);
+        constexpr uint64_t kA = 0x300000000ull, kB = 0x1501600000ull; // (va >> 20 ^ va >> 32) & 4095 is 3 for both
+        assert(g.ex.VirtualAlloc(kA, 0x100000, E::kMemReserve | E::kMemCommit, kRw) == kA && g.ex.VirtualAlloc(kB, 0x100000, E::kMemReserve | E::kMemCommit, kRw) == kB);
+        assert(g.Swap(kA, 1) == 0 && g.Swap(kB, 1) == 0 && g.Swap(kA, 2) == 1);
+        const uint64_t walks = g.Stats().window_walks, hooks = g.Stats().translates;
+        for (uint32_t i = 2; i < 40; ++i) assert(g.Swap(kB, i) == i - 1 && g.Swap(kA, i + 1) == i);
+        assert(g.Stats().window_walks == walks && g.Stats().translates > hooks); // they do share it
+        assert(g.ex.VirtualFree(kB, 0, E::kMemRelease)); // the one in second place
+        assert(g.Swap(kA, 50) == 40);
+        g.Swap(kB, 1);
+        assert(g.ex.GuestCallFailed());
+    }
+    { // Taking memory away drops the windows over it and no others.
+        Guest g(file, mod);
+        constexpr uint64_t kFar = 0x300000000ull, kSize = 0x200000;
+        const uint64_t keep = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit, kRw);
+        const uint64_t ww = g.ex.VirtualAlloc(0, 0x200000, E::kMemReserve | E::kMemCommit | E::kMemWriteWatch, kRw);
+        const uint64_t far = g.ex.VirtualAlloc(kFar, kSize, E::kMemReserve | E::kMemCommit, kRw); // owns its segment
+        assert(keep && ww && far == kFar);
+        assert(g.Swap(keep, 1) == 0 && g.Swap(ww + 0x100000, 1) == 0 && g.Swap(far, 1) == 0 && g.Swap(far + 0x100000, 1) == 0);
+        const uint64_t flushes = g.Stats().window_flushes, walks = g.Stats().window_walks;
+        g.ex.ResetWriteWatch(ww, 0x200000);
+        assert(g.ex.VirtualFree(far, 0, E::kMemRelease));
+        assert(g.Swap(keep, 2) == 1 && g.Stats().window_walks == walks && g.Stats().window_flushes == flushes);
+        assert(g.Swap(ww + 0x100000, 2) == 1 && g.ex.GetWriteWatch(ww, 0x200000, 16, false).size() == 1);
+        g.Swap(far + 0x100000, 2);
+        assert(g.ex.GuestCallFailed());
+    }
     std::filesystem::remove_all(dir);
     std::cout << "[x64_lifter_roots] stale native code never runs after a rewrite OK" << std::endl;
 }

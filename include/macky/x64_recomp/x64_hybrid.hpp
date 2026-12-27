@@ -131,7 +131,8 @@ struct X64RunResult {
 class X64GuestMemory {
 public:
     bool Map(uint64_t base, uint64_t size, const std::string& name);
-    bool Unmap(uint64_t base); // the segment that starts exactly at base
+    // The segment that starts exactly at base. windows_dropped: the caller has dropped the windows over it, so Epoch stays.
+    bool Unmap(uint64_t base, bool windows_dropped = false);
     void Clear();
     bool Read(uint64_t va, void* dst, size_t size) const;
     bool Write(uint64_t va, const void* src, size_t size);
@@ -827,6 +828,10 @@ private:
     uint64_t WindowEpoch() const { return mem_.Epoch() + window_epoch_; }
     uint64_t window_epoch_ = 1;
     void DropWindows(); // every change of window_epoch_: no thread is in translated code when it returns
+    // The same for the windows over [first, last) alone. Dropping all of them costs a busy game hundreds of lookups under the
+    // executor lock per thread, each time.
+    void DropWindows(uint64_t first, uint64_t last);
+    void UnmapSegment(uint64_t base);
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
     void WriteProcessParameters();
@@ -1165,6 +1170,7 @@ struct X64Thread {
     // when it resumes.
     std::vector<const macky_x64::X64ModuleFunction*> native_running;
     uint64_t native_window_epoch = 0;            // WindowEpoch() its windows were taken under
+    bool windows_cut = false;                    // DropWindows(first, last) took one: code that holds windows must leave
     // A C++ exception thrown under a hook of this thread, until EnterNative rethrows it (x64_native.cpp).
     std::exception_ptr native_pending;
     X64RunResult native_stop{};      // a stop inside a hook, reported by the RunLoop that entered native code

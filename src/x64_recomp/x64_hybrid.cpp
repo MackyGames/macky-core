@@ -93,12 +93,12 @@ bool X64GuestMemory::Map(uint64_t base, uint64_t size, const std::string& name) 
     return true;
 }
 
-bool X64GuestMemory::Unmap(uint64_t base) {
+bool X64GuestMemory::Unmap(uint64_t base, bool windows_dropped) {
     auto it = std::find_if(segs_.begin(), segs_.end(), [&](const Segment& s) { return s.base == base; });
     if (it == segs_.end()) return false;
     segs_.erase(it);
     last_ = 0;
-    ++epoch_;
+    if (!windows_dropped) ++epoch_;
     return true;
 }
 
@@ -3848,7 +3848,16 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     const uint64_t import_from = token_trace_ns_ ? HostNs() : 0;
     static const bool lock_trace = std::getenv("MACKY_X64_LOCK_TRACE") != nullptr;
     const uint64_t from = lock_trace ? HostNs() : 0;
-    const bool ok = (*h)(T().cpu, *this);
+    const bool ok = [&] {
+        try {
+            return (*h)(T().cpu, *this);
+        } catch (const std::exception& e) { // a handler's own bug, not GuestResume or ThreadUnwind: it ends the process, so say whose it is
+            const X64CpuState& c = T().cpu;
+            std::fprintf(stderr, "[x64] %s!%s threw \"%s\" (rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx, returns to 0x%llx)\n", t.dll.c_str(), t.function.c_str(), e.what(),
+                         (unsigned long long)c.gpr[1], (unsigned long long)c.gpr[2], (unsigned long long)c.gpr[8], (unsigned long long)c.gpr[9], (unsigned long long)ret);
+            throw;
+        }
+    }();
     if (concurrent_ && !t.never_wakes) WakeReady(T());
     if (lock_trace) NoteImportHold(t, HostNs() - from);
     if (token_trace_ns_) {
@@ -4258,7 +4267,7 @@ void X64HybridExecutor::SetQuietSyscall(const std::string& nt_name) {
 void X64HybridExecutor::UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect) {
     for (uint64_t p = first & ~(kPageSize - 1); p < last; p += kPageSize) {
         if (protect & kPageGuard) {
-            if (guard_pages_.insert(p).second) DropWindows();
+            if (guard_pages_.insert(p).second) DropWindows(p, p + kPageSize);
             continue;
         }
         if (guard_pages_.erase(p) == 0) continue;
@@ -4472,7 +4481,7 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
     const uint64_t base = VirtualAlloc(0, size, kMemReserve | kMemCommit, 0x04 /*PAGE_READWRITE*/);
     if (base == 0) {
         if (concurrent_) StopNative();
-        mem_.Unmap(teb);
+        UnmapSegment(teb);
         return nullptr;
     }
     uint32_t old = 0;
@@ -4489,7 +4498,7 @@ X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, 
     if (!InitThreadTeb(t, teb, base + kPageSize, base + size) || !WriteU64(teb + 0x1478, base)) { // DeallocationStack
         VirtualFree(base, 0, kMemRelease);
         if (concurrent_) StopNative();
-        mem_.Unmap(teb);
+        UnmapSegment(teb);
         return nullptr;
     }
     if (!tls_template_.empty()) {
@@ -5291,7 +5300,7 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
             has_write_watch_ = true;
             ww_low_ = std::min(ww_low_, base);
             ww_high_ = std::max(ww_high_, base + len);
-            DropWindows();
+            DropWindows(base, base + len);
         }
         const size_t pages = static_cast<size_t>(len / kPageSize);
         r.page_state.assign(pages, commit ? kMemCommit : kMemReserve);
@@ -5328,13 +5337,13 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         if (size != 0 || addr != it->first) return false; // ERROR_INVALID_PARAMETER
         if (!guard_pages_.empty()) UpdateGuardPages(it->first, it->first + r.size, 0);
         if (it->first < kVirtualBase || it->first >= kVirtualBase + kVirtualSize) {
-            if (concurrent_) StopNative(); // Unmap frees the memory behind their windows
-            mem_.Unmap(it->first); // a reservation outside the arena owns its segment
+            UnmapSegment(it->first); // a reservation outside the arena owns its segment
         } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
             ZeroHostBytes(p, r.size);
         }
         if (r.write_watch) {
-            ww_dirty_.erase(ww_dirty_.lower_bound(it->first), ww_dirty_.lower_bound(it->first + r.size));
+            const uint64_t first = it->first, last = first + r.size;
+            ww_dirty_.erase(ww_dirty_.lower_bound(first), ww_dirty_.lower_bound(last));
             vregions_.erase(it);
             has_write_watch_ = false;
             ww_low_ = ~0ull;
@@ -5345,7 +5354,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
                 ww_low_ = std::min(ww_low_, kv.first);
                 ww_high_ = std::max(ww_high_, kv.first + kv.second.size);
             }
-            DropWindows(); // its dirty pages were cached as plain memory
+            DropWindows(first, last); // its dirty pages were cached as plain memory
         } else {
             vregions_.erase(it);
         }
@@ -5387,7 +5396,7 @@ bool X64HybridExecutor::IsWriteWatchRange(uint64_t addr, uint64_t size) const {
 
 void X64HybridExecutor::ResetWriteWatch(uint64_t addr, uint64_t size) {
     ww_dirty_.erase(ww_dirty_.lower_bound(addr & ~(kPageSize - 1)), ww_dirty_.lower_bound(addr + size));
-    DropWindows(); // the next write of each page must be recorded again
+    DropWindows(addr, addr + size); // the next write of each page must be recorded again
 }
 
 std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t size, size_t max_entries, bool reset) {
@@ -5398,7 +5407,7 @@ std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t s
     for (; it != last && out.size() < max_entries; ++it) out.push_back(*it);
     if (reset && !out.empty()) {
         ww_dirty_.erase(first, it);
-        DropWindows();
+        DropWindows(out.front(), out.back() + kPageSize);
     }
     return out;
 }

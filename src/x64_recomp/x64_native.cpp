@@ -109,6 +109,9 @@ struct X64HybridExecutor::NativeModules {
     // translated code looks it up inline (mx_slot, the same function). Behind it, kPageSlots single pages that no window may
     // cover (writable image pages), looked up only by the hook.
     static constexpr size_t kWindowSlots = 4096;
+    // Behind the pages, the window each slot held before: two MiB in use at once that share a slot (a game's globals and its
+    // arena) would push each other out at every access, and each time cost a lookup under the executor lock.
+    static constexpr size_t kWindowTable = 2 * kWindowSlots + kPageSlots;
     static X64Window Window(uint64_t base, uint64_t size, uint8_t* host) {
         return X64Window{base, size > 31 ? size - 31 : 0, reinterpret_cast<uint64_t>(host) - base, size};
     }
@@ -536,6 +539,7 @@ void X64HybridExecutor::NativeResume(X64Thread& t) {
     if (const uint64_t epoch = WindowEpoch(); t.native_window_epoch != epoch) {
         DropThreadWindows(t, epoch);
     }
+    t.windows_cut = false;
     s.icount = 0;
     // Exactly where RunLoop has work to do: the KUSER_SHARED_DATA refresh, the end of the quantum, the step
     // limit. Translated blocks check it before running, so every one of those happens at the same step as
@@ -782,7 +786,7 @@ bool X64HybridExecutor::RunInlineImport(X64Thread& t, uint64_t target, uint64_t 
 }
 
 void X64HybridExecutor::DropThreadWindows(X64Thread& t, uint64_t epoch) {
-    constexpr size_t n = NativeModules::kWindowSlots + NativeModules::kPageSlots;
+    constexpr size_t n = NativeModules::kWindowTable;
     if (!t.windows) {
         t.windows = std::make_unique<X64Window[]>(n);
         t.native->win = t.windows.get();
@@ -794,6 +798,45 @@ void X64HybridExecutor::DropThreadWindows(X64Thread& t, uint64_t epoch) {
     t.native_window_epoch = epoch;
 }
 
+void X64HybridExecutor::DropWindows(uint64_t first, uint64_t last) {
+    if (concurrent_) StopNative();
+    const auto over = [&](X64Window& w) {
+        if (!w.size || w.base >= last || w.base + w.size <= first) return false;
+        w = X64Window{};
+        return true;
+    };
+    constexpr size_t kSlots = NativeModules::kWindowSlots, kPages = NativeModules::kPageSlots;
+    const uint64_t mib = first & ~(kWindow - 1), page = first & ~(kPageSize - 1);
+    for (const auto& t : threads_) {
+        if (!t->windows || t->native_window_epoch != WindowEpoch()) continue; // it drops them all on its way back
+        X64Window* const win = t->windows.get();
+        bool cut = over(t->native->stk);
+        // A window lies in one MiB and in the slot of that MiB; a longer range than there are slots goes through them all.
+        if ((last - mib) / kWindow >= kSlots) {
+            for (size_t i = 0; i < kSlots; ++i) cut |= over(win[i]) | over(win[kSlots + kPages + i]);
+        } else {
+            for (uint64_t a = mib; a < last; a += kWindow) {
+                const size_t i = NativeModules::WindowSlot(a);
+                cut |= over(win[i]) | over(win[kSlots + kPages + i]);
+            }
+        }
+        if ((last - page) / kPageSize >= kPages) {
+            for (size_t i = 0; i < kPages; ++i) cut |= over(win[kSlots + i]);
+        } else {
+            for (uint64_t a = page; a < last; a += kPageSize) cut |= over(win[kSlots + ((a >> 12) & (kPages - 1))]);
+        }
+        if (cut) t->windows_cut = true;
+    }
+}
+
+void X64HybridExecutor::UnmapSegment(uint64_t base) {
+    uint64_t b = 0, size = 0;
+    uint8_t* host = nullptr;
+    if (!mem_.SegmentOf(base, b, size, host)) return;
+    DropWindows(b, b + size); // the memory behind them is about to go
+    mem_.Unmap(base, true);
+}
+
 uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size, bool write) {
     NativeModules& m = *native_;
     X64Thread& t = T();
@@ -802,6 +845,10 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     // The code that called keeps windows it already checked (X64Lifter's groups): if they are gone, it leaves.
     if (const uint64_t epoch = WindowEpoch(); t.native_window_epoch != epoch) {
         DropThreadWindows(t, epoch);
+        return nullptr;
+    }
+    if (t.windows_cut) {
+        t.windows_cut = false;
         return nullptr;
     }
     X64Window* const pages = s.win + m.kWindowSlots;
@@ -820,6 +867,11 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     };
     X64Window& page = pages[(va >> 12) & (m.kPageSlots - 1)];
     if (const uint64_t off = va - page.base; off < page.size && size <= page.size - off) return own_write() ? nullptr : reinterpret_cast<uint8_t*>(va + page.delta);
+    X64Window& second = pages[m.kPageSlots + NativeModules::WindowSlot(va)];
+    if (const uint64_t off = va - second.base; off < second.size && size <= second.size - off) {
+        std::swap(slot, second);
+        return reinterpret_cast<uint8_t*>(va + slot.delta);
+    }
     ++t.counts.window_walks;
     struct Unlock {
         X64HybridExecutor* ex;
@@ -906,7 +958,10 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
         }
     }
     if (own_write()) return nullptr;
-    if (cache) slot = m.Window(wb, we - wb, host + (wb - sb));
+    if (cache) {
+        if (slot.size) second = slot;
+        slot = m.Window(wb, we - wb, host + (wb - sb));
+    }
     return host + (va - sb);
 }
 
@@ -919,7 +974,7 @@ void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint
         for (uint64_t p = (std::max(first, m.base) - m.base) / kPageSize; p < (std::min(last, m.base + m.size) - m.base + kPageSize - 1) / kPageSize &&
                                                                          p < m.page_writable.size();
              ++p) {
-            if (w && !m.page_writable[static_cast<size_t>(p)]) DropWindows();
+            if (w && !m.page_writable[static_cast<size_t>(p)]) DropWindows(m.base + p * kPageSize, m.base + (p + 1) * kPageSize);
             m.SetPageWritable(static_cast<size_t>(p), w);
             if (!w) continue;
             for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
