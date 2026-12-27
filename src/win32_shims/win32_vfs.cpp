@@ -802,6 +802,10 @@ DWORD GetLastError() {
     return g_last_error;
 }
 
+static std::atomic<uint64_t> g_files_opened{0};
+void Win32Vfs::NoteFileOpened() { g_files_opened.fetch_add(1, std::memory_order_relaxed); }
+uint64_t Win32Vfs::FilesOpened() { return g_files_opened.load(std::memory_order_relaxed); }
+
 void SetLastError(DWORD error) {
     g_last_error = error;
 }
@@ -875,6 +879,7 @@ HANDLE CreateFileA(
         SetLastError(ERROR_SUCCESS);
     }
 
+    Win32Vfs::NoteFileOpened();
     auto* handle = new FileHandle;
     handle->fp = fp;
     handle->readable = want_read;

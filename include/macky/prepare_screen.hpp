@@ -29,6 +29,9 @@ struct ScreenParams {
     // hash is the decrypted one; recomp_args is replaced by --image-snapshot. "" = the exe's own bytes.
     std::string image_snapshot;
     std::function<void(const boot_screen::State&)> draw; // draws one frame of the boot screen
+    // The game's single bar: this screen is its stage `plan_stage`. Null = the bar shows only this build.
+    progress::Plan* plan = nullptr;
+    std::string plan_stage = "native";
 };
 
 struct ScreenOutcome {
@@ -37,6 +40,9 @@ struct ScreenOutcome {
     std::string summary;       // one line for the log
 };
 
+// Whether RunPrepareScreen will make the player wait: asked before the bar is laid out, so a launch that builds
+// nothing has no segment for it. Fast (the exe's SHA-256).
+bool PrepareWillWait(const ScreenParams& params);
 ScreenOutcome RunPrepareScreen(const ScreenParams& params);
 
 // "Pipelines n of N" in the window title while MetalBackend prepares pipelines inside CreateDevice (the device,

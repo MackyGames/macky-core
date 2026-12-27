@@ -19,7 +19,9 @@
 #include "macky/game_input.hpp"
 #include "macky/guion.hpp"
 #include "macky/boot_screen.hpp"
+#include "macky/loading_overlay.hpp"
 #include "macky/locale.hpp"
+#include "macky/win32_vfs.hpp"
 #include "macky/dxgi/dxgi_device.hpp"
 #include "macky/x64_game_host.hpp"
 
@@ -5646,10 +5648,51 @@ void TestAomRetoldPrologue() {
     cfg.steam_isolation_dir = profile.dir + "/steam_isolated";
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
+    // The splash the game shows after ours, so both are the same picture: its own list, one further on each launch as the
+    // game does, handed to it with its documented launch parameter (movies/splash/SplashOrder.xml).
+    std::string hero_image;
+    if (std::getenv("MACKY_X64_AOM_WINDOW")) {
+        const std::string splash = std::filesystem::path(path).parent_path().string() + "/game/movies/splash/";
+        std::vector<std::string> names;
+        std::ifstream order(splash + "SplashOrder.xml");
+        for (std::string line; std::getline(order, line);) {
+            const size_t a = line.find("<SplashItem>"), b = line.find("</SplashItem>");
+            if (a == std::string::npos || b == std::string::npos) continue;
+            const std::string name = line.substr(a + 12, b - a - 12);
+            if (std::filesystem::exists(splash + "static_startup_splash4k_" + name + ".png")) names.push_back(name);
+        }
+        if (!names.empty()) {
+            size_t turn = 0;
+            const char* sc = std::getenv("MACKY_X64_SHADER_CACHE");
+            const std::string turn_file = sc && *sc ? std::string(sc) + "/loading_splash" : std::string();
+            if (!turn_file.empty()) {
+                std::ifstream(turn_file) >> turn;
+                std::ofstream(turn_file) << turn + 1;
+            }
+            const std::string& name = names[turn % names.size()];
+            hero_image = splash + "static_startup_splash4k_" + name + ".png";
+            cfg.command_line = "\"" + cfg.module_path + "\" SplashScreenImagePath=" + name;
+        }
+    }
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
     // Diagnostics: MACKY_X64_AOM_D3D12=1 registers the headless DXGI/D3D12 bridge, to look past dxgi.dll!CreateDXGIFactory
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
     std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
+    // Loading screen of the windowed run (macky/loading_overlay.hpp): our window opens before the guest starts, with the
+    // stone wall over it, and becomes the game's window when it creates one. The game's sizes wait until the wall opens,
+    // so the window does not shrink to its first 853x480. MACKY_X64_AOM_LOADING=0 turns it off.
+    struct Loading {
+        std::unique_ptr<macky::progress::Plan> plan;
+        std::unique_ptr<macky::boot_screen::LoadingOverlay> overlay;
+        SDL_Window* window = nullptr; // until the game's first window takes it
+        uint64_t hwnd = 0;            // the game's window under the wall
+        int want_w = 0, want_h = 0;   // points: the size the game asked for meanwhile
+        std::atomic<bool> first_present{false};
+        std::atomic<bool> preparing{false};
+        bool revealed = false, first_time = false;
+        double t0 = 0;
+        bool Covers(uint64_t h) const { return overlay && !revealed && h == hwnd; }
+    } loading;
     struct SdlWindowHost {
         // scale: the panel's pixels per point. The guest sizes its windows in screen pixels (what the DXGI outputs and
         // GetSystemMetrics report); the SDL window takes points (macky/x64_game_host.hpp).
@@ -5714,13 +5757,14 @@ void TestAomRetoldPrologue() {
                 auto win = macky::X64WindowingOf(ex);
                 if (win) {
                     macky::win32wnd::HostWindowHooks hooks;
-                    hooks.create = [&sdl_host](const macky::win32wnd::HostWindowDesc& d) -> void* {
+                    hooks.create = [&sdl_host, &loading](const macky::win32wnd::HostWindowDesc& d) -> void* {
                         void* layer = nullptr;
                         sdl_host.RunOnMain([&]() {
                             const int w = d.client_width > 0 ? d.client_width : (d.width > 0 ? d.width : 1280);
                             const int h = d.client_height > 0 ? d.client_height : (d.height > 0 ? d.height : 720);
                             const char* title = d.title_utf8.empty() ? "Age of Mythology: Retold" : d.title_utf8.c_str();
-                            SDL_Window* sw = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
+                            SDL_Window* const ours = std::exchange(loading.window, nullptr);
+                            SDL_Window* sw = ours ? ours : SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                                                               SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
                             if (sw) {
                                 SDL_MetalView mv = SDL_Metal_CreateView(sw);
@@ -5731,8 +5775,14 @@ void TestAomRetoldPrologue() {
                                 SDL_GetWindowSize(sw, &pw, &ph);
                                 SDL_Metal_GetDrawableSize(sw, &dw, &dh);
                                 const float scale = (pw > 0 && dw > 0) ? static_cast<float>(dw) / static_cast<float>(pw) : 1.0f;
-                                SDL_SetWindowSize(sw, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale));
-                                SDL_SetWindowPosition(sw, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                                if (ours) {
+                                    loading.hwnd = d.hwnd;
+                                    loading.want_w = macky::game::PixelsToPoints(w, scale);
+                                    loading.want_h = macky::game::PixelsToPoints(h, scale);
+                                } else {
+                                    SDL_SetWindowSize(sw, macky::game::PixelsToPoints(w, scale), macky::game::PixelsToPoints(h, scale));
+                                    SDL_SetWindowPosition(sw, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                                }
                                 SDL_GetWindowSize(sw, &pw, &ph);
                                 sdl_host.windows[d.hwnd] = {sw, mv, layer, scale, pw, ph};
                                 std::fprintf(stderr, "[x64 window] created SDL2 Metal window %dx%d px = %dx%d pt (x%.2f) '%s' (hwnd=0x%llx, layer=%p)\n",
@@ -5743,13 +5793,18 @@ void TestAomRetoldPrologue() {
                         });
                         return layer;
                     };
-                    hooks.move = [&sdl_host](uint64_t hwnd, int32_t, int32_t, int32_t w, int32_t h, int32_t cw, int32_t ch) {
+                    hooks.move = [&sdl_host, &loading](uint64_t hwnd, int32_t, int32_t, int32_t w, int32_t h, int32_t cw, int32_t ch) {
                         sdl_host.RunOnMain([&]() {
                             auto it = sdl_host.windows.find(hwnd);
                             if (it != sdl_host.windows.end() && it->second.win) {
                                 const int pxw = cw > 0 ? cw : w, pxh = ch > 0 ? ch : h;
                                 const int ptw = macky::game::PixelsToPoints(pxw, it->second.scale);
                                 const int pth = macky::game::PixelsToPoints(pxh, it->second.scale);
+                                if (loading.Covers(hwnd)) {
+                                    loading.want_w = ptw;
+                                    loading.want_h = pth;
+                                    return;
+                                }
                                 SDL_SetWindowSize(it->second.win, ptw, pth);
                                 int aw = 0, ah = 0;
                                 SDL_GetWindowSize(it->second.win, &aw, &ah);
@@ -5760,12 +5815,12 @@ void TestAomRetoldPrologue() {
                             }
                         });
                     };
-                    hooks.show = [&sdl_host](uint64_t hwnd, bool visible) {
+                    hooks.show = [&sdl_host, &loading](uint64_t hwnd, bool visible) {
                         sdl_host.RunOnMain([&]() {
                             auto it = sdl_host.windows.find(hwnd);
                             if (it != sdl_host.windows.end() && it->second.win) {
                                 if (visible) SDL_ShowWindow(it->second.win);
-                                else SDL_HideWindow(it->second.win);
+                                else if (!loading.Covers(hwnd)) SDL_HideWindow(it->second.win);
                             }
                         });
                     };
@@ -5776,10 +5831,11 @@ void TestAomRetoldPrologue() {
                                 SDL_SetWindowTitle(it->second.win, title.c_str());
                         });
                     };
-                    hooks.destroy = [&sdl_host](uint64_t hwnd) {
+                    hooks.destroy = [&sdl_host, &loading](uint64_t hwnd) {
                         sdl_host.RunOnMain([&]() {
                             auto it = sdl_host.windows.find(hwnd);
                             if (it != sdl_host.windows.end()) {
+                                if (hwnd == loading.hwnd) loading.overlay.reset();
                                 if (it->second.view) SDL_Metal_DestroyView(it->second.view);
                                 if (it->second.win) SDL_DestroyWindow(it->second.win);
                                 sdl_host.windows.erase(it);
@@ -5793,6 +5849,14 @@ void TestAomRetoldPrologue() {
                 std::fprintf(stderr, "[x64 window] SDL_Init failed: %s (falling back to headless)\n", SDL_GetError());
             }
         }
+        d3d12_cfg.on_first_present = [&loading] { loading.first_present.store(true); };
+        d3d12_cfg.on_prepare = [&loading](uint32_t done, uint32_t total) {
+            if (!loading.plan) return;
+            loading.preparing.store(done < total);
+            loading.plan->Begin("graphics");
+            loading.plan->Count(done, total);
+            if (done >= total) loading.plan->Begin("first_picture");
+        };
         d3d12_bridge = macky::RegisterX64D3d12Bridge(ex, d3d12_cfg);
     } else {
         // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
@@ -5916,6 +5980,74 @@ void TestAomRetoldPrologue() {
         close_options.log_tag = "[x64 close]";
         close_options.flush = [] {}; // the profile is written as the game writes it
         macky::CloseFlow close_flow(std::move(close_options));
+        const char* no_loading = std::getenv("MACKY_X64_AOM_LOADING");
+        if (!(no_loading && *no_loading == '0')) {
+            const std::string cache = services.shader_cache_dir;
+            // A launch that builds every pipeline has nothing in common with one that finds them: each kind keeps its times.
+            loading.first_time = cache.empty() || !std::filesystem::exists(cache + "/pso_archive_d3d12");
+            loading.plan = std::make_unique<macky::progress::Plan>(
+                std::vector<macky::progress::StageDef>{{"start", 5.7}, {"graphics", loading.first_time ? 60.0 : 0.35}, {"first_picture", 12.7}},
+                cache.empty() ? std::string() : cache + (loading.first_time ? "/loading_first.tsv" : "/loading.tsv"));
+            // The size the game asks for in the end: the panel's pixels.
+            SDL_Rect area{0, 0, 1280, 800};
+            SDL_GetDisplayBounds(0, &area);
+            float dpi_scale = 2.0f;
+            for (const auto& o : macky::dxgi::EnumerateOutputs()) {
+                const CGRect b = CGDisplayBounds(o.display_id);
+                if (o.synthetic || static_cast<int>(b.origin.x) != area.x || static_cast<int>(b.origin.y) != area.y) continue;
+                if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(o.display_id)) {
+                    dpi_scale = static_cast<float>(CGDisplayModeGetPixelWidth(mode)) / static_cast<float>(std::max<size_t>(1, CGDisplayModeGetWidth(mode)));
+                    CGDisplayModeRelease(mode);
+                }
+                area.w = macky::game::PixelsToPoints(static_cast<int>(o.width), dpi_scale);
+                area.h = macky::game::PixelsToPoints(static_cast<int>(o.height), dpi_scale);
+            }
+            loading.window = SDL_CreateWindow("Age of Mythology: Retold", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, area.w, area.h,
+                                              SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+            std::string error = "no window";
+            if (loading.window)
+                loading.overlay = macky::boot_screen::LoadingOverlay::Create(
+                    loading.window, hero_image, loading.plan.get(),
+                    [&loading](const macky::progress::Snapshot& snap, macky::boot_screen::State& state) {
+                        const auto* v = snap.active >= 0 ? &snap.stages[static_cast<size_t>(snap.active)] : nullptr;
+                        state.detail = loading.first_time ? macky::L("macky.loading.first_time") : std::string();
+                        state.status = macky::L(!v || v->id == "start" ? "macky.loading.starting" : v->id == "graphics" ? "macky.loading.graphics" : "macky.loading.first_picture");
+                        if (v && v->id == "graphics" && v->counted) state.detail = macky::L("macky.loading.graphics_n", {v->done, v->total});
+                    },
+                    &error);
+            if (!loading.overlay) {
+                std::fprintf(stderr, "[loading] %s\n", error.c_str());
+                if (loading.window) SDL_DestroyWindow(std::exchange(loading.window, nullptr));
+            }
+            loading.t0 = SDL_GetTicks() / 1000.0;
+            loading.plan->Begin("start");
+        }
+        auto tick_loading = [&] {
+            if (!loading.overlay) return;
+            const auto snap = loading.plan->Take();
+            const std::string stage = snap.active >= 0 ? snap.stages[static_cast<size_t>(snap.active)].id : "";
+            if (stage == "start" && stats.initterm_total) loading.plan->Count(stats.initterm_done, stats.initterm_total);
+            if (stage == "first_picture") loading.plan->CountLikeLastRun(macky::Win32Vfs::FilesOpened());
+            if (loading.first_present.load() && !loading.revealed) {
+                loading.plan->Finish();
+                loading.revealed = true;
+                if (auto it = sdl_host.windows.find(loading.hwnd); it != sdl_host.windows.end() && it->second.win && loading.want_w > 0) {
+                    int w = 0, h = 0;
+                    SDL_GetWindowSize(it->second.win, &w, &h);
+                    if (w != loading.want_w || h != loading.want_h) {
+                        SDL_SetWindowSize(it->second.win, loading.want_w, loading.want_h);
+                        SDL_GetWindowSize(it->second.win, &it->second.pt_w, &it->second.pt_h);
+                        std::fprintf(stderr, "[loading] window %dx%d pt -> %dx%d pt\n", w, h, it->second.pt_w, it->second.pt_h);
+                    }
+                }
+                loading.overlay->Reveal();
+                std::fprintf(stderr, "[loading] first picture %.1f s after the window:", SDL_GetTicks() / 1000.0 - loading.t0);
+                for (const auto& v : loading.plan->Take().stages) std::fprintf(stderr, " %s %.2f s (%llu/%llu)", v.id.c_str(), v.elapsed_s, (unsigned long long)v.done, (unsigned long long)v.total);
+                std::fprintf(stderr, "; %llu files\n", (unsigned long long)macky::Win32Vfs::FilesOpened());
+            }
+            loading.overlay->Tick();
+            if (loading.overlay->Gone()) loading.overlay.reset();
+        };
         guest_started.store(true);
         std::atomic<bool> guest_done{false};
         std::thread guest_thread([&]() {
@@ -5977,6 +6109,7 @@ void TestAomRetoldPrologue() {
                 }
                 host_input.OnEvent(ev, guest, map);
             }
+            tick_loading();
             if (guion) guion->Tick();
             // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
             // done) is served at once instead of after the rest of the sleep.
@@ -5987,6 +6120,8 @@ void TestAomRetoldPrologue() {
         close_flow.CloseDialog();
         sdl_host.Drain();
         guest_thread.join();
+        loading.overlay.reset();
+        if (loading.window) SDL_DestroyWindow(loading.window);
         guest_started.store(false);
         sdl_host.Cleanup();
     } else {

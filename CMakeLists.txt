@@ -505,8 +505,14 @@ target_sources(macky_core PRIVATE
     src/formats/bar.cpp
     src/formats/dxbc.cpp
     src/boot_screen/boot_screen.mm
+    src/boot_screen/stone_screen.mm
+    src/boot_screen/loading_overlay.mm
+    src/boot_screen/stone_fracture.cpp
+    src/boot_screen/preview_window.mm
+    src/progress/progress_plan.cpp
 )
-set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/boot_screen/boot_screen.mm src/boot_screen/loading_overlay.mm src/boot_screen/stone_screen.mm src/boot_screen/preview_window.mm
+    PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" "-framework IOKit" icucore)
 
 if(MACKY_BUILD_TOOLS)
@@ -521,6 +527,9 @@ if(MACKY_BUILD_TOOLS)
     # Audio probe: one beep per channel of a 5.1 (FL FR C LFE Ls Rs) to hear the spatial output.
     add_executable(macky_audio_probe tools/audio_probe.cpp)
     target_link_libraries(macky_audio_probe PRIVATE macky_core)
+    # Loading screen of Age of Mythology with controls (progress, stages, Reduce Motion) and its PNG captures.
+    add_executable(macky_aom_loading_preview tools/aom_loading_preview.cpp)
+    target_link_libraries(macky_aom_loading_preview PRIVATE macky_core)
     # Fullscreen probe: a window like a game's, native fullscreen, and whether macOS shows it
     # Direct or Composited (docs/modo-juego.md). Takes over the screen for a few seconds: manual only.
     add_executable(macky_display_probe tools/display_probe.mm)
@@ -1449,7 +1458,7 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME prepare COMMAND test_prepare)
 
     # Formats: DBPF, BAR/DXBC/hlslc and boot screen (synthetic data only).
-    foreach(_fmt_test dbpf formats_bar_dxbc boot_screen)
+    foreach(_fmt_test dbpf formats_bar_dxbc boot_screen progress_plan stone_fracture)
         add_executable(test_${_fmt_test} tests/test_${_fmt_test}.cpp)
         target_link_libraries(test_${_fmt_test} PRIVATE macky_core)
         target_compile_options(test_${_fmt_test} PRIVATE -UNDEBUG)

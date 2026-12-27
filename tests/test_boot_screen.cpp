@@ -2,6 +2,7 @@
 #include "macky/boot_screen.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -106,6 +107,33 @@ void TestEdgeCases() {
     Draw(no_title, State{});                                     // empty texts
 }
 
+// One bar split into stages: each stage moves it, a stage without a count shows life, and a hint is one more line.
+void TestStages() {
+    const Style s = MakeStyle();
+    State st{"Preparing", "", 0.3f, 0.0f};
+    const Frame plain = Draw(s, st);
+    st.stages.resize(2);
+    st.stages[0].end = st.stages[1].start = 0.5f;
+    st.stages[1].end = 1.0f;
+    st.stages[0].state = macky::progress::StageState::Active;
+    st.stages[0].counted = true;
+    st.stages[0].fill = 0.6f;
+    const Frame counted = Draw(s, st);
+    assert(Diff(plain, counted) > 0);
+    st.stages[0].counted = false;
+    st.reduce_motion = true;
+    const Frame calm0 = Draw(s, st);
+    st.time_s = 2.0;
+    const Frame calm2 = Draw(s, st);
+    assert(Diff(calm0, calm2) > 0); // still alive with Reduce Motion
+    for (double t = 0; t < 8; t += 0.1) {
+        const float f = CalmFade(t);
+        assert(f >= 0.2499f && f <= 0.5501f && std::fabs(CalmFade(t + 1.0 / 30) - f) < 0.02f); // no flashes
+    }
+    st.hint = "Press Space";
+    assert(Diff(calm2, Draw(s, st)) > 0);
+}
+
 void TestSameInputSameOutputAcrossScales() {
     const Style s = MakeStyle();
     const State st{"a", "b", 0.4f, 0.5f};
@@ -154,6 +182,7 @@ int main() {
     TestPaletteIsUsed();
     TestEdgeCases();
     TestSameInputSameOutputAcrossScales();
+    TestStages();
     TestFullRenderHook();
     std::cout << "[test_boot_screen] All boot screen tests passed.\n";
     return 0;

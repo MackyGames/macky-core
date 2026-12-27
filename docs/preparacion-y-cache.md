@@ -90,6 +90,26 @@ The preparation step (`PrepareD3D12Pipelines`) counts separately what it skipped
 
 **Measuring.** `macky_prep_bench [--rounds N]` (in `tools/`) builds a list of 34 PSOs (32 render and 2 compute) from the test fixtures and measures `PrepareD3D12Pipelines` cold and warm, the way the bridge runs it.
 
+## One bar for the whole start (`macky::progress`)
+
+`include/macky/progress_plan.hpp`, test `ctest -R progress_plan`. A game shows **one** bar split into the stages of its launch, and supplies only its look.
+
+- **Length = real cost.** Each segment is as long as the median of that stage's last 5 runs on this Mac (a TSV next to the caches). The first run uses the game's defaults, which are measured, never guessed. Lengths are fixed when the plan is created: nothing moves under the player's eyes.
+- **One history per kind of launch.** A launch that compiles everything and one that finds it done have nothing in common: each keeps its own file (`loading.tsv`, `loading_first.tsv`, `loading_build.tsv`…).
+- **Honest numbers.** `Count(done, total)` when there is a real count. `CountLikeLastRun(done)` when the work announces no total (files the guest opens while it starts, `Win32Vfs::FilesOpened()`): the total is what the same stage reached before, and the segment stops at 97 % until the stage really ends. No history and no count: the segment shows activity, never an invented percentage.
+- **Never backwards, 100 % only after `Finish()`**, no remaining time until there is evidence. `Cancel()` keeps what is finished; `Fail()` closes the segment and the game goes on.
+- **VoiceOver:** `DescribeLoading(window, state)` (`loading_overlay.hpp`) exposes the drawn screen as a progress indicator and reads out a stage when it changes, not every percentage.
+- **Reduce Motion** (`ReduceMotionEnabled()`, `MACKY_REDUCE_MOTION=0|1` for tests): no travelling light and no falling pieces; a slow fade shows that a stage without a count is alive.
+
+Two looks use it today:
+
+| Game | Look | Stages |
+|---|---|---|
+| The Sims 2 | `Style::render` on the CPU over the host's D3D9 device (`sims2-mac`, `src/boot_screen_original.mm`), with the art of the player's own copy | `shaders`, `native` (only when a module is built), `engine` |
+| Age of Mythology: Retold | `LoadingOverlay`: a stone wall drawn with Metal over the game's window; it cracks with the progress and opens on the game's first `Present` | `start` (C++ initializers), `graphics` (pipelines), `first_picture` (files) |
+
+`LoadingOverlay` rules: our window opens before the guest starts and becomes the game's first window; sizes the game asks for meanwhile wait until the wall opens (AoMRT starts at 853x480 and grows); `FindWindowMetalLayer` never returns the overlay's layer. Previews without a game: `macky_aom_loading_preview <game folder>` and `sims2_loading_preview <game folder>` (`--png <dir>` for captures; they contain the player's art, so they stay out of git).
+
 ## Files on disk
 
 Everything lives outside the `.app`, in the game's cache folder.

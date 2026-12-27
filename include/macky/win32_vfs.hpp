@@ -20,6 +20,11 @@ public:
      */
     void SetGameRoot(const std::string& posix_path);
 
+    /// Files the guest has opened so far (CreateFileA; the x64 file shims report theirs with NoteFileOpened): how far a game that announces nothing has got while
+    /// it starts (progress::Plan::CountLikeLastRun). Any thread.
+    static uint64_t FilesOpened();
+    static void NoteFileOpened();
+
     /**
      * Sets the POSIX root directory for user saves/documents (e.g. ~/Documents/Games/<Game>)
      * and ensures the directory exists locally (triggering iCloud download/pinning if available).

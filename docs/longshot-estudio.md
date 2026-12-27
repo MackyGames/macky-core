@@ -106,6 +106,7 @@ Notes:
 - Module builds took up to 29 min and 1.62 GB for an early snapshot module on an M4 Pro (`ours: docs/x64-aot.md:91`); time today must be measured. A3 to A5 is a one-time flow and needs "you can keep using your Mac", keep-awake and resume (our build already reuses unchanged chunks, `macky_recomp.cpp:170-178`).
 - A3 (run once, capture, build, restart) is a product decision: that first run is interpreted and slow. It needs an owner before the screen is designed.
 - Fidelity: these screens are ours and end before the game draws; the game's own splash and loading stay as they are.
+- **Applied (2026-12-26):** A6 to A9 for Age of Mythology: Retold, in its test host, and the whole start of The Sims 2, on one bar (`macky::progress`, [preparacion-y-cache.md](preparacion-y-cache.md#one-bar-for-the-whole-start-mackyprogress)). A3 to A5 (building the x64 module on the player's Mac) and E1 to E3 are still pending.
 
 ## 5. Technical notes
 
