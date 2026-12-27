@@ -6044,7 +6044,8 @@ void TestAomRetoldPrologue() {
                 area.h = macky::game::PixelsToPoints(static_cast<int>(o.height), dpi_scale);
             }
             loading.window = SDL_CreateWindow("Age of Mythology: Retold", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, area.w, area.h,
-                                              SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                                              SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN);
+            if (loading.window) macky::HideUntilTakeOver(loading.window);
             std::string error = "no window";
             if (loading.window)
                 loading.overlay = macky::boot_screen::LoadingOverlay::Create(
@@ -6065,6 +6066,7 @@ void TestAomRetoldPrologue() {
             loading.t0 = SDL_GetTicks() / 1000.0;
             loading.plan->Begin("start");
         }
+        int loading_ticks = 0;
         auto tick_loading = [&] {
             if (!loading.overlay) return;
             const auto snap = loading.plan->Take();
@@ -6153,6 +6155,8 @@ void TestAomRetoldPrologue() {
                 host_input.OnEvent(ev, guest, map);
             }
             tick_loading();
+            // The launcher's wall becomes this one: its window is taken once the wall is drawn.
+            if (loading.overlay && loading.window && ++loading_ticks == 3) macky::TakeOverLauncherWindow(loading.window);
             if (guion) guion->Tick();
             // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
             // done) is served at once instead of after the rest of the sleep.
@@ -6166,6 +6170,8 @@ void TestAomRetoldPrologue() {
         loading.overlay.reset();
         if (loading.window) SDL_DestroyWindow(loading.window);
         guest_started.store(false);
+        for (auto& [h, e] : sdl_host.windows)
+            if (e.win && (SDL_GetWindowFlags(e.win) & SDL_WINDOW_SHOWN)) { macky::ReturnToLauncherWindow(e.win); break; }
         sdl_host.Cleanup();
     } else {
         r = ex.RunFromEntry(step_budget);

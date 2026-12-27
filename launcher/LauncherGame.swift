@@ -23,6 +23,7 @@ import SwiftUI
 
     let game: GameLauncher
     let run: PrepareRun
+    let update: AppUpdate
     private let helper: URL
     var section = LauncherSection.home
     fileprivate(set) var stage = Stage.home
@@ -35,11 +36,13 @@ import SwiftUI
     private(set) var state = ""
     private(set) var art: [String: NSImage] = [:]
     @ObservationIgnored private var process: Process?
+    @ObservationIgnored fileprivate var window: GameWindow?
 
     init(_ game: GameLauncher) {
         self.game = game
         helper = Bundle.main.bundleURL.appending(path: "Contents/Helpers/\(game.helper)")
         run = PrepareRun(helper: helper)
+        update = AppUpdate(helper: helper)
         run.say = { [weak self] run in
             guard let self else { return }
             AccessibilityNotification.Announcement(run.failure(self.text) ?? run.explanation(self.text)).post()
@@ -90,6 +93,14 @@ import SwiftUI
         await loadTexts()
         Task { await loadArt() }
         await run.look()
+        Task { await update.look() }
+    }
+    /// Without a window: what a new version has to manage before it takes the place of this one.
+    func opens() async -> Bool {
+        await ask(["settings"], read)
+        await loadTexts()
+        await run.look()
+        return !texts.isEmpty && !state.isEmpty && !run.names.isEmpty
     }
     func setLanguage(_ code: String) {
         languageChoice = code
@@ -119,11 +130,12 @@ import SwiftUI
         FileManager.default.createFile(atPath: game.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let output = (try? FileHandle(forWritingTo: game.log)) ?? .nullDevice
         now.standardOutput = output; now.standardError = output
+        now.environment = ProcessInfo.processInfo.environment.merging(window?.environment ?? [:]) { $1 }
         now.terminationHandler = { _ in Task { @MainActor [self] in await self.ended() } }
         do { try now.run() } catch { stage = .failed; return }
         process = now
         stage = .playing; section = .home
-        NSApp.windows.forEach { $0.orderOut(nil) }
+        window?.follow(now)  // the helper becomes the game, so it keeps this process
         NSApp.setActivationPolicy(.accessory)  // one icon in the Dock: the game's
     }
     private func ended() async {
@@ -136,6 +148,7 @@ import SwiftUI
             let said = start.split(separator: 0x0A).prefix(3).compactMap { HelperLine(Data($0)) }.first { $0.text("step") == "play" }?.text("error")
             stage = said == "store_closed" ? .storeClosed : said == "not_ready" ? .home : .crashed
         }
+        window?.stop()
         NSApp.setActivationPolicy(.regular)
         NSApp.windows.first { $0.contentView is NSHostingView<GameRoot> }?.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -155,24 +168,6 @@ import SwiftUI
     }
 }
 
-/// A row of a card: what it is, a line about it, and its control.
-struct PanelRow<Control: View>: View {
-    let skin: LauncherSkin
-    let title: String, detail: String
-    @ViewBuilder var control: () -> Control
-    var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(skin.heading(13))
-                Text(detail).font(skin.text(12)).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            control()
-        }
-        .padding(.vertical, 8)
-    }
-}
-
 struct GameRoot: View {
     @Bindable var model: GameModel
     private var skin: LauncherSkin { model.skin }
@@ -181,6 +176,7 @@ struct GameRoot: View {
     private var button: (label: String, action: MainAction, perform: () -> Void) {
         if let step = model.run.button(model.text) { return (step.label, step.action, step.perform) }
         if model.stage == .storeClosed { return (t("open_steam"), .openStore, { PrepareRun.openSteam(); model.stage = .home }) }
+        if model.update.isWorking { return (t("updating"), .working(model.update.fraction), {}) }  // not over a game that is open
         return (t("play"), .play, { model.play() })
     }
 
@@ -211,6 +207,9 @@ struct GameRoot: View {
         } else {
             PanelPage(skin: skin, title: model.game.title, subtitle: subtitle) {
                 model.game.picture(model.art, skin)
+                if model.update.version != nil {
+                    PanelCard(skin: skin) { UpdateRow(skin: skin, update: model.update, text: model.text, blocked: model.stage == .playing) }
+                }
                 if model.stage == .crashed || model.stage == .failed {
                     HStack { Spacer(); Button(t("open_log")) { model.openLog() } }
                 }
@@ -250,6 +249,10 @@ struct GameRoot: View {
                     PanelPicker(skin: skin, label: t("language"), options: [("", t("follow_system", model.systemLanguage))] + model.languages, setsFirstApart: true,
                                 selection: Binding(get: { model.languageChoice }, set: { model.setLanguage($0) }))
                 }
+                if model.update.version != nil {
+                    PanelDivider(skin: skin)
+                    UpdateRow(skin: skin, update: model.update, text: model.text, blocked: model.run.isWorking || model.stage == .playing)
+                }
                 PanelDivider(skin: skin)
                 PanelRow(skin: skin, title: t("log_row"), detail: t("log_detail")) {
                     Button(t("open_log")) { model.openLog() }.disabled(!model.hasLog)
@@ -264,6 +267,7 @@ struct GameRoot: View {
     init(_ model: GameModel) { self.model = model }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let window = makeWindow(model)
+        model.window = GameWindow(over: window)
         Task {
             await model.open()
             window.makeKeyAndOrderFront(nil)
@@ -273,7 +277,7 @@ struct GameRoot: View {
     /// Closing the window quits, but not while the game it started is open.
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { model.stage != .playing }
     /// What is being prepared keeps what it finished, and the next time goes on from there.
-    func applicationWillTerminate(_ notification: Notification) { model.run.pause() }
+    func applicationWillTerminate(_ notification: Notification) { model.run.pause(); model.update.pause() }
 }
 
 @MainActor private func makeWindow(_ model: GameModel) -> NSWindow {
@@ -298,6 +302,11 @@ extension GameLauncher {
         if let i = arguments.firstIndex(of: "--shots"), i + 1 < arguments.count {
             app.setActivationPolicy(.prohibited)
             Task { await shots(model, to: arguments[i + 1]); exit(0) }
+            app.run()
+        }
+        if arguments.contains("--opens") {
+            app.setActivationPolicy(.prohibited)
+            Task { let ok = await model.opens(); _ = makeWindow(model); exit(ok ? 0 : 1) }
             app.run()
         }
         let delegate = LauncherDelegate(model)
@@ -328,6 +337,8 @@ extension GameLauncher {
         }
         for section in [LauncherSection.copy, .settings] { model.section = section; await shot(section.rawValue) }
         model.section = .home
+        for (name, phase) in AppUpdate.examples { model.update.show(phase); await shot("home-update-\(name)") }
+        model.update.show(nil)
         for stage in [GameModel.Stage.storeClosed, .crashed] { model.stage = stage; await shot("home-\(stage)") }
     }
 }

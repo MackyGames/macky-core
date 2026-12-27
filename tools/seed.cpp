@@ -7,6 +7,7 @@
 // The key file: --key, else $MACKY_SEED_KEY_FILE, else ~/Library/Application Support/MackyGames/keys/semilla.key.
 // It lives OUTSIDE every repo (mode 0600) and is never committed.
 #include "macky/ed25519.hpp"
+#include "macky/app_update.hpp"
 #include "macky/seed_update.hpp"
 
 #include <fcntl.h>
@@ -47,7 +48,7 @@ static bool LoadSeed(const std::string& path, ed25519::Seed* seed, std::string* 
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "usage: macky_seed keygen|public-key|publish ... (see the header of tools/seed.cpp)\n"; return 2; }
+    if (argc < 2) { std::cerr << "usage: macky_seed keygen|public-key|publish|app ... (see the header of tools/seed.cpp)\n"; return 2; }
     std::string cmd = argv[1];
     if (cmd == "clave-publica") cmd = "public-key";  // old Spanish names, hidden aliases
     if (cmd == "publicar") cmd = "publish";
@@ -110,6 +111,17 @@ int main(int argc, char** argv) {
             std::cout << name << " (" << data.size() << " bytes)\n";
         }
         std::cout << "version " << version << " ready in " << out << "\n";
+        return 0;
+    }
+    if (cmd == "app") {
+        const std::string app = argc > 2 ? argv[2] : "", out = opt("--out"), key = opt("--key", DefaultKeyFile());
+        ed25519::Seed seed;
+        std::string hex;
+        if (app.empty() || out.empty()) { std::cerr << "usage: macky_seed app <Name.app> --out <folder> [--key <file>]\n"; return 2; }
+        if (!LoadSeed(key, &seed, &hex)) { std::cerr << "could not read a valid key in " << key << "\n"; return 1; }
+        const std::string error = macky::update::Pack(app, hex, out);
+        if (!error.empty()) { std::cerr << "error: " << error << "\n"; return 1; }
+        std::cout << "update.json, its signature and the .zip are in " << out << "\n";
         return 0;
     }
     std::cerr << "unknown command: " << cmd << "\n";

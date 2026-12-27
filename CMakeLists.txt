@@ -219,6 +219,7 @@ add_library(macky_core STATIC
     src/install/step_list.cpp
     src/install/copy_check.cpp
     src/install/launcher_helper.cpp
+    src/install/app_update.mm
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -1497,6 +1498,21 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_launcher_helper PRIVATE macky_core)
     target_compile_options(test_launcher_helper PRIVATE -UNDEBUG)
     add_test(NAME launcher_helper COMMAND test_launcher_helper)
+    # The wizard's logic (launcher/LauncherPrepare.swift) against a pretend helper.
+    find_program(MACKY_SWIFTC swiftc)
+    if(MACKY_SWIFTC)
+        file(GLOB MACKY_LAUNCHER_SWIFT CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/*.swift")
+        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard"
+            COMMAND ${MACKY_SWIFTC} -swift-version 6 -parse-as-library -target arm64-apple-macosx26.0 ${MACKY_LAUNCHER_SWIFT}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher/test_prepare.swift" -o "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard"
+            DEPENDS ${MACKY_LAUNCHER_SWIFT} "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher/test_prepare.swift" VERBATIM)
+        add_custom_target(build_test_launcher_wizard ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard")
+        add_test(NAME launcher_wizard COMMAND "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard")
+    endif()
+    add_executable(test_app_update tests/test_app_update.cpp)
+    target_link_libraries(test_app_update PRIVATE macky_core)
+    target_compile_options(test_app_update PRIVATE -UNDEBUG)
+    add_test(NAME app_update COMMAND test_app_update)
 
     add_executable(test_prepare tests/test_prepare.cpp)
     target_link_libraries(test_prepare PRIVATE macky_core)
