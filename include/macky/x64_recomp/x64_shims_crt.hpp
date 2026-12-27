@@ -4,6 +4,7 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <functional>
 #include <string>
@@ -54,6 +55,11 @@ struct X64CrtShimConfig {
     // app_dir and command_line_args are always filled from the guest's install folder and command line.
     std::optional<steam_bridge::Config> steam_config;
     std::string steam_isolation_dir; // tests: SteamApiOptions::isolation_dir (empty: the real account, product behavior)
+    // Programs the guest may start with CreateProcess, by lower-case file name ("testwebclient.exe"), and the host program that
+    // answers for each: it gets the same arguments and standard streams. Any other is ERROR_FILE_NOT_FOUND.
+    std::map<std::string, std::string> child_programs;
+    // CredWrite / CredRead / CredEnumerate: file that keeps them between runs (0600, folder created 0700). Empty: memory only.
+    std::string credentials_path;
     X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
 };
 

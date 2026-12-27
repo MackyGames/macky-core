@@ -54,6 +54,7 @@
 #include <map>
 #include <iterator>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -5647,6 +5648,18 @@ void TestAomRetoldPrologue() {
     cfg.steam_isolation_dir = profile.dir + "/steam_isolated";
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
+    // The player's app only: "TestWebClient.exe=/host/program;..." answers the game's sign-in window, and the session it gets is
+    // kept in MACKY_X64_CREDENTIALS. Test runs set neither, so they stay signed out, also on a copied profile.
+    if (const char* list = std::getenv("MACKY_X64_CHILD_PROGRAMS")) {
+        std::stringstream ss(list);
+        for (std::string item; std::getline(ss, item, ';');)
+            if (const size_t eq = item.find('='); eq != std::string::npos) {
+                std::string name = item.substr(0, eq);
+                for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                cfg.child_programs[name] = item.substr(eq + 1);
+            }
+    }
+    if (const char* c = std::getenv("MACKY_X64_CREDENTIALS")) cfg.credentials_path = c;
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
     // Diagnostics: MACKY_X64_AOM_D3D12=1 registers the headless DXGI/D3D12 bridge, to look past dxgi.dll!CreateDXGIFactory
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.

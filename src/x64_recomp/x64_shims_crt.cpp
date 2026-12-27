@@ -51,6 +51,7 @@
 #include "x64_guest_locks.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <cctype>
 #include <cerrno>
@@ -65,6 +66,7 @@
 #include <unordered_set>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -143,10 +145,11 @@ struct State {
     // to the same file object, closed with the last one.
     struct HostFile {
         int fd = -1;
+        std::shared_ptr<X64PipeState> pipe; // an end of a CreatePipe
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token, Directory, PowerRequest, FileFind } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token, Directory, PowerRequest, FileFind, ChildProcess } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -165,6 +168,7 @@ struct State {
         uint64_t section_file_size = 0;
         // File object (NtCreateFile / NtOpenFile).
         std::shared_ptr<HostFile> file;
+        std::shared_ptr<X64ChildProcess> child; // ChildProcess: both handles of PROCESS_INFORMATION, signaled once it ended
         bool file_busy = false;            // a ReadFile is at the disk, maybe without the token
         GuestFileLookup file_info;         // what was opened (host path, stat at open time)
         uint32_t file_access = 0;          // granted ACCESS_MASK (generic rights mapped)
@@ -259,6 +263,8 @@ struct State {
     // Per-handle flags (SetHandleInformation): HANDLE_FLAG_INHERIT 0x1, HANDLE_FLAG_PROTECT_FROM_CLOSE 0x2. Per handle, not per
     // object: a duplicate starts with none (Windows does not copy PROTECT_FROM_CLOSE). Absent = 0.
     std::unordered_map<uint64_t, uint32_t> handle_flags;
+    std::unordered_map<uint32_t, std::shared_ptr<std::atomic<bool>>> sync_io; // threads waiting in a pipe read; true: cancelled
+    std::unordered_set<uint32_t> child_waits;                                 // threads waiting for a child process
     bool Protected(uint64_t h) const {
         auto it = handle_flags.find(h);
         return it != handle_flags.end() && (it->second & 0x2) != 0;
@@ -1394,7 +1400,7 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
                     switch (k) {
                         case State::KObject::Directory: return 3;
                         case State::KObject::Token: return 5;
-                        case State::KObject::Process: return 7;
+                        case State::KObject::Process: case State::KObject::ChildProcess: return 7;
                         case State::KObject::Thread: return 8;
                         case State::KObject::Event: return 16;
                         case State::KObject::Mutex: return 17;
@@ -2176,6 +2182,7 @@ bool IsSignaledFor(const State::KObject& o, uint32_t tid) {
         case State::KObject::Semaphore: return o.count > 0;
         case State::KObject::Mutex: return o.owner == 0 || o.owner == tid;
         case State::KObject::Thread: return o.signaled;
+        case State::KObject::ChildProcess: return o.child->Finished();
         default: return false;
     }
 }
@@ -2246,6 +2253,16 @@ X64HybridExecutor::WaitResult WaitObjects(X64HybridExecutor& e, const std::vecto
         }
         return false;
     };
+    // A child process ends on the host, whatever the guest does meanwhile.
+    std::shared_ptr<State> child_state;
+    for (const auto& o : objs)
+        if (o && o->kind == State::KObject::ChildProcess && hooks) child_state = hooks->state.lock();
+    struct Wake {
+        State* st;
+        uint32_t tid;
+        Wake(State* s, uint32_t t) : st(s), tid(t) { if (st) st->child_waits.insert(tid); }
+        ~Wake() { if (st) st->child_waits.erase(tid); }
+    } wake(child_state.get(), tid);
     const auto r = e.BlockCurrentThread(ready, infinite, micros, what);
     if (r != X64HybridExecutor::WaitResult::Ready) status = 0x102;
     return r;
@@ -2306,6 +2323,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Volume: return "volume";
         case State::KObject::VolumeFind: return "volume-find";
         case State::KObject::Process: return "process";
+        case State::KObject::ChildProcess: return "child process";
         case State::KObject::Token: return "token";
         case State::KObject::Directory: return "directory";
         case State::KObject::PowerRequest: return "power-request";
@@ -4106,7 +4124,13 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         e.RequestExit(e.Arg(0) & 0xFFFFFFFFull);
         return true;
     });
-    reg("TerminateProcess", [](X64CpuState& cpu, X64HybridExecutor& e) {
+    reg("TerminateProcess", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (auto it = st->handles.find(e.Arg(0)); it != st->handles.end() && it->second->kind == State::KObject::ChildProcess) {
+            const bool ok = it->second->child->Terminate(static_cast<uint32_t>(e.Arg(1)));
+            if (!ok) SetLastError(e, kErrorAccessDenied); // it had ended
+            Ret(cpu, ok);
+            return true;
+        }
         if (e.Arg(0) != kCurrentProcessPseudo) { Ret(cpu, 0); SetLastError(e, kErrorInvalidHandle); return true; }
         e.RequestExit(e.Arg(1) & 0xFFFFFFFFull);
         return true;
@@ -6551,8 +6575,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return it->second;
     };
     // BOOL ReadFile(hFile, buf, n, LPDWORD read, LPOVERLAPPED): a synchronous handle reads at its position (or at the
-    // OVERLAPPED offset) and moves it; EOF is success with 0 bytes.
-    reg("ReadFile", [file_of](X64CpuState& cpu, X64HybridExecutor& e) {
+    // OVERLAPPED offset) and moves it; EOF is success with 0 bytes. A pipe gives what it holds, waits while it is empty, and
+    // fails with ERROR_BROKEN_PIPE once it is empty and nobody can write, or ERROR_OPERATION_ABORTED on CancelSynchronousIo.
+    reg("ReadFile", [st, file_of](X64CpuState& cpu, X64HybridExecutor& e) {
         auto o = file_of(e, e.Arg(0));
         if (!o) { Ret(cpu, 0); return true; }
         const uint64_t buf = e.Arg(1), read_p = e.Arg(3), ov = e.Arg(4);
@@ -6569,7 +6594,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         }
         if (len != 0 && !e.Memory().IsMapped(buf, 1)) { SetLastError(e, 998); Ret(cpu, 0); return true; }
         // A regular file or device is read at the handle's position with pread (a shared fd never disturbs other
-        // readers). A pipe (CreatePipe) has no position: read() takes what the pipe holds, or blocks until data or EOF.
+        // readers). A pipe (CreatePipe) has no position.
+        const auto pipe = o->file->pipe;
         const bool seekable = ::lseek(o->file->fd, 0, SEEK_CUR) != static_cast<off_t>(-1);
         std::vector<uint8_t> data(len);
         uint64_t done = 0;
@@ -6582,7 +6608,33 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             explicit Busy(State::KObject& k) : o(k) { o.file_busy = true; }
             ~Busy() { o.file_busy = false; }
         };
-        {
+        uint32_t pipe_error = 0;
+        if (pipe) {
+            Busy busy(*o);
+            struct Pending { // what CancelSynchronousIo can end
+                State& st;
+                uint32_t tid;
+                std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+                Pending(State& s, uint32_t t) : st(s), tid(t) { st.sync_io[tid] = cancel; }
+                ~Pending() { st.sync_io.erase(tid); }
+            } pending(*st, e.CurrentThreadId());
+            e.RunMaybeSlow([&] {
+                for (;;) {
+                    struct pollfd p {o->file->fd, POLLIN, 0};
+                    const int n = ::poll(&p, 1, 0);
+                    if (n > 0) {
+                        const ssize_t got = ::read(o->file->fd, data.data(), len);
+                        if (got < 0 && errno == EINTR) continue;
+                        if (got > 0 || len == 0) done = static_cast<uint64_t>(got);
+                        else pipe_error = 109; // ERROR_BROKEN_PIPE
+                        return;
+                    }
+                    pipe->last_empty_ns.store(X64HostNowNs(), std::memory_order_release);
+                    if (*pending.cancel || e.StopRequested()) { pipe_error = 995; return; } // ERROR_OPERATION_ABORTED
+                    ::poll(&p, 1, 10);
+                }
+            }, "ReadFile on a pipe");
+        } else {
             Busy busy(*o);
             e.RunMaybeSlow([&] {
                 while (done < len) {
@@ -6594,11 +6646,29 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                 }
             }, "ReadFile");
         }
+        if (pipe_error) {
+            if (read_p) e.WriteU32(read_p, 0);
+            SetLastError(e, pipe_error);
+            Ret(cpu, 0);
+            return true;
+        }
         if (done && !e.WriteMem(buf, data.data(), static_cast<size_t>(done))) { SetLastError(e, 998); Ret(cpu, 0); return true; }
         if (read_p) e.WriteU32(read_p, static_cast<uint32_t>(done));
         o->file_position = offset + done;
         if (ov) { e.WriteU64(ov, 0); e.WriteU64(ov + 8, done); }
         SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL CancelSynchronousIo(HANDLE hThread): ends the pipe read that thread waits in; ERROR_NOT_FOUND when it waits in none.
+    reg("CancelSynchronousIo", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0);
+        auto it = st->handles.find(h);
+        const bool thread = it != st->handles.end() && it->second->kind == State::KObject::Thread;
+        if (!thread && h != kCurrentThreadPseudo) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        const auto io = st->sync_io.find(thread ? it->second->thread_id : e.CurrentThreadId());
+        if (io == st->sync_io.end()) { SetLastError(e, 1168); Ret(cpu, 0); return true; }
+        *io->second = true;
         Ret(cpu, 1);
         return true;
     });
@@ -7504,11 +7574,13 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         X64Win32OpsOptions oo;
         oo.module_path = st->cfg.module_path;
         oo.trace = st->cfg.trace_files;
-        oo.register_fd = [st](int fd, bool readable, bool writable, const std::string& name) -> uint64_t {
+        oo.register_fd = [st](int fd, bool readable, bool writable, const std::string& name,
+                                std::shared_ptr<X64PipeState> pipe) -> uint64_t {
             auto o = std::make_shared<State::KObject>();
             o->kind = State::KObject::File;
             o->file = std::make_shared<State::HostFile>();
             o->file->fd = fd;
+            o->file->pipe = std::move(pipe);
             o->file_access = (readable ? kFileReadData : 0u) | (writable ? 0x2u : 0u); // FILE_READ_DATA / FILE_WRITE_DATA
             o->host_writable = writable;
             o->file_synchronous = true;
@@ -7530,6 +7602,41 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             auto it = st->handles.find(h);
             return it != st->handles.end() && it->second->kind == State::KObject::Process;
         };
+        oo.start_child = [st, programs = config.child_programs](const std::string& image, const std::vector<std::string>& args,
+                                                                const uint64_t (&std_handles)[3], X64Win32OpsOptions::Child& out) -> uint32_t {
+            const auto host = programs.find(Lower(image.substr(image.find_last_of("\\/") + 1)));
+            if (host == programs.end()) return 2; // ERROR_FILE_NOT_FOUND
+            X64ChildProcess::Stdio io;
+            int* fds[3] = {&io.in, &io.out, &io.err};
+            for (int i = 0; i < 3; ++i) {
+                const auto it = st->handles.find(std_handles[i]);
+                if (it == st->handles.end() || it->second->kind != State::KObject::File || !it->second->file) continue;
+                *fds[i] = it->second->file->fd;
+                if (i > 0 && it->second->file->pipe) io.output_pipes.push_back(it->second->file->pipe);
+            }
+            uint32_t error = 0;
+            const auto child = X64ChildProcess::Start(host->second, args, io, &error);
+            if (!child) return error;
+            for (uint64_t* h : {&out.process, &out.thread}) {
+                auto o = std::make_shared<State::KObject>();
+                o->kind = State::KObject::ChildProcess;
+                o->child = child;
+                *h = st->NewHandle(o);
+            }
+            out.pid = static_cast<uint32_t>(child->Pid());
+            return 0;
+        };
+        oo.child_exit_code = [st](uint64_t h, uint32_t& code) {
+            const auto it = st->handles.find(h);
+            if (it == st->handles.end() || it->second->kind != State::KObject::ChildProcess) return false;
+            code = it->second->child->Finished() ? it->second->child->ExitCode() : 259u;
+            return true;
+        };
+        oo.credentials_path = config.credentials_path;
+        ex.AddHostWakeSource([weak = std::weak_ptr<State>(st)](uint32_t tid) {
+            const auto s = weak.lock();
+            return s && s->child_waits.count(tid) != 0;
+        });
         RegisterX64Win32OpsShims(ex, std::move(oo));
     }
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps

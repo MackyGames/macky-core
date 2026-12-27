@@ -4,6 +4,7 @@
 
 #include "macky/win32_shims/win32_cred.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
+#include "macky/x64_recomp/x64_shims_shell32.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -157,8 +159,9 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
 #ifdef F_SETNOSIGPIPE
         if (::fcntl(fds[1], F_SETNOSIGPIPE, 1) == -1) { /* best effort: a broken write reports EPIPE below */ }
 #endif
-        const uint64_t hr = st->opt.register_fd ? st->opt.register_fd(fds[0], true, false, "pipe:read") : 0;
-        const uint64_t hw = st->opt.register_fd ? st->opt.register_fd(fds[1], false, true, "pipe:write") : 0;
+        const auto pipe = std::make_shared<X64PipeState>();
+        const uint64_t hr = st->opt.register_fd ? st->opt.register_fd(fds[0], true, false, "pipe:read", pipe) : 0;
+        const uint64_t hw = st->opt.register_fd ? st->opt.register_fd(fds[1], false, true, "pipe:write", pipe) : 0;
         if (!hr || !hw) {
             if (!hr) ::close(fds[0]);
             if (!hw) ::close(fds[1]);
@@ -202,12 +205,14 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
     });
 
     // BOOL AssignProcessToJobObject(HANDLE hJob, HANDLE hProcess): TRUE for the current process (pseudo handle or a
-    // Process handle); any other handle fails ERROR_INVALID_HANDLE.
+    // Process handle) and for a child; any other handle fails ERROR_INVALID_HANDLE.
     reg("AssignProcessToJobObject", [st, trace](R& cpu, E& e) {
         const uint64_t job = e.Arg(0), proc = e.Arg(1);
         auto it = st->jobs.find(job);
         const bool job_ok = it != st->jobs.end() && (!st->opt.is_live_handle || st->opt.is_live_handle(job));
-        const bool proc_ok = proc == ~0ull || (st->opt.is_current_process && st->opt.is_current_process(proc));
+        uint32_t code = 0;
+        const bool proc_ok = proc == ~0ull || (st->opt.is_current_process && st->opt.is_current_process(proc)) ||
+                             (st->opt.child_exit_code && st->opt.child_exit_code(proc, code));
         if (!job_ok || !proc_ok) return Fail(cpu, e, kErrorInvalidHandle);
         it->second.assigned = true;
         trace("AssignProcessToJobObject", "job " + std::to_string(job));
@@ -277,18 +282,16 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
     reg("CancelIo", [](R& cpu, E& e) { return Ok(cpu, e); });
     // BOOL CancelIoEx(HANDLE, LPOVERLAPPED): the same.
     reg("CancelIoEx", [](R& cpu, E& e) { return Ok(cpu, e); });
-    // BOOL CancelSynchronousIo(HANDLE hThread): nothing is pending: TRUE.
-    reg("CancelSynchronousIo", [](R& cpu, E& e) { return Ok(cpu, e); });
 
     // ---- process ------------------------------------------------------------------------------------------------------
-    // BOOL GetExitCodeProcess(HANDLE, LPDWORD): the current process is alive: STILL_ACTIVE (259). Any other handle is
-    // ERROR_INVALID_HANDLE (only this process is modelled).
+    // BOOL GetExitCodeProcess(HANDLE, LPDWORD): the current process is alive: STILL_ACTIVE (259); a child reports its own.
     reg("GetExitCodeProcess", [st](R& cpu, E& e) {
         const uint64_t h = e.Arg(0), out = e.Arg(1);
         if (!out) return Fail(cpu, e, kErrorInvalidParameter);
         const bool self = h == ~0ull || (st->opt.is_current_process && st->opt.is_current_process(h));
-        if (!self) return Fail(cpu, e, kErrorInvalidHandle);
-        if (!e.WriteU32(out, kStillActive)) return Fail(cpu, e, 998);
+        uint32_t code = kStillActive;
+        if (!self && !(st->opt.child_exit_code && st->opt.child_exit_code(h, code))) return Fail(cpu, e, kErrorInvalidHandle);
+        if (!e.WriteU32(out, code)) return Fail(cpu, e, 998);
         return Ok(cpu, e);
     });
 
@@ -300,27 +303,50 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
         return true;
     });
 
-    // BOOL CreateProcess{W,A}(app, cmd, procAttr, thrAttr, inherit, flags, env, curDir, startupInfo, procInfo):
-    // logs the exact requested child executable / command line and fails honestly with ERROR_FILE_NOT_FOUND (2) so
-    // Windows-only helpers (e.g. crash reporters) take their fallback path and never spawn unmodelled host processes.
-    auto read_str = [](E& e, uint64_t va, bool wide) -> std::string {
-        if (!va) return {};
-        if (!wide) return e.ReadCString(va, 2048);
-        std::string out;
-        for (size_t i = 0; i < 2048; ++i) {
+    // BOOL CreateProcess{W,A}(app, cmd, procAttr, thrAttr, inherit, flags, env, curDir, startupInfo, procInfo): the programs
+    // with a host counterpart start for real (start_child); any other fails honestly with ERROR_FILE_NOT_FOUND, so Windows-only
+    // helpers (crash reporters) take their fallback path. The environment and folder are the host's: no child has needed them.
+    auto read_str = [](E& e, uint64_t va, bool wide) -> std::u16string {
+        std::u16string out;
+        if (!va) return out;
+        if (!wide) return Utf8ToUtf16(e.ReadCString(va, 32768));
+        for (size_t i = 0; i < 32768; ++i) {
             uint16_t c = 0;
             if (!e.ReadMem(va + i * 2, &c, 2) || c == 0) break;
-            out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+            out.push_back(static_cast<char16_t>(c));
         }
         return out;
     };
-    auto create_process = [read_str](bool wide) {
-        return [read_str, wide](R& cpu, E& e) {
-            const std::string app = read_str(e, e.Arg(0), wide);
-            const std::string cmd = read_str(e, e.Arg(1), wide);
-            std::fprintf(stderr, "[x64 CreateProcess%s] app=\"%s\" cmd=\"%s\" -> ERROR_FILE_NOT_FOUND\n",
-                         wide ? "W" : "A", app.c_str(), cmd.c_str());
-            return Fail(cpu, e, 2); // ERROR_FILE_NOT_FOUND
+    auto create_process = [st, read_str](bool wide) {
+        return [st, read_str, wide](R& cpu, E& e) {
+            const std::string app = Utf16ToUtf8(read_str(e, e.Arg(0), wide));
+            const std::u16string cmd = read_str(e, e.Arg(1), wide);
+            const uint64_t si = e.Arg(8), pi = e.Arg(9);
+            if ((app.empty() && cmd.empty()) || !si || !pi) return Fail(cpu, e, kErrorInvalidParameter);
+            // argv[0] is part of the command line even when the program is named apart.
+            std::vector<std::string> args;
+            for (const auto& a : shell32::CommandLineToArgv(cmd, u"")) args.push_back(Utf16ToUtf8(a));
+            std::string image = app;
+            if (!args.empty()) {
+                if (image.empty()) image = args[0];
+                args.erase(args.begin());
+            }
+            uint32_t flags = 0;
+            uint64_t std_handles[3] = {};
+            if (!e.ReadU32(si + 0x3C, flags)) return Fail(cpu, e, 998); // STARTUPINFO.dwFlags
+            if (flags & 0x100) // STARTF_USESTDHANDLES
+                for (int i = 0; i < 3; ++i)
+                    if (!e.ReadU64(si + 0x50 + 8 * i, std_handles[i])) return Fail(cpu, e, 998);
+            X64Win32OpsOptions::Child child;
+            const uint32_t err = st->opt.start_child ? st->opt.start_child(image, args, std_handles, child) : 2u;
+            // Arguments may carry a sign-in URL: only the program and how many there are go to the log.
+            std::fprintf(stderr, "[x64 CreateProcess%s] \"%s\" (%zu arguments) -> %s\n", wide ? "W" : "A", image.c_str(), args.size(),
+                         err == 0 ? ("pid " + std::to_string(child.pid)).c_str() : ("error " + std::to_string(err)).c_str());
+            if (err != 0) return Fail(cpu, e, err);
+            if (!e.WriteU64(pi, child.process) || !e.WriteU64(pi + 8, child.thread) || !e.WriteU32(pi + 16, child.pid) ||
+                !e.WriteU32(pi + 20, child.pid)) // PROCESS_INFORMATION
+                return Fail(cpu, e, 998);
+            return Ok(cpu, e);
         };
     };
     reg("CreateProcessW", create_process(true));
@@ -339,7 +365,12 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
 
     // ---- Windows Credential Manager (api-ms-win-security-credentials-l1-1-0 / advapi32) ----
     // Backed by macky::win32_cred::CredentialStore. CREDENTIALW is 80 bytes on x64.
-    auto cred_store = std::make_shared<win32_cred::CredentialStore>();
+    if (!st->opt.credentials_path.empty()) {
+        const auto dir = std::filesystem::path(st->opt.credentials_path).parent_path();
+        std::error_code ec;
+        if (!dir.empty() && std::filesystem::create_directories(dir, ec)) std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
+    }
+    auto cred_store = std::make_shared<win32_cred::CredentialStore>(st->opt.credentials_path);
     auto read_u16 = [](E& e, uint64_t va) -> std::u16string {
         std::u16string out;
         if (!va) return out;

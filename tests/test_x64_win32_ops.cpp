@@ -212,16 +212,17 @@ int main() {
         assert(g.K("GetOverlappedResult", {hRead, 0, kOut, 0}) == 0 && g.Err() == 87);
         assert(g.K("GetOverlappedResult", {hRead, kOv, 0, 0}) == 0 && g.Err() == 87);
 
-        // CancelIo / CancelIoEx / CancelSynchronousIo: nothing is ever pending.
+        // CancelIo / CancelIoEx: nothing is ever pending. CancelSynchronousIo takes a thread (x64_child_process tests the rest).
         assert(g.K("CancelIo", {hRead}) == 1);
         assert(g.K("CancelIoEx", {hRead, kOv}) == 1);
-        assert(g.K("CancelSynchronousIo", {kSelf}) == 1);
+        assert(g.K("CancelSynchronousIo", {kSelf}) == 0 && g.Err() == 6);
+        assert(g.K("CancelSynchronousIo", {~1ull}) == 0 && g.Err() == 1168);
 
-        // Closing the write end turns the next read into a clean EOF (success with 0 bytes).
+        // Closing the write end breaks the pipe: the next read fails with ERROR_BROKEN_PIPE and 0 bytes.
         assert(g.K("CloseHandle", {hWrite}) == 1);
         assert(g.K("CloseHandle", {hWrite}) == 0 && g.Err() == 6);
         g.ex.WriteU32(kOut, 0xFFFFFFFFu);
-        assert(g.K("ReadFile", {hRead, kBuf, 4, kOut, 0}) == 1 && g.R32(kOut) == 0);
+        assert(g.K("ReadFile", {hRead, kBuf, 4, kOut, 0}) == 0 && g.Err() == 109 && g.R32(kOut) == 0);
         assert(g.K("CloseHandle", {hRead}) == 1);
         // A closed handle is no longer valid for GetOverlappedResult.
         assert(g.K("GetOverlappedResult", {hRead, kOv, kOut, 0}) == 0 && g.Err() == 6);
@@ -339,11 +340,11 @@ int main() {
         g.K("DebugBreak", {});
         g.K("DebugBreak", {});
 
-        // CreateProcessW/A log and return FALSE + ERROR_FILE_NOT_FOUND (2).
+        // CreateProcessW/A of a program the host does not answer for: FALSE + ERROR_FILE_NOT_FOUND (2).
         g.PutW(kPath, "helper.exe");
-        assert(g.K("CreateProcessW", {kPath, 0, 0, 0, 0, 0, 0, 0, 0, 0}) == 0 && g.Err() == 2);
+        assert(g.K("CreateProcessW", {kPath, 0, 0, 0, 0, 0, 0, 0, kEntry, kEntryA}) == 0 && g.Err() == 2);
         g.PutA(kPath, "helper.exe --arg");
-        assert(g.K("CreateProcessA", {0, kPath, 0, 0, 0, 0, 0, 0, 0, 0}) == 0 && g.Err() == 2);
+        assert(g.K("CreateProcessA", {0, kPath, 0, 0, 0, 0, 0, 0, kEntry, kEntryA}) == 0 && g.Err() == 2);
 
         // QueueUserAPC validates handles/callbacks; TerminateThread rejects invalid handles (real thread kill tested in x64_hybrid).
         assert(g.K("QueueUserAPC", {0x140001000ull, kSelf, 0}) == 1);
