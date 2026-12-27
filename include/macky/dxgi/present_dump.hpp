@@ -4,6 +4,9 @@
 //   MACKY_DUMP_PRESENT_DIR=<dir>          turns it on; PNGs go to <dir>/present_<n>.png
 //   MACKY_DUMP_PRESENT_EVERY=<N>          every Nth Present (1-based count of non-TEST Presents)
 //   MACKY_DUMP_PRESENT_LIST=1,50,2300     these Presents too (both may be given; neither = every 100)
+//   MACKY_DUMP_PRESENT_FLASH=1            looks at every Present and writes only the ones that turn into (nearly)
+//                                         one colour, or whose mean colour jumps from the Present before: a
+//                                         flash of one frame, which EVERY=N misses. Alone, it writes nothing else.
 //
 // Asynchronous: the Present records a blit of the back buffer into a CPU-visible buffer in the
 // list that carries the frame; a later Present (or Flush) picks it up once the GPU has passed that
@@ -27,6 +30,7 @@ struct PresentDumpConfig {
     std::string dir;                     // empty = off
     uint64_t every = 0;                  // 0 = only `list`
     std::vector<uint64_t> list;          // sorted
+    bool flash = false;                  // look at every Present, write the ones FlashDetector picks
     // Test hook, called on the writer thread after the PNG is written (or instead, if dir is empty).
     std::function<void(uint64_t present, uint32_t w, uint32_t h, const uint32_t* argb)> sink;
 
@@ -43,6 +47,18 @@ struct PresentDumpConfig {
 bool ConvertToArgb(gpu::GpuFormat format, const uint8_t* src, size_t pitch, uint32_t w, uint32_t h,
                    std::vector<uint32_t>* out);
 
+// Tells a flash from ordinary play, on a grid of samples of each frame.
+class FlashDetector {
+public:
+    // True when the frame is one colour (black excluded: loading screens) while the one before was not, or when its
+    // mean colour is far from the one before. `why` gets the numbers.
+    bool Check(const std::vector<uint32_t>& samples, std::string* why);
+
+private:
+    bool has_last_ = false, last_flat_ = false;
+    float last_[3] = {};
+};
+
 class PresentDumper {
 public:
     PresentDumper(gpu::GpuDevice& device, PresentDumpConfig config);
@@ -50,7 +66,7 @@ public:
     PresentDumper(const PresentDumper&) = delete;
     PresentDumper& operator=(const PresentDumper&) = delete;
 
-    bool Wants(uint64_t present) const { return config_.Wants(present); }
+    bool Wants(uint64_t present) const { return config_.flash || config_.Wants(present); }
     // Records the copy of level 0 / slice 0 of `tex` into `list` (outside a render pass). The
     // list's Submit timeline is taken at the next Poll (device.SubmittedValue()).
     void Capture(gpu::GpuCommandList* list, gpu::GpuTexture* tex, uint64_t present);
@@ -75,11 +91,13 @@ private:
         std::vector<uint8_t> bytes;
     };
     void Hand(Pending& p);
+    bool Flash(const Pending& p);
     void WriterLoop();
 
     gpu::GpuDevice& device_;
     PresentDumpConfig config_;
     std::deque<Pending> pending_;     // presenting thread only
+    FlashDetector flash_;             // presenting thread only
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;

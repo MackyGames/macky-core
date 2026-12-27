@@ -1020,6 +1020,58 @@ float4 PSMain() : SV_Target { return float4(1, 1, 1, 1); }
         if (missing) std::fprintf(stderr, "tessellation outer %g inner %g: %zu of %u pixels not covered\n", f[0], f[1], missing, kN * kN);
         assert(!missing);
     }
+    // The vertices arrive through a long copy recorded just before the pass: the emulated stages (object and mesh)
+    // must wait for it. They did not, and a new selection outline of AoMRT covered the screen for one frame.
+    {
+        constexpr uint64_t kBytes = 256ull << 20;
+        const uint64_t at = kBytes - sizeof(quad);
+        void* big = nullptr;
+        auto src = UploadBuffer(*dev, kBytes, &big);
+        std::memcpy(static_cast<uint8_t*>(big) + at, quad, sizeof(quad));
+        D3D12_RESOURCE_DESC bd;
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = kBytes;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        auto dst = dev->CreateCommittedResource(def, 0, bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+        auto rt = dev->CreateCommittedResource(def, 0, rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+        assert(dst && rt);
+        dev->CreateRenderTargetView(rt.get(), nullptr, rtv);
+        auto alloc = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        auto list = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.get(), pso.get());
+        list->CopyBufferRegion(dst.get(), 0, src.get(), 0, kBytes);
+        D3D12_RESOURCE_BARRIER rb{};
+        rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        rb.Transition.pResource = dst.get();
+        rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        rb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        rb.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        list->ResourceBarrier(1, &rb);
+        list->OMSetRenderTargets(1, &rtv, false, nullptr);
+        const float black[4] = {0, 0, 0, 0};
+        list->ClearRenderTargetView(rtv, black, 0, nullptr);
+        D3D12_VIEWPORT vp;
+        vp.Width = vp.Height = kN;
+        D3D12_RECT sc;
+        sc.right = sc.bottom = kN;
+        list->RSSetViewports(1, &vp);
+        list->RSSetScissorRects(1, &sc);
+        list->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(36));
+        D3D12_VERTEX_BUFFER_VIEW vbv{dst->GetGPUVirtualAddress() + at, sizeof(quad), 8};
+        list->IASetVertexBuffers(0, 1, &vbv);
+        list->SetGraphicsRootSignature(root.get());
+        list->SetGraphicsRoot32BitConstants(0, 2, cases[0], 0);
+        list->DrawInstanced(4, 1, 0, 0);
+        std::vector<uint32_t> px(kN * kN, 0xDEADBEEFu);
+        list->ReadbackTextureForTest(rt.get(), px.data(), kN * 4);
+        assert(list->Close() == S_OK);
+        D3D12GraphicsCommandList* l = list.get();
+        queue->ExecuteCommandLists(1, &l);
+        dev->Gpu().Wait(queue->LastSubmitted());
+        size_t missing = 0;
+        for (uint32_t v : px) missing += v != 0xFFFFFFFFu;
+        if (missing) std::fprintf(stderr, "emulated draw after a copy: %zu of %u pixels read old vertices\n", missing, kN * kN);
+        assert(!missing);
+    }
     assert(dev->Drops().Total() == 0 && dev->Gpu().GetFeedback().errors == 0);
     std::printf("[test_d3d12_msc] tessellation draw: whole patch covered with 5 factor pairs OK\n");
 }

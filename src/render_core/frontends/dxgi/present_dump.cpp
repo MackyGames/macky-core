@@ -1,6 +1,7 @@
 #include "macky/dxgi/present_dump.hpp"
 
 #include "macky/d3d9_softraster.hpp"
+#include "../d3d12/d3d12_frame_trace.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
+#include <unordered_map>
 
 namespace macky::dxgi {
 
@@ -93,7 +95,8 @@ PresentDumpConfig PresentDumpConfig::FromEnv() {
         }
         std::sort(c.list.begin(), c.list.end());
     }
-    if (!c.every && c.list.empty()) c.every = 100;
+    if (const char* f = std::getenv("MACKY_DUMP_PRESENT_FLASH")) c.flash = *f && *f != '0';
+    if (!c.every && c.list.empty() && !c.flash) c.every = 100;
     return c;
 }
 
@@ -153,6 +156,39 @@ bool ConvertToArgb(gpu::GpuFormat f, const uint8_t* src, size_t pitch, uint32_t 
     return true;
 }
 
+bool FlashDetector::Check(const std::vector<uint32_t>& samples, std::string* why) {
+    if (samples.empty()) return false;
+    double sum[3] = {};
+    std::unordered_map<uint32_t, size_t> hist;   // 3 bits per channel
+    size_t top = 0;
+    uint32_t top_colour = 0;
+    for (uint32_t px : samples) {
+        const uint32_t c[3] = {(px >> 16) & 255u, (px >> 8) & 255u, px & 255u};
+        for (int i = 0; i < 3; ++i) sum[i] += c[i];
+        const size_t n = ++hist[(c[0] >> 5) << 6 | (c[1] >> 5) << 3 | c[2] >> 5];
+        if (n > top) { top = n; top_colour = px & 0xFFFFFFu; }
+    }
+    float mean[3], jump = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        mean[i] = static_cast<float>(sum[i] / static_cast<double>(samples.size()));
+        if (has_last_) jump = std::max(jump, std::fabs(mean[i] - last_[i]));
+        last_[i] = mean[i];
+    }
+    const double share = static_cast<double>(top) / static_cast<double>(samples.size());
+    const bool dark = std::max({(top_colour >> 16) & 255u, (top_colour >> 8) & 255u, top_colour & 255u}) < 32u;
+    const bool flat = share > 0.7 && !dark;
+    const bool hit = has_last_ && ((flat && !last_flat_) || jump > 25.0f);
+    has_last_ = true;
+    last_flat_ = flat;
+    if (hit && why) {
+        char b[128];
+        std::snprintf(b, sizeof(b), "one colour %.0f%% (#%06x), mean %.0f %.0f %.0f, jump %.0f", share * 100.0,
+                      top_colour, mean[0], mean[1], mean[2], jump);
+        *why = b;
+    }
+    return hit;
+}
+
 PresentDumper::PresentDumper(gpu::GpuDevice& device, PresentDumpConfig config)
     : device_(device), config_(std::move(config)) {
     if (!config_.dir.empty() && !MakeDirs(config_.dir))
@@ -196,7 +232,32 @@ void PresentDumper::Capture(gpu::GpuCommandList* list, gpu::GpuTexture* tex, uin
     pending_.push_back(p);
 }
 
+bool PresentDumper::Flash(const Pending& p) {
+    constexpr uint32_t kCols = 64, kRows = 40;
+    const uint32_t bpt = BytesPerTexel(p.format);
+    const auto* src = static_cast<const uint8_t*>(p.staging->cpu);
+    std::vector<uint8_t> grid(static_cast<size_t>(kCols) * kRows * bpt);
+    for (uint32_t y = 0; y < kRows; ++y)
+        for (uint32_t x = 0; x < kCols; ++x)
+            std::memcpy(&grid[(static_cast<size_t>(y) * kCols + x) * bpt],
+                        src + static_cast<size_t>(p.pitch) * ((2 * y + 1) * p.h / (2 * kRows)) +
+                            static_cast<size_t>(bpt) * ((2 * x + 1) * p.w / (2 * kCols)), bpt);
+    std::vector<uint32_t> argb;
+    std::string why;
+    if (!ConvertToArgb(p.format, grid.data(), static_cast<size_t>(kCols) * bpt, kCols, kRows, &argb) ||
+        !flash_.Check(argb, &why))
+        return false;
+    std::fprintf(stderr, "[dxgi] flash at present #%llu: %s\n", static_cast<unsigned long long>(p.present), why.c_str());
+    if (d3d12::trace::HistoryOn()) d3d12::trace::DumpHistory(device_, p.present);
+    return true;
+}
+
 void PresentDumper::Hand(Pending& p) {
+    if (config_.flash && !Flash(p) && !config_.Wants(p.present)) {
+        device_.Destroy(p.staging);
+        p.staging = nullptr;
+        return;
+    }
     Job j;
     j.present = p.present;
     j.format = p.format;
