@@ -306,6 +306,20 @@ void TestAesCbcEcb() {
     // key sizes
     g.W(kK, std::vector<uint8_t>(15, 1));
     assert(g.C("BCryptGenerateSymmetricKey", {aes, kH, 0, 0, kK, 15, 0}) == kStatusInvalidParameter);
+    {   // a longer secret is cut to the longest key, 32 bytes
+        std::vector<uint8_t> longer(64, 7), head(longer.begin(), longer.begin() + 32), out[2];
+        for (int i = 32; i < 64; ++i) longer[i] = static_cast<uint8_t>(i);
+        for (int i = 0; i < 2; ++i) {
+            g.W(kK, i ? head : longer);
+            assert(g.C("BCryptGenerateSymmetricKey", {aes, kH, 0, 0, kK, i ? 32u : 64u, 0}) == kStatusSuccess);
+            const uint64_t key = g.U64(kH);
+            g.W(kIn, std::vector<uint8_t>(16, 9));
+            assert(g.C("BCryptEncrypt", {key, kIn, 16, 0, 0, 0, kOut, 16, kCb, 0}) == kStatusSuccess);
+            out[i] = g.R(kOut, 16);
+            assert(g.C("BCryptDestroyKey", {key}) == kStatusSuccess);
+        }
+        assert(out[0] == out[1]);
+    }
     for (uint64_t x : {k, ke, ki}) assert(g.C("BCryptDestroyKey", {x}) == kStatusSuccess);
     assert(g.C("BCryptDestroyKey", {k}) == kStatusInvalidHandle);
     assert(g.C("BCryptEncrypt", {k, kIn, 16, 0, 0, 0, kOut, 16, kCb, 0}) == kStatusInvalidHandle);

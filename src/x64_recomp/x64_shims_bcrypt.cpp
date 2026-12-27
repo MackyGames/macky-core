@@ -736,6 +736,7 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
         if (e.Arg(1) == 0 || e.Arg(4) == 0 || u32(e, 6) != 0) BC_STATUS(kStatusInvalidParameter);
         std::vector<uint8_t> secret;
         if (!ReadBytes(e, e.Arg(4), e.Arg(5) & 0xFFFFFFFFull, secret)) return false;
+        if (secret.size() > 32) secret.resize(32); // documented: what exceeds the longest key is ignored
         uint64_t handle = 0;
         const uint32_t s = make_key(e, e.Arg(0), secret, e.Arg(1), handle);
         if (s == 0xFFFFFFFFu) return false;
