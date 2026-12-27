@@ -348,7 +348,8 @@ std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cac
 }
 
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
-                                        const DxilSourceStore& sources, unsigned threads) {
+                                        const DxilSourceStore& sources, unsigned threads,
+                                        const std::function<void(uint32_t done, uint32_t total)>& progress) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<D3D12PsoKey> keys = list.Keys();
     D3D12PrepareStats st;
@@ -367,6 +368,7 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
     auto is_remembered = [](const std::string& why) { return why.find("(remembered") != std::string::npos; };
     auto work = [&]() {
         for (size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
+            if (progress) progress(static_cast<uint32_t>(i), static_cast<uint32_t>(keys.size())); // the ones before it are taken
             const D3D12PsoKey& k = keys[i];
             RootSignatureDesc rs;
             bool have_rs = false;
@@ -467,6 +469,7 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
     for (unsigned i = 1; i < threads; ++i) pool.emplace_back(work);
     work();
     for (auto& th : pool) th.join();
+    if (progress) progress(static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(keys.size()));
     compiler.FlushArchiveStore();   // no compile runs any more
 
     st.translated = translated;

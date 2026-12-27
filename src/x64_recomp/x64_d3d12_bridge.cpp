@@ -1631,6 +1631,7 @@ Impl Bridge::SwapChainImpl() {
         static const bool trace = std::getenv("MACKY_AT_TRACE") != nullptr;
         static uint64_t present_n = 0;
         if (!(flags & dxgi::DXGI_PRESENT_TEST)) NoteFrameTime();
+        if (hr == kOk && cfg_.on_first_present && !(flags & dxgi::DXGI_PRESENT_TEST)) std::exchange(cfg_.on_first_present, nullptr)();
         if (trace && !(flags & dxgi::DXGI_PRESENT_TEST)) {
             ++present_n;
             if (present_n <= 10 || (present_n % 60) == 0) {
@@ -3844,7 +3845,7 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
         }
         comp.SetCompileGuard(guard_);
         comp.OpenArchiveStore(cfg_.shader_cache_dir + "/pso_archive_d3d12", "d3d12 1 | " + translator_->Identity());
-        if (translator_->Available() && pso_list_.Size()) PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_);
+        if (translator_->Available() && pso_list_.Size()) PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_, 0, cfg_.on_prepare);
     }
     return hr;
 }

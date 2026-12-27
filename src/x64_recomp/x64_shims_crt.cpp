@@ -1,3 +1,4 @@
+#include "macky/win32_vfs.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
@@ -1676,6 +1677,7 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         auto hf = std::make_shared<State::HostFile>();
         hf->fd = ::open(f.host.c_str(), O_RDONLY);
         if (hf->fd < 0) return errno == EACCES ? kStatusAccessDenied : kStatusObjectNameNotFound;
+        Win32Vfs::NoteFileOpened();
         auto o = std::make_shared<State::KObject>();
         o->kind = State::KObject::File;
         o->file = hf;
@@ -2903,10 +2905,12 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("_initterm", [stats](X64CpuState&, X64HybridExecutor& e) {
         const uint64_t first = e.Arg(0), last = e.Arg(1);
         if (stats) {
+            uint64_t n = 0;
             for (uint64_t p = first; p < last; p += 8) {
                 uint64_t fn = 0;
-                if (e.ReadU64(p, fn) && fn) ++stats->initterm_total;
+                if (e.ReadU64(p, fn) && fn) ++n;
             }
+            stats->initterm_total += n; // at once: a reader never sees a total that is still being counted
         }
         for (uint64_t p = first; p < last; p += 8) {
             uint64_t fn = 0;

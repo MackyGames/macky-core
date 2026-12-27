@@ -7,17 +7,19 @@
 #include <optional>
 #include <functional>
 #include <string>
+#include <atomic>
 #include <utility>
 #include <vector>
 
 namespace macky {
 
 // Progress counters the startup shims update (diagnostics for the startup tests).
+// The initializer counts may be read from another thread while the guest runs (loading screen).
 struct X64CrtShimStats {
-    uint64_t initterm_e_total = 0;   // non-null entries in the _initterm_e tables seen
-    uint64_t initterm_e_done = 0;    // entries that returned
-    uint64_t initterm_total = 0;     // non-null entries in the _initterm tables seen
-    uint64_t initterm_done = 0;
+    std::atomic<uint64_t> initterm_e_total{0};   // non-null entries in the _initterm_e tables seen
+    std::atomic<uint64_t> initterm_e_done{0};    // entries that returned
+    std::atomic<uint64_t> initterm_total{0};     // non-null entries in the _initterm tables seen
+    std::atomic<uint64_t> initterm_done{0};
     uint64_t current_initializer = 0; // entry being run when the last guest call started
     // Threads the guest created (CreateThread / _beginthreadex / NtCreateThreadEx), in creation order. Each one is a
     // real guest thread of the executor (X64HybridExecutor::CreateGuestThread), run under the serial token.

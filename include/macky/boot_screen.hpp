@@ -1,8 +1,11 @@
 #pragma once
 
+#include "macky/progress_plan.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace macky::boot_screen {
 
@@ -78,7 +81,25 @@ struct State {
     std::string detail;   // secondary line (often a path; shortened in the middle when too long)
     float progress = 0.0f; // 0..1: drives the bar and how many grid tiles are clear
     float pulse = 0.0f;    // 0..1: soft glow on the active tile while a long step runs
+    // The single bar split into stages (macky::progress::Plan::Take). Empty: `progress` fills a plain bar.
+    std::vector<progress::StageView> stages;
+    double time_s = 0.0;        // the screen's own clock, for motion
+    bool reduce_motion = false; // macOS Reduce Motion: no travelling light, no falling pieces, fades instead
+    std::string hint;           // what the player can do meanwhile ("Press Space to play now"); usually empty
+    std::string count;          // "49 of 174 parts": follows the status on its line; apart, so VoiceOver reads the stage and not every part
 };
+
+/// The status line as it is drawn: the status and its count ("Preparing the game · 49 of 174 parts").
+std::string StatusLine(const State& state);
+
+/// The bar of a snapshot, ready for a renderer (progress and stages; texts stay as they were).
+void ApplySnapshot(const progress::Snapshot& snapshot, State& state);
+
+/// How bright a running stage without a count is when nothing may travel: a slow fade, 0.25..0.55 every 4 s.
+float CalmFade(double time_s);
+
+/// macOS Settings > Accessibility > Reduce Motion (or MACKY_REDUCE_MOTION=0|1, for tests).
+bool ReduceMotionEnabled();
 
 /**
  * Renders the loading screen into a BGRA8888 (premultiplied, little-endian) buffer: gradient
