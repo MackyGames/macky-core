@@ -586,6 +586,26 @@ It now holds in a still match, above both NotProton runs (32.6 and 35.7). The he
 
 **The protection's code cannot be translated ahead in full.** 104 functions (0.6 MB from `0x1437xxxxx` on) stay encrypted while they run, one instruction per exception, and their bytes differ from one run to the next (snapshots of 2026-12-19 and of run 59), so no module can match them. It is about 6 % of the active CPU samples (run 48), and it stays as the original has it. A trap when reading a profile: the game's main thread starts under a function of the protection, so counting by "has a `F_1437…` frame above" gives a false 23 %.
 
+### 12.2g The benchmark battle: who holds a frame back (2026-12-26, lote 131)
+
+The game's own benchmark (Options > Benchmark), High, 3024x1964, modules `r4`, thermal level 0 at the start. The old binary has one run, the last state three. The battle lasts a fixed stretch of *game* time, so a slow simulation shows twice: fewer frames/s and a longer battle.
+
+| Run | Binary | Frames/s | Battle, s | Threads waiting for the lock | Locks/s | Window misses/s |
+|---|---|---|---|---|---|---|
+| 71 | `ec39968` | 12.4 | 123 | 1.33 | 774k | 371k |
+| 83 | `5f4ee28` | 14.1 | 114 | 1.04 | 409k | 2k |
+| 86 | `b18da28` | 14.3 | 90 | 0.74 | 313k | 2k |
+| 96 | + `9a15698` | 14.5 | 90 | 0.74 | 315k | 1k |
+| 98 | + `2bf98df` | 14.1 | 93 | 0.74 | 310k | 1k |
+
+- **Score.** `max(10, 1000 + 1000 * log2((100 - L) / 50))`, L = `simUpdateLength` in ms at `[[0x145449c80]+0x440]+0x4c` (formula at `0x1409007a3`). 1000 needs L = 50 ms; from about 75 ms it is 10. All these runs score 10, so the score cannot show an improvement here: use the frames and the length of the battle.
+- **Window misses.** Over 90 % were two MiB (the exe's globals and the arena) in the same slot of the thread's direct-mapped table. The slot is part of the module ABI, so the second place is behind the hook.
+- **The busiest thread** is the game's main one (95 %: 78 % running, 17 % waiting for the lock). 24 % of it was `0x141e239d0`, which reads interface labels with `wcstol` at every frame; each call took the lock and then looked at every waiting thread (`WakeReady`).
+- **A click the menu ignores.** Scripted clicks sometimes reach the game and do nothing, so a run can measure the menu. `combate.sh` now needs `benchmark_tes` in `MythLog.txt`, tries again, and voids the run otherwise.
+- **The limit now is the translated code itself.** In runs 96 and 98 the busiest thread spends about 3/4 of its time in translated code, spread over many functions (the largest, `0x141caa260` and what it calls, is half of the frame), and under 10 % waiting for the lock. Removing the lock altogether would give 1-2 frames/s here. 60 in this battle needs about 4 times less work per frame on that thread. There is no NotProton figure for this battle, so how much of the gap is ours is unknown.
+- **Rare failed start (open).** Runs 72 and 87 died right after `partywin.dll` loads, about 2 in 20 starts that got that far: once a host `std::length_error`, once a guest access violation. Not seen before these changes, but the earlier sample is too small to clear or blame them. A review found two older races in DLL loading: the loader tables were rewritten under readers (`2bf98df`, fixed) and a guest DLL is visible to other threads before its `DllMain` ends (not fixed; Windows holds the loader lock). Both failures now log where they happen: look for `threw` and `access violation`.
+- **What is left.** About 30 % of the locks come from one thread of the protection: ~40,000 `#UD` a second, each ending in `NtContinue`. `MACKY_X64_LOCK_TRACE=1` lists the imports that take the lock; `donde.py` and `hilo.py` (lote 130's run folder) read a `sample` by thread.
+
 ### 12.3 Tests
 
 `x64_concurrent` assembles a guest program, translates it with `macky_recomp` and runs it translated and interpreted in `concurrent`, and translated in `serial`: locked counters and a `CRITICAL_SECTION` with 8 threads, message passing with plain stores, event ping-pong, `VirtualAlloc`/`VirtualFree` under running code, rewritten code, suspend / resume / terminate of loops that never leave translated code, shutdown with every kind of busy thread, deadlock, the first stop kept over the deadlock it causes, one clock for all threads, store buffering between interpreted and translated code, jumps and switches between the chunks of a split function, a time-critical thread against eight busy ones, datagrams that end a wait while every guest thread is blocked (and a second receive on the same socket, and no `recvmsg` while nothing arrives), replaced imports, 48 threads on one lock, inline locks against waiting threads, every inline import against its shim, and that four busy threads really run at once. The second argument is the number of rounds.
