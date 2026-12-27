@@ -194,8 +194,11 @@ int main() {
     const V problems = ValidateTables((root / "locale").string(), "macky", &codes);
     for (const auto& p : problems) std::fprintf(stderr, "locale: %s\n", p.c_str());
     CHECK(problems.empty());
-    CHECK(codes.size() == kSims2.size());  // macky-core ships a table for every Sims 2 language
-    for (const std::string& c : kSims2) {
+    // macky-core ships a table for every language of The Sims 2 and of Age of Mythology: Retold (es-MX reads "es").
+    V wanted = kSims2;
+    wanted.insert(wanted.end(), {"el", "hi", "ms", "tr", "vi"});
+    CHECK(codes.size() == wanted.size());
+    for (const std::string& c : wanted) {
         bool found = false;
         for (const auto& x : codes) found = found || x == c;
         CHECK(found);
