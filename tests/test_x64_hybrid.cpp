@@ -5648,6 +5648,8 @@ void TestAomRetoldPrologue() {
     // The run signs in with the developer's own Steam account: whatever the game writes to it (Steam Cloud saves, stats,
     // achievements, Workshop) stays in this folder. Always on here, no switch; login and license are still the real ones.
     cfg.steam_isolation_dir = profile.dir + "/steam_isolated";
+    // The player's app only: the invitations sent from a lobby reach the friend.
+    if (const char* v = std::getenv("MACKY_STEAM_INVITES")) cfg.steam_isolation_invites = *v == '1';
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
     // The player's app only: "TestWebClient.exe=/host/program;..." answers the game's sign-in window, and the session it gets is

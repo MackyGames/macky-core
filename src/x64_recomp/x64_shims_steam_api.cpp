@@ -429,7 +429,7 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
     auto A = std::make_shared<SteamApiAdapter>();
     A->ex = &ex;
     sb::Configure(options.config);
-    if (!options.isolation_dir.empty()) A->isolation = std::make_unique<SteamIsolation>(options.isolation_dir);
+    if (!options.isolation_dir.empty()) A->isolation = std::make_unique<SteamIsolation>(options.isolation_dir, options.isolation_invites);
     auto reg = [&](const char* name, H h) { ex.RegisterImport(name, std::move(h)); };
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[X64CpuState::RAX] = v; };
     auto finish = [A](bool ok) { const bool f = A->failed; A->failed = false; return ok && !f; };

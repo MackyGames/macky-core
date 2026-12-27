@@ -65,6 +65,8 @@ struct SteamApiOptions {
     // TEST ISOLATION, off when empty (product behavior). A folder: account writes (Steam Cloud, stats, achievements, Workshop,
     // inventory...) stay in it instead of reaching the signed-in user's Steam; see x64_steam_isolation.hpp.
     std::string isolation_dir;
+    // With isolation on: the lobby invitations the player sends reach the friend. Off in test runs, which message nobody.
+    bool isolation_invites = false;
 };
 
 class SteamApiAdapter;  // keeps the guest-side state (callback objects, proxies, context mirrors)

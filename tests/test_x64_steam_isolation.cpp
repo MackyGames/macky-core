@@ -100,7 +100,7 @@ struct Guest {
     X64HybridExecutor ex;
     std::shared_ptr<macky::SteamApiAdapter> adapter;
     uint64_t next = kData + 0x100;
-    explicit Guest(const std::string& dir, const std::string& isolation) {
+    explicit Guest(const std::string& dir, const std::string& isolation, bool invites = false) {
         sb::SteamAPI_Shutdown();
         g_objects.clear(); g_by_this.clear(); g_seen.clear();
         assert(ex.Reset());
@@ -114,6 +114,7 @@ struct Guest {
         opt.config.injected_library = &g_lib;
         opt.config.url_launcher = [](const std::string&) { return false; };
         opt.isolation_dir = isolation;
+        opt.isolation_invites = invites;
         adapter = macky::RegisterX64SteamApiShims(ex, opt);
         const uint8_t ret = 0xC3;
         assert(ex.WriteMem(kCode, &ret, 1));
@@ -361,6 +362,20 @@ void TestSessionIsReal(const std::string& dir, const std::string& iso) {
     assert(g_objects["SteamUser023"].hits[13] == 1); // GetAuthSessionTicket
 }
 
+// The player's app: an invitation reaches Steam, and no other write does because of it.
+void TestInvites(const std::string& dir, const std::string& iso) {
+    Guest gu(dir, iso, true);
+    const uint64_t mm = gu.Iface("SteamMatchMaking009"), fr = gu.Iface("SteamFriends018");
+    g_objects["SteamMatchMaking009"].hits.clear();
+    g_objects["SteamFriends018"].hits.clear();
+    gu.M(mm, 16, 0x18600000000001ull, 0x110000100000001ull);
+    assert(g_objects["SteamMatchMaking009"].hits[16] == 1);
+    gu.M(mm, 2, kOut, kOut + 64, 4);
+    gu.M(gu.Iface(kStorage), 0, gu.Str("a.dat"), kBuf, 4);
+    for (int s : {41, 42, 47, 52, 53}) gu.M(fr, s, kOut, kOut + 64, 4);
+    assert(Hits("SteamMatchMaking009") == 1 && Hits("SteamFriends018") == 0 && Hits(kStorage) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -376,6 +391,7 @@ int main() {
     TestStorage(dir, dir + "/iso_storage");
     TestStats(dir, dir + "/iso_stats");
     TestSessionIsReal(dir, dir + "/iso_session");
+    TestInvites(dir, dir + "/iso_invites");
     sb::SteamAPI_Shutdown();
     std::error_code ec;
     fs::remove_all(dir, ec);
