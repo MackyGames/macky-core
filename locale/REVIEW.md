@@ -58,4 +58,4 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 
 ## New keys: the launcher every game shares (2026-12-27)
 
-39 `macky.launcher.*` texts (step names and states, main button, explanation and failure lines) shared by every game's launcher, in the 27 languages, translated by Claude from English, **all to review**. Check: that button and step names fit the 212 pt column (`de`, `fi`, `hu`), that "store" reads as the shop the game was bought in and that Pause/Continue/Install match the words macOS uses.
+59 `macky.launcher.*` texts (step names and states, main button, explanation and failure lines, home, settings and app menus) shared by every game's launcher, in the 27 languages, translated by Claude from English, **all to review**. Check: that button and step names fit the 212 pt column (`de`, `fi`, `hu`), that "store" reads as the shop the game was bought in and that Pause/Continue/Install match the words macOS uses. 16 of them come from The Sims 2's launcher tables, already to review there (in `el`, `hi`, `ms`, `tr` and `vi` they were translated here from English).

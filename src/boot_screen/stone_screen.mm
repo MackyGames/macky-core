@@ -225,6 +225,7 @@ struct StoneScreen::Impl {
         u.pt = scale * u.px;
         const float bw = std::min(u.aspect * 0.72f, 980 * u.pt);
         u.bar = {(u.aspect - bw) / 2, 1 - (kBarBottom + kBarHeight) * u.pt, bw, kBarHeight * u.pt};
+        if (options.wall_only) u.bar.y = 4;  // far under the picture
         u.origin = {fracture.origin.x, fracture.origin.y};
         u.text_top = 1 - kTextTop * u.pt;
         u.text_height = (kTextTop - kTextBottom) * u.pt;

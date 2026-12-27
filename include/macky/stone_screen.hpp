@@ -25,6 +25,7 @@ public:
         std::string hero_image; // PNG / JPEG of the player's copy; missing = only light behind the wall
         bool reveal_live = false;
         uint32_t seed = 7;      // the fracture pattern
+        bool wall_only = false; // no bar carved in it: a launcher's backdrop
     };
     // nullptr (and `error`) when Metal is not available.
     static std::unique_ptr<StoneScreen> Create(const Options& options, std::string* error = nullptr);

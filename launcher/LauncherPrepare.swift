@@ -130,6 +130,20 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     }
 }
 
+/// Design checks only: the wizard in a state, without a helper.
+extension PrepareRun {
+    static let examples: [(String, Phase, Int, Double?)] = [
+        ("needed", .needed, 0, nil), ("capture", .running, 3, nil), ("translate", .running, 4, 0.42), ("paused", .paused, 4, nil),
+        ("tools", .failed(code: "tools_missing", detail: ""), 1, nil), ("store", .failed(code: "store_closed", detail: ""), 3, nil),
+        ("space", .failed(code: "no_space", detail: "2300"), 0, nil), ("failed", .failed(code: "build_failed", detail: ""), 4, nil), ("ready", .ready, 6, nil)]
+    func show(_ phase: Phase, done: Int, fraction: Double?) {
+        names = ["copy", "tools", "libraries", "capture", "translate", "graphics"]
+        pending = Array(names.dropFirst(done))
+        self.phase = phase; self.fraction = fraction
+        current = phase == .needed || phase == .ready ? "" : pending.first ?? ""
+    }
+}
+
 /// How a launcher looks texts up: key and values for {0}, {1}.
 typealias LauncherText = @MainActor (_ key: String, _ values: [String]) -> String
 
@@ -194,7 +208,6 @@ struct PrepareSteps: View {
                 row(step)
             }
         }
-        .onAppear { run.say = { [text] run in Self.announce(run, text) } }
     }
 
     private func row(_ step: PlayerStep) -> some View {
@@ -220,7 +233,7 @@ struct PrepareSteps: View {
     /// The step in hand: what it does, how far it is, and the ways out.
     @ViewBuilder private var current: some View {
         if let failure = run.failure(text) { PanelNote(skin: skin, text: failure) }
-        else { Text(run.explanation(text)).font(skin.text(13)).fixedSize(horizontal: false, vertical: true) }
+        else if run.phase != .needed { Text(run.explanation(text)).font(skin.text(13)).fixedSize(horizontal: false, vertical: true) }  // the page already says it
         if run.isWorking {
             // A bar that fills only with a real count; without one it only says that it goes on.
             if let done = run.fraction {
@@ -232,18 +245,14 @@ struct PrepareSteps: View {
         HStack(spacing: 9) {
             if run.isWorking { Text(amount).font(skin.text(12)).monospacedDigit().accessibilityHidden(true) }
             Spacer(minLength: 0)
-            switch run.phase {
-            case .running: Button(text("macky.launcher.pause", [])) { run.pause() }
-            case .pausing: Button(text("macky.launcher.pausing", [])) {}.disabled(true)
-            case .paused: Button(text("macky.launcher.continue", [])) { run.start() }
-            case .failed(let code, _):
-                if let openLog, code != "tools_missing", code != "store_closed" { Button(text("macky.launcher.open_log", [])) { openLog() } }
-                if code == "tools_missing" { Button(text("macky.launcher.install_tools", [])) { run.installTools() } }
-                Button(text("macky.launcher.retry", [])) { run.start() }
-            default: EmptyView()
+            // The next step is always the round button's. Here go only the other ways out.
+            if case .failed(let code, _) = run.phase {
+                if code == "tools_missing" || code == "store_closed" { Button(text("macky.launcher.retry", [])) { run.start() } }
+                else if let openLog, ["build_failed", "capture_failed", "helper_stopped", "graphics_unavailable"].contains(code) {
+                    Button(text("macky.launcher.open_log", [])) { openLog() }
+                }
             }
         }
-        .frame(minHeight: 30)
     }
     private var amount: String {
         [run.part.map { text("macky.launcher.part", [String($0.0), String($0.1)]) }, run.fraction?.formatted(.percent.precision(.fractionLength(0)))]
@@ -273,9 +282,5 @@ struct PrepareSteps: View {
         }
         .foregroundStyle(skin.onButton)
         .frame(width: 28, height: 28)
-    }
-
-    private static func announce(_ run: PrepareRun, _ text: LauncherText) {
-        AccessibilityNotification.Announcement(run.failure(text) ?? run.explanation(text)).post()
     }
 }
