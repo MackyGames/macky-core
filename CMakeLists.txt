@@ -124,6 +124,7 @@ add_library(macky_core STATIC
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
+    src/x64_recomp/x64_guest_math.cpp
     src/x64_recomp/x64_guest_modules.cpp
     src/x64_recomp/x64_lifter.cpp
     src/x64_recomp/x64_native.cpp
@@ -1152,7 +1153,12 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_win32_ops PRIVATE macky_core)
     target_compile_options(test_x64_win32_ops PRIVATE -UNDEBUG)
     add_test(NAME x64_win32_ops COMMAND test_x64_win32_ops)
-
+    add_executable(test_x64_guest_math tests/test_x64_guest_math.cpp)
+    target_link_libraries(test_x64_guest_math PRIVATE macky_core)
+    target_compile_options(test_x64_guest_math PRIVATE -UNDEBUG)
+    add_dependencies(test_x64_guest_math macky_recomp)
+    add_test(NAME x64_guest_math COMMAND test_x64_guest_math $<TARGET_FILE:macky_recomp>)
+    set_tests_properties(x64_guest_math PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_x64_guest_modules tests/test_x64_guest_modules.cpp)
     target_link_libraries(test_x64_guest_modules PRIVATE macky_core)
     target_compile_options(test_x64_guest_modules PRIVATE -UNDEBUG)

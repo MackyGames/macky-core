@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <unordered_set>
+#include <utility>
 
 namespace macky {
 
@@ -137,6 +138,24 @@ uint64_t X64HybridExecutor::FindGuestDllExport(const std::string& dll, const std
     return 0;
 }
 
+uint64_t X64HybridExecutor::GuestDllExportAt(uint64_t base, const std::string& function) const {
+    for (const GuestDll& g : guest_dlls_) {
+        if (g.base != base) continue;
+        auto it = g.exports_by_name.find(function);
+        return it == g.exports_by_name.end() ? 0 : it->second;
+    }
+    return 0;
+}
+
+uint64_t X64HybridExecutor::LoadPrivateGuestDll(const std::string& host_path, std::string* error) {
+    for (const GuestDll& g : guest_dlls_)
+        if (g.name == NormalizeDllName(host_path) + " (private)") return g.base;
+    loading_private_dll_ = true;
+    const uint64_t base = LoadGuestDll(host_path, error, true);
+    loading_private_dll_ = false;
+    return base;
+}
+
 bool X64HybridExecutor::AddThreadTlsBlock(uint64_t teb, const GuestDllTls& tls) {
     const uint64_t block = HeapAlloc(std::max<size_t>(tls.bytes.size(), 1), true);
     return block && WriteMem(block, tls.bytes.data(), tls.bytes.size()) && WriteU64(teb + 0x1000 + 8ull * tls.index, block);
@@ -165,7 +184,8 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
         if (error) *error = msg;
         return 0;
     };
-    const std::string dll_name = NormalizeDllName(host_path);
+    const bool hidden = std::exchange(loading_private_dll_, false); // its dependencies are ordinary DLLs
+    const std::string dll_name = NormalizeDllName(host_path) + (hidden ? " (private)" : "");
     if (const uint64_t existing = FindGuestDllBase(dll_name)) return existing;
 
     Pe64Image pe;
@@ -258,8 +278,9 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
     }
     const size_t mod_idx = guest_dlls_.size();
     guest_dlls_.push_back(std::move(mod));
-    RegisterGuestDllInLdr(std::filesystem::path(host_path).filename().string(), base, static_cast<uint32_t>(image_size),
-                          guest_dlls_[mod_idx].entry_point);
+    if (!hidden)
+        RegisterGuestDllInLdr(std::filesystem::path(host_path).filename().string(), base, static_cast<uint32_t>(image_size),
+                              guest_dlls_[mod_idx].entry_point);
 
     const std::string parent_dir = std::filesystem::path(host_path).parent_path().string();
 

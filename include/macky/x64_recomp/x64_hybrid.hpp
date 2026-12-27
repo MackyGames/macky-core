@@ -345,6 +345,10 @@ public:
     // dependent game DLLs, binds its IAT (forwarding data imports and shims), runs TLS callbacks and
     // DllMain(DLL_PROCESS_ATTACH), and patches matching main-image IAT slots. Returns base or 0.
     uint64_t LoadGuestDll(const std::string& host_path, std::string* error = nullptr, bool run_init = true);
+    // The same for a DLL the guest must not see: no entry in PEB->Ldr, and neither GetModuleHandle nor an import finds it by
+    // name. For code of a system DLL whose name belongs to host shims (LoadX64GuestMath).
+    uint64_t LoadPrivateGuestDll(const std::string& host_path, std::string* error = nullptr);
+    uint64_t GuestDllExportAt(uint64_t base, const std::string& function) const;
     uint64_t FindGuestDllBase(const std::string& dll) const;
     uint64_t FindGuestDllExport(const std::string& dll, const std::string& function) const;
     // LoadLibrary search for a game DLL: an already loaded guest DLL, else the file of that name in the
@@ -1008,6 +1012,7 @@ private:
     std::string guest_dll_dir_;
     std::optional<std::string> guest_dll_module_dir_; // unset: the environment
     std::vector<GuestDll> guest_dlls_;
+    bool loading_private_dll_ = false;
     // Static TLS of the guest DLLs: `index` (never 0, the main image's) selects the slot of
     // TEB.ThreadLocalStoragePointer; every thread, present or future, has its own copy of `bytes`.
     struct GuestDllTls { uint32_t index = 0; std::vector<uint8_t> bytes; };

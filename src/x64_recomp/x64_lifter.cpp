@@ -2320,6 +2320,34 @@ bool FnEmitter::Vex(const struct Insn& d) {
              (store ? "" : " mxq r_[2] = {}; __builtin_memcpy(r_, v_, sizeof v_); " + XS(R, "r_[0]") + " " + YS(R, "r_[1]")));
         return true;
     }
+    // FMA3: 9x 132 (R * m + V), Ax 213 (V * R + m), Bx 231 (V * m + R). Low nibble 6 / 7 alternate, 8 add, A sub, C negated
+    // add, E negated sub; odd ones from 9 on are scalar.
+    if (map == 2 && pfx == 0x66 && (o >> 4) >= 9 && (o >> 4) <= 0xB && (o & 15) >= 6) {
+        const int k = o & 15;
+        const bool dbl = d.W(), scalar = k >= 9 && (k & 1);
+        const std::string sg = dbl ? "0x8000000000000000ull" : "0x8000000080000000ull";
+        const auto all = [&](bool on) { return on ? "(mxq){" + sg + ", " + sg + "}" : std::string("(mxq){0, 0}"); };
+        const std::string even = dbl ? "(mxq){0x8000000000000000ull, 0}" : "(mxq){0x0000000080000000ull, 0x0000000080000000ull}";
+        const std::string odd = dbl ? "(mxq){0, 0x8000000000000000ull}" : "(mxq){0x8000000000000000ull, 0x8000000000000000ull}";
+        const std::string np = all(k >= 0xC), nc = k == 6 ? even : k == 7 ? odd : all(k == 0xA || k == 0xB || k >= 0xE);
+        const auto f = [&](const std::string& r, const std::string& v, const std::string& m) {
+            const int form = o >> 4;
+            return std::string(dbl ? "mx_fmapd(" : "mx_fmaps(") + (form == 9 ? r : v) + ", " + (form == 0xA ? r : m) + ", " + (form == 9 ? v : form == 0xA ? m : r) +
+                   ", " + np + ", " + nc + ")";
+        };
+        if (scalar) {
+            const std::string b = !d.Mem() ? "const mxq b_ = " + XL(M) + "; "
+                                  : dbl    ? "uint8_t* p_ = " + P(8, false) + "; const mxq b_ = {mx_ld64(p_), 0}; "
+                                           : "uint8_t* p_ = " + P(4, false) + "; const mxq b_ = {mx_ld32(p_), 0}; ";
+            Line(b + "const mxq a_ = " + XL(R) + "; " + XZ(R, std::string(dbl ? "mx_sd(" : "mx_ss(") + f("a_", XL(V), "b_") + ", a_)"));
+            return true;
+        }
+        const std::string pre = d.Mem() ? "uint8_t* p_ = " + P(L ? 32 : 16, false) + "; " : "";
+        const std::string lo = f(XL(R), XL(V), d.Mem() ? "mx_vl(p_)" : XL(M));
+        if (!L) Line(pre + "const mxq lo_ = " + lo + "; " + XZ(R, "lo_"));
+        else Line(pre + "const mxq lo_ = " + lo + "; const mxq hi_ = " + f(YH(R), YH(V), d.Mem() ? "mx_vl(p_ + 16)" : YH(M)) + "; " + XS(R, "lo_") + " " + YS(R, "hi_"));
+        return true;
+    }
     if (map == 1 && pfx == 0 && o == 0xAE && !L && V == 0 && d.Mem() && ((d.reg & 7) == 2 || (d.reg & 7) == 3)) { // vldmxcsr / vstmxcsr
         if ((d.reg & 7) == 2) Line("uint8_t* p_ = " + P(4, false) + "; *s.mxcsr = mx_ld32(p_);");
         else Line("uint8_t* p_ = " + P(4, true) + "; mx_st32(p_, *s.mxcsr);");
@@ -2700,6 +2728,17 @@ MXI mxq mx_addpd(mxq a, mxq b) { return mx_nanpd((mxdf)a + (mxdf)b, (mxdf)a, (mx
 MXI mxq mx_subpd(mxq a, mxq b) { return mx_nanpd((mxdf)a - (mxdf)b, (mxdf)a, (mxdf)b); }
 MXI mxq mx_mulpd(mxq a, mxq b) { return mx_nanpd((mxdf)a * (mxdf)b, (mxdf)a, (mxdf)b); }
 MXI mxq mx_divpd(mxq a, mxq b) { return mx_nanpd((mxdf)a / (mxdf)b, (mxdf)a, (mxdf)b); }
+// a * b + c with one rounding; np / nc flip the sign of the product / of c. NaN: the first of a, b, c, its sign untouched.
+MXI mxq mx_fmaps(mxq a, mxq b, mxq c, mxq np, mxq nc) {
+    const mxf r = __builtin_elementwise_fma((mxf)(a ^ np), (mxf)b, (mxf)(c ^ nc));
+    const mxd cn = (mxd)((mxf)c != (mxf)c), ab = (mxd)((mxf)a != (mxf)a) | (mxd)((mxf)b != (mxf)b), m = cn & ~ab;
+    return (mxq)((m & ((mxd)c | 0x00400000u)) | (~m & (mxd)mx_nanps(r, (mxf)a, (mxf)b)));
+}
+MXI mxq mx_fmapd(mxq a, mxq b, mxq c, mxq np, mxq nc) {
+    const mxdf r = __builtin_elementwise_fma((mxdf)(a ^ np), (mxdf)b, (mxdf)(c ^ nc));
+    const mxq cn = (mxq)((mxdf)c != (mxdf)c), ab = (mxq)((mxdf)a != (mxdf)a) | (mxq)((mxdf)b != (mxdf)b), m = cn & ~ab;
+    return (m & (c | 0x0008000000000000ull)) | (~m & mx_nanpd(r, (mxdf)a, (mxdf)b));
+}
 // min/max: the first source when it compares less (greater), else the second (NaN, equal or +-0).
 MXI mxq mx_minps(mxq a, mxq b) { const mxd m = (mxd)((mxf)a < (mxf)b); return (mxq)((m & (mxd)a) | (~m & (mxd)b)); }
 MXI mxq mx_maxps(mxq a, mxq b) { const mxd m = (mxd)((mxf)a > (mxf)b); return (mxq)((m & (mxd)a) | (~m & (mxd)b)); }

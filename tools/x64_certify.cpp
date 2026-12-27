@@ -928,6 +928,18 @@ std::vector<Form> Forms() {
         }
         add("vzeroupper", {0xC5, 0xF8, 0x77}, K::Keep, 128, -1, -1, false);
         add("vzeroall", {0xC5, 0xFC, 0x77}, K::Keep, 128, -1, -1, false);
+        // FMA3: 132 / 213 / 231, the ten operations, ps / pd / ss / sd.
+        static const char* const kFma[10] = {"fmaddsub", "fmsubadd", "fmadd", "fmadd", "fmsub", "fmsub", "fnmadd", "fnmadd", "fnmsub", "fnmsub"};
+        for (int form : {0x90, 0xA0, 0xB0})
+            for (int o = 6; o < 16; ++o)
+                for (bool w : {false, true})
+                    for (bool l : {false, true}) {
+                        const bool scalar = o >= 9 && (o & 1);
+                        if (scalar && l) continue;
+                        for (auto [r, v, m] : tri)
+                            add(std::string("v") + kFma[o - 6] + (form == 0x90 ? "132" : form == 0xA0 ? "213" : "231") + (scalar ? "s" : "p") + (w ? "d " : "s ") + xn(r, l) + "," + xn(v, l) + "," + xn(m, l),
+                                venc(1, 2, static_cast<uint8_t>(form | o), r, v, m, l, w, -1), K::Keep, 128, m, r, false)->fp = w ? 64 : 32;
+                    }
         (void)ppn;
     }
     // Programs: what the module keeps from one instruction to the next (registers and flags in locals, one window check for

@@ -772,7 +772,8 @@ void X64HybridExecutor::Interp::Cpuid() {
     using R = X64CpuState;
     // An x86-64 CPU with SSE..SSE4.2, POPCNT and AVX (VEX 128/256, OSXSAVE with XCR0 = x87|SSE|AVX):
     // AoMRT_s.exe is built with /arch:AVX and runs VEX code in its static initializers (first one
-    // at 0x1400f9350). No AVX2/FMA/F16C/BMI: the decoder does not implement them.
+    // at 0x1400f9350). No AVX2/F16C/BMI: the decoder does not implement
+    // them. FMA3 runs (x64_guest_math.cpp needs it) but is not announced: a program asks for it together with AVX2.
     // Interpreter capability, not game behaviour: it describes what this decoder executes.
     const uint32_t leaf = static_cast<uint32_t>(cpu_.gpr[R::RAX]);
     const uint32_t sub = static_cast<uint32_t>(cpu_.gpr[R::RCX]);
@@ -1513,6 +1514,38 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
 
     if (map == 2) { // 0F 38
         need_pp(1);
+        if (vex && (op >> 4) >= 9 && (op >> 4) <= 0xB && (op & 15) >= 6) { // FMA3 (see the lifter for the opcode grid)
+            const int k = op & 15, form = op >> 4;
+            const bool dbl = rex_ & 8, scalar = k >= 9 && (k & 1);
+            const int es = dbl ? 8 : 4;
+            load2(scalar ? es : w);
+            std::memcpy(r, Xmm(d), 32);
+            const auto run = [&](auto zero, auto bits) {
+                using F = decltype(zero);
+                using U = decltype(bits);
+                const U sign = U(1) << (8 * sizeof(U) - 1), quiet = sizeof(U) == 8 ? U(0x0008000000000000ull) : U(0x00400000u);
+                for (int i = 0; i < (scalar ? 1 : w / es); ++i) {
+                    U dst, src, rm;
+                    std::memcpy(&dst, r + es * i, es);
+                    std::memcpy(&src, a + es * i, es);
+                    std::memcpy(&rm, b + es * i, es);
+                    const U x = form == 9 ? dst : src, y = form == 0xA ? dst : rm, z = form == 9 ? src : form == 0xA ? rm : dst;
+                    const bool np = k >= 0xC, nz = k == 6 ? !(i & 1) : k == 7 ? (i & 1) != 0 : k == 0xA || k == 0xB || k >= 0xE;
+                    const auto f = [](U u) { F v; std::memcpy(&v, &u, sizeof v); return v; };
+                    const F v = std::fma(f(np ? x ^ sign : x), f(y), f(nz ? z ^ sign : z));
+                    U out;
+                    std::memcpy(&out, &v, es);
+                    if (std::isnan(v)) {
+                        out = std::isnan(f(x)) ? x | quiet : std::isnan(f(y)) ? y | quiet : std::isnan(f(z)) ? z | quiet : U(~(quiet - 1)); // sign, exponent, quiet bit
+                    }
+                    std::memcpy(r + es * i, &out, es);
+                }
+            };
+            if (dbl) run(0.0, uint64_t{});
+            else run(0.0f, uint32_t{});
+            commit(r, scalar ? 16 : w);
+            return;
+        }
         switch (op) {
             case 0x18: case 0x19: case 0x58: case 0x59: case 0x78: case 0x79: { // VBROADCASTSS/SD, VPBROADCASTD/Q/B/W
                 if (!vex) Unsupported();

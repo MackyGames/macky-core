@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
+#include "macky/x64_recomp/x64_guest_math.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
@@ -5804,6 +5805,13 @@ void TestAomRetoldPrologue() {
             cpu.gpr[X64CpuState::RAX] = 1;
             return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
         });
+    }
+
+    // Playing runs the maths of the game's own ucrtbase.dll (x64_guest_math.hpp); headless runs keep their exact step counts.
+    if (const char* m = std::getenv("MACKY_X64_GUEST_MATH"); m && *m ? std::strcmp(m, "0") != 0 : std::getenv("MACKY_X64_AOM_WINDOW") != nullptr) {
+        std::string why;
+        if (!macky::LoadX64GuestMath(ex, (std::filesystem::path(path).parent_path() / "ucrtbase.dll").string(), why))
+            std::fprintf(stderr, "[x64_hybrid] the host's maths stays, online matches can lose synchrony: %s\n", why.c_str());
     }
 
     std::printf("[x64_hybrid]   static TLS block 0x%llx, %zu TLS callbacks\n",
