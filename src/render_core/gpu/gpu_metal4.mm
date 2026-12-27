@@ -2458,6 +2458,29 @@ bool GpuCommandList::FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice
     return true;
 }
 
+// Patches one object threadgroup may take. The object function of Metal Shader Converter asks for
+// ceil(strip vertices of its patches / mesh stride) mesh threadgroups and clamps that to 1024: past it, the last
+// patches of the group are not drawn. The converter's reflection (and its runtime) only count threads and payload:
+// 32 quad patches with factor 64 need 1,430 groups of 190. A quad patch with every factor F takes at most
+// 2F^2 + 8F + 32 strip vertices (8,491 with F = 64); triangles and isolines take fewer.
+static uint32_t TessPatchesPerObjectGroup(const GpuEmulationPipelineDesc& e, uint32_t mesh_stride) {
+    constexpr uint32_t kMaxMeshGroups = 1024;
+    uint32_t f = 1;
+    while (f < 64 && float(f) < e.max_tess_factor) f *= 2;   // pow2 partitioning rounds up; no declared maximum is 0
+    if (!(e.max_tess_factor > 0.0f)) f = 64;
+    f = std::min(64u, f + 1);                                // fractional_odd: the next odd factor
+    const uint32_t vertices = 2 * f * f + 8 * f + 32;
+    const uint32_t groups = kMaxMeshGroups / std::max(1u, e.gs_instance_count);
+    const uint32_t fit = groups * mesh_stride / vertices;
+    if (!fit) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr, "[gpu] tessellation: one patch with factor %g may need more than %u mesh threadgroups; "
+                                 "part of it may be missing\n", e.max_tess_factor, kMaxMeshGroups);
+    }
+    return std::min(e.hs_patches_per_object_tg, std::max(1u, fit));
+}
+
 void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
     Impl& L = *impl_;
     assert(L.render && L.pipeline && L.pipeline->mesh);
@@ -2473,14 +2496,15 @@ void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
         // primitives by 0 (points), 1 (lines) or 2 (triangles).
         const uint32_t overlap = e.tess_output_primitive == 1 ? 0u : e.tess_output_primitive == 2 ? 1u : 2u;
         info.mesh_tg_primitive_stride = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg - overlap);
-        stride = e.hs_patches_per_object_tg * e.hs_input_control_points;
+        const uint32_t patches = TessPatchesPerObjectGroup(e, info.mesh_tg_primitive_stride);
+        stride = patches * e.hs_input_control_points;
         info.object_tg_vertex_stride = static_cast<uint16_t>(stride);
-        info.patches_per_object_tg = static_cast<uint16_t>(e.hs_patches_per_object_tg);
+        info.patches_per_object_tg = static_cast<uint16_t>(patches);
         info.threads_per_patch = static_cast<uint8_t>(e.hs_object_threads_per_patch);
         info.input_control_points_per_patch = static_cast<uint16_t>(e.hs_input_control_points);
         info.gs_instance_count = static_cast<uint16_t>(e.gs_instance_count);
         info.max_input_prims_per_mesh_tg = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
-        object_tg_threads = e.hs_patches_per_object_tg * e.hs_object_threads_per_patch;
+        object_tg_threads = patches * e.hs_object_threads_per_patch;
         mesh_tg_threads = e.max_input_prims_per_mesh_tg;
     } else {
         // IRRuntimeCalculateDrawInfoForGSEmulation: 16 KB of payload (32 for metadata) and 256
