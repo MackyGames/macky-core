@@ -567,6 +567,15 @@ The lower GPU power leaves the CPU its clock (3.86 GHz in run 39), so the match 
 
 NotProton does not hold 60 at 100 % either: it is limited by the GPU, below our cold and hot figures, and it also reaches level 2. What it does better is the CPU: about 40 % fewer instructions per frame. That is the part of our cost worth attacking to hold the frame rate at 100 %. By default NotProton gives games a non-Retina screen, so they draw far fewer pixels; that, with low settings, is the likely reason it feels cool in normal use (not measured).
 
+**Repeated after the CPU work (2026-12-26, runs 66-67, binary `ebc8d1d`, modules `r4`).** Same settings and window size, charger, screen unlocked, no other build or test, from thermal level 0; still village, random maps:
+
+| Run | Frames/s over 169 s | Thermal level at the end | GPU busy | System W | G instr/frame |
+|---|---|---|---|---|---|
+| 66, window (3024x1964) | 54.4 (55 falling to 53.5) | 2 | 98 % | 63 | 0.34 |
+| 67, native full screen (3024x1898) | 58.4 (58-59 throughout) | 2 | 95 % | 61 | 0.33 |
+
+It now holds in a still match, above both NotProton runs (32.6 and 35.7). The heat drop of run 61 (59.8 to 29) did not come back; that run had the screen locked. The difference between 66 and 67 cannot be put down to full screen: the maps differ and 67 draws 3 % fewer pixels. The GPU is the limit. Not covered: combat, large armies, late game.
+
 **CPU cost per frame (2026-12-25, `5eb2abd`, `7de5611`, `dc38248`).** Same scene and settings, internal resolution 100 %. Figures come only from the still phase; earlier averages in this section that mixed menu windows are a little off.
 
 - What changed: registers as C++ locals and grouped window checks in translated code (`docs/x64-aot.md`, section 2); the seven first instructions of `KiUserExceptionDispatcher` run by the executor; code on writable pages called without the lock; `ExecuteIndirect` recorded without the lock (13k calls/s); the lock's clock read straight from the counter; graphics loops behind two unrecognised `switch` forms, `rep stos`, packs and `ptest` translated.
