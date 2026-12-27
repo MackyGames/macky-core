@@ -186,6 +186,20 @@ void RegisterX64InlineImports(X64HybridExecutor& ex) {
     reg("_wcsicmp", [](C& c) { return Compare<uint16_t, true>(c, ~0ull); });
     reg("_wcsnicmp", [](C& c) { return Compare<uint16_t, true>(c, c.Arg(2)); });
 
+    // The TEB's TlsSlots, and its LastErrorValue, which a success clears.
+    reg("TlsGetValue", [](C& c) {
+        const uint64_t i = c.Arg(0) & 0xFFFFFFFFull, teb = c.s.gs_base;
+        if (i >= 64) return false;
+        const uint8_t* const slot = c.At(teb + 0x1480 + 8 * i, 8, false);
+        uint8_t* const error = slot ? c.At(teb + 0x68, 4, true) : nullptr;
+        if (!error) return false;
+        uint64_t v;
+        std::memcpy(&v, slot, 8);
+        std::memset(error, 0, 4);
+        c.Ret(v);
+        return true;
+    });
+
     // ASCII text that fits, to CP_ACP or UTF-8 without flags or a default character: the same bytes in both.
     reg("WideCharToMultiByte", [](C& c) {
         try {

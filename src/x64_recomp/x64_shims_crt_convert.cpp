@@ -25,8 +25,9 @@ constexpr size_t kMaxChars = 1 << 16; // longest numeric string looked at
 void Ret(X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; }
 
 // Guest string of C code units (char or char16_t) up to the NUL, read in chunks so a hot strtol stays cheap.
-template <class C>
-std::basic_string<C> ReadStr(const X64HybridExecutor& e, uint64_t va) {
+// E: the executor, or X64InlineArgs, whose failed read leaves the whole call to the shim.
+template <class C, class E>
+std::basic_string<C> ReadStr(const E& e, uint64_t va) {
     std::basic_string<C> s;
     if (!va) return s;
     constexpr size_t kChunk = 64 / sizeof(C);
@@ -244,6 +245,25 @@ struct Convert {
     }
 };
 
+// StrToInt (`strto`) and AToI without the executor lock; what touches errno or the invalid parameter handler is the shim's.
+// A game's interface may parse the same labels thousands of times a frame.
+template <class C>
+bool IntInline(X64InlineCall& c, bool strto, bool is_unsigned, int bits) {
+    try {
+        const X64InlineArgs e{c};
+        const uint64_t sp = e.Arg(0), endp = strto ? e.Arg(1) : 0;
+        const int base = strto ? static_cast<int32_t>(e.Arg(2)) : 10;
+        if (!sp || base == 1 || base < 0 || base > 36) return false;
+        const IntParse p = ParseInt<C>(ReadStr<C>(e, sp), base, is_unsigned, bits);
+        if (p.err) return false;
+        if (endp) e.WriteU64(endp, sp + p.consumed * sizeof(C));
+        c.Ret(p.value);
+        return true;
+    } catch (const X64InlineMiss&) {
+        return false;
+    }
+}
+
 } // namespace
 
 void RegisterX64CrtConvertShims(X64HybridExecutor& ex, X64CrtConvertEnv env) {
@@ -277,6 +297,7 @@ void RegisterX64CrtConvertShims(X64HybridExecutor& ex, X64CrtConvertEnv env) {
         reg(s.name, [s](Convert& c, X64CpuState& cpu, X64HybridExecutor& e) {
             return s.wide ? c.StrToInt<W>(cpu, e, s.is_unsigned, s.bits) : c.StrToInt<A>(cpu, e, s.is_unsigned, s.bits);
         });
+        ex.SetInlineImport(s.name, [s](X64InlineCall& c) { return s.wide ? IntInline<W>(c, true, s.is_unsigned, s.bits) : IntInline<A>(c, true, s.is_unsigned, s.bits); });
     }
 
     // ---- atoi family: (const C*) [+ _locale_t] ----
@@ -295,6 +316,7 @@ void RegisterX64CrtConvertShims(X64HybridExecutor& ex, X64CrtConvertEnv env) {
         reg(s.name, [s](Convert& c, X64CpuState& cpu, X64HybridExecutor& e) {
             return s.wide ? c.AToI<W>(cpu, e, s.bits) : c.AToI<A>(cpu, e, s.bits);
         });
+        ex.SetInlineImport(s.name, [s](X64InlineCall& c) { return s.wide ? IntInline<W>(c, false, false, s.bits) : IntInline<A>(c, false, false, s.bits); });
     }
 
     // ---- string -> floating point, result in XMM0 ----

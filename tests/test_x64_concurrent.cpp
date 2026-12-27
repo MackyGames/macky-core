@@ -808,6 +808,20 @@ void InlineAnswers(const Image& im, const Config& c) {
         calls.push_back({"memset", scratch + 0x1000 - 4, 0x5A + n, 3 * n, 0, 0, false});
         calls.push_back({"memmove", scratch + 0x103, scratch + 0x100, n, 0, 0, false});
     }
+    // Numbers: end pointer, bases, limits (ERANGE is the shim's), nothing to read, and one across a page.
+    const std::vector<std::string> number = {"42", "  -17px", "0x1fz", "077", "99999999999999999999", "2147483648", "-2147483648", "px", "+7"};
+    const uint64_t narrow_n = kText8 + 0x400, wide_n = kText8 + 0x1100, across_n = kText8 + 0x7000 - 4, end = scratch + 0x1800;
+    for (size_t i = 0; i < number.size(); ++i)
+        for (uint64_t base : {0ull, 10ull, 16ull, 1ull}) {
+            calls.push_back({"wcstol", wide_n + 64 * i, end + 8 * i, base, 0, 0, false});
+            calls.push_back({"wcstoul", wide_n + 64 * i, 0, base, 0, 0, false});
+            calls.push_back({"strtol", narrow_n + 64 * i, end + 0x100 + 8 * i, base, 0, 0, false});
+            calls.push_back({"_wtoi", wide_n + 64 * i, 0, 0, 0, 0, false});
+            calls.push_back({"atoi", narrow_n + 64 * i, 0, 0, 0, 0, false});
+        }
+    calls.push_back({"wcstol", across_n, end + 0x200, 10, 0, 0, false});
+    calls.push_back({"TlsSetValue", 5, 0x123456789ABCull, 0, 0, 0, false});
+    for (uint64_t slot : {5ull, 6ull, 0xF00000005ull, 5000ull, 5ull}) { calls.push_back({"TlsGetValue", slot, 0, 0, 0, 0, false}); calls.push_back({"GetLastError", 0, 0, 0, 0, 0, false}); }
     CHECK(calls.size() * 72 < 0x6000 + 0x20000);
     const size_t per = 0x5F00 / 72; // the list goes in pieces
     auto run = [&](X64ThreadMode mode, uint64_t& inlined) {
@@ -818,6 +832,8 @@ void InlineAnswers(const Image& im, const Config& c) {
         };
         for (size_t i = 0; i < text.size(); ++i) { str(narrow + 64 * i, text[i], 1); str(wide + 64 * i, text[i], 2); }
         str(across, text[0], 2);
+        for (size_t i = 0; i < number.size(); ++i) { str(narrow_n + 64 * i, number[i], 1); str(wide_n + 64 * i, number[i], 2); }
+        str(across_n, "12345", 2);
         for (size_t from = 0; from < calls.size(); from += per) {
             const size_t n = std::min(per, calls.size() - from);
             for (size_t i = 0; i < n; ++i) {

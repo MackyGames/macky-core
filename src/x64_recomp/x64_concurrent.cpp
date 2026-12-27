@@ -471,7 +471,7 @@ bool X64NeverWakes(const std::string& function) {
         "HeapSize", "GetProcessHeap", "RtlAllocateHeap", "RtlFreeHeap", "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp",
         "strncmp", "strchr", "strrchr", "strstr", "wcslen", "wcscmp", "wcsncmp", "wcschr", "wcsrchr", "wcsstr", "strcpy_s", "strncpy_s", "wcscpy_s",
         "wcsncpy_s", "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp", "tolower", "toupper", "towlower", "towupper", "isalpha", "isdigit", "isspace",
-        "isalnum", "strtol", "strtoul", "strtod", "strtof", "atoi", "atof", "qsort", "bsearch", "_errno", "__stdio_common_vsprintf",
+        "isalnum", "strtol", "strtoul", "wcstol", "wcstoul", "_wtoi", "_control87", "_controlfp", "_clearfp", "strtod", "strtof", "atoi", "atof", "qsort", "bsearch", "_errno", "__stdio_common_vsprintf",
         "__stdio_common_vsprintf_s", "__stdio_common_vsnprintf_s", "__stdio_common_vswprintf", "__stdio_common_vswprintf_s", "__stdio_common_vsscanf",
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f", "exp", "expf", "exp2",
         "exp2f", "log", "logf", "log2", "log2f", "log10", "log10f", "pow", "powf", "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "fmod",
