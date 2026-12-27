@@ -215,6 +215,7 @@ add_library(macky_core STATIC
     src/game_sources/game_sources.cpp
     src/install/install.cpp
     src/install/step_lines.cpp
+    src/install/step_list.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -233,6 +234,8 @@ add_library(macky_core STATIC
     src/shared_cache/state.cpp
     src/shared_cache/ed25519.cpp
     src/prepare/prepare.cpp
+    src/prepare/job_gate.cpp
+    src/prepare/prepare_x64.cpp
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -1470,6 +1473,13 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_step_lines PRIVATE macky_core)
     target_compile_options(test_step_lines PRIVATE -UNDEBUG)
     add_test(NAME step_lines COMMAND test_step_lines)
+
+    # The preparation as one list of steps: a synthetic game goes through it, stopped and killed in every step.
+    add_executable(test_step_list tests/test_step_list.cpp)
+    target_link_libraries(test_step_list PRIVATE macky_core)
+    target_compile_options(test_step_list PRIVATE -UNDEBUG)
+    add_dependencies(test_step_list macky_recomp)
+    add_test(NAME step_list COMMAND test_step_list $<TARGET_FILE:macky_recomp>)
 
     add_executable(test_prepare tests/test_prepare.cpp)
     target_link_libraries(test_prepare PRIVATE macky_core)

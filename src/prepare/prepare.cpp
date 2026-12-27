@@ -338,8 +338,8 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     if (impl_ && impl_->running.load()) return false;
     impl_ = std::make_unique<Impl>();
     Impl* im = impl_.get();
-    std::vector<std::string> args = {s.helper, s.exe, "--coverage", s.coverage_dir, "--out", s.out, "--work-dir", s.work_dir,
-                                     "--progress"};
+    std::vector<std::string> args = {s.helper, s.exe, "--out", s.out, "--work-dir", s.work_dir, "--progress"};
+    if (!s.coverage_dir.empty()) args.insert(args.end(), {"--coverage", s.coverage_dir});
     const unsigned jobs = s.jobs ? s.jobs : std::max(1u, std::thread::hardware_concurrency());
     args.push_back("--jobs");
     args.push_back(std::to_string(jobs));
@@ -377,6 +377,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     im->running = true;
     im->reader = std::thread([im, on_progress, on_exit]() {
         std::string buf, tail;
+        double compile_start_s = -1.0, compile_start_fraction = 0.0;  // a build that goes on does not start from zero
         char chunk[4096];
         auto publish = [&](const std::string& line) {
             Stage st;
@@ -393,7 +394,9 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
                 im->prog.total = t;
                 im->prog.fraction = ProgressFraction(st, d, t);
                 im->prog.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - im->t0).count();
-                im->prog.eta_s = im->prog.fraction > 0.12f ? im->prog.elapsed_s * (1.0 - im->prog.fraction) / im->prog.fraction : -1.0;
+                if (st == Stage::Compiling && compile_start_s < 0) compile_start_s = im->prog.elapsed_s, compile_start_fraction = im->prog.fraction;
+                const double built = compile_start_s < 0 ? 0.0 : im->prog.fraction - compile_start_fraction;
+                im->prog.eta_s = built > 0.04 ? (im->prog.elapsed_s - compile_start_s) * (1.0 - im->prog.fraction) / built : -1.0;
                 p = im->prog;
             }
             if (on_progress) on_progress(p);

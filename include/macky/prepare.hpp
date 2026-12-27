@@ -150,7 +150,7 @@ float ProgressFraction(Stage stage, uint32_t done, uint32_t total);  // weights:
 struct JobSpec {
     std::string helper;        // macky_recomp
     std::string exe;
-    std::string coverage_dir;  // merged
+    std::string coverage_dir;  // merged; "" = none (x64)
     std::string out;
     std::string work_dir;      // kept between builds: unchanged chunks are not recompiled
     std::vector<std::string> extra_args;  // e.g. --lift-section .securom
