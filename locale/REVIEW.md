@@ -47,4 +47,4 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 
 ## New keys: loading screens (2026-12-26)
 
-9 `macky.loading.*` texts (stage names, counts, first-time note, graphics failure) shared by the loading screens, in the 22 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
+10 `macky.loading.*` texts (stage names, `steam` while the protection of a Steam copy unlocks the exe, counts, first-time note, graphics failure) shared by the loading screens, in the 22 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
