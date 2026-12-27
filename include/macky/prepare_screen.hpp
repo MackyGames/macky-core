@@ -32,6 +32,9 @@ struct ScreenParams {
     // The game's single bar: this screen is its stage `plan_stage`. Null = the bar shows only this build.
     progress::Plan* plan = nullptr;
     std::string plan_stage = "native";
+    // The count goes on the status line, the second line is left to the game, and nothing offers to skip the build.
+    // Without the Command Line Tools there is nothing to build: that screen keeps its keys.
+    bool brief = false;
 };
 
 struct ScreenOutcome {

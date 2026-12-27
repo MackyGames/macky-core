@@ -260,7 +260,7 @@ void Render(const Style& style, const State& state, uint32_t width, uint32_t hei
         // never overlap. Details are mostly paths: keep both ends ("/Users/…/Game").
         const CGFloat status_y = gy - 22.0 * s - status_size * 0.8;
         const CGFloat detail_y = status_y - 8.0 * s - detail_size;
-        DrawCenteredText(ctx, state.status, cx, status_y, grid_w, kCTLineTruncationEnd,
+        DrawCenteredText(ctx, StatusLine(state), cx, status_y, grid_w, kCTLineTruncationEnd,
                          status_size, true, pal.status);
         DrawCenteredText(ctx, state.detail, cx, detail_y, grid_w, kCTLineTruncationMiddle,
                          detail_size, false, pal.detail);
@@ -275,6 +275,14 @@ void Render(const Style& style, const State& state, uint32_t width, uint32_t hei
 void ApplySnapshot(const progress::Snapshot& snapshot, State& state) {
     state.progress = snapshot.overall;
     state.stages = snapshot.stages;
+}
+
+std::string StatusLine(const State& state) {
+    if (state.count.empty()) return state.status;
+    std::string s = state.status;
+    const std::string dots = "\u2026";
+    while (s.size() >= dots.size() && s.compare(s.size() - dots.size(), dots.size(), dots) == 0) s.resize(s.size() - dots.size());
+    return s + " \u00B7 " + state.count;
 }
 
 float CalmFade(double time_s) { return 0.40f - 0.15f * static_cast<float>(std::cos(time_s * 1.5708)); }

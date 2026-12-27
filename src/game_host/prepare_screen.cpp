@@ -163,9 +163,14 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
     do {
         p = prep.Poll();
         ui.status = L("macky.loading.native");
-        ui.detail = p.stage == Stage::Compiling && p.total ? L("macky.loading.native_n", {p.done, p.total}) : L("macky.loading.first_time");
-        if (p.eta_s >= 0.0) ui.detail += " · " + Minutes(p.eta_s);
-        ui.hint = L("macky.prepare.play_now");
+        const std::string count = p.stage == Stage::Compiling && p.total ? L("macky.loading.native_n", {p.done, p.total}) : std::string();
+        if (params.brief) {
+            ui.count = count;
+        } else {
+            ui.detail = count.empty() ? L("macky.loading.first_time") : count;
+            if (p.eta_s >= 0.0) ui.detail += " · " + Minutes(p.eta_s);
+            ui.hint = L("macky.prepare.play_now");
+        }
         Report(params.plan, params.plan_stage, p, ui);
         ui.pulse = 0.5f + 0.5f * std::sin(SDL_GetTicks() / 250.0f);
         if (params.draw) params.draw(ui);
@@ -177,7 +182,7 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
                 out.quit = true;
                 return out;
             }
-            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_SPACE) play_now = true;
+            if (!params.brief && e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_SPACE) play_now = true;
         }
         if (!p.finished) SDL_Delay(50);
     } while (!p.finished && !play_now);
@@ -203,6 +208,7 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
         ui.status = L("macky.loading.native"); // the error itself is in the log
         ui.detail = L("macky.loading.native_failed");
         ui.hint.clear();
+        ui.count.clear();
         for (int i = 0; i < 100; ++i) { // 5 s: time to read it
             if (params.draw) params.draw(ui);
             SDL_PumpEvents();

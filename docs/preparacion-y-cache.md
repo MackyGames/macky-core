@@ -95,6 +95,8 @@ The preparation step (`PrepareD3D12Pipelines`) counts separately what it skipped
 `include/macky/progress_plan.hpp`, test `ctest -R progress_plan`. A game shows **one** bar split into the stages of its launch, and supplies only its look.
 
 - **Length = real cost.** Each segment is as long as the median of that stage's last 5 runs on this Mac (a TSV next to the caches). The first run uses the game's defaults, which are measured, never guessed. Lengths are fixed when the plan is created: nothing moves under the player's eyes.
+- **A stage already done can stay on the bar, full** (`Plan::Skip` before it begins): The Sims 2 keeps its three stages on every launch, with a single history. The alternative is to leave it out, as Age of Mythology does.
+- **A game can keep its second line for itself** (`ScreenParams::brief`): the count joins the status line (`State::count`, `StatusLine`), and the build offers no way to skip it.
 - **One history per kind of launch.** A launch that compiles everything and one that finds it done have nothing in common: each keeps its own file (`loading.tsv`, `loading_first.tsv`, `loading_build.tsv`…).
 - **Honest numbers.** `Count(done, total)` when there is a real count. `CountLikeLastRun(done)` when the work announces no total (files the guest opens while it starts, `Win32Vfs::FilesOpened()`): the total is what the same stage reached before, and the segment stops at 97 % until the stage really ends. No history and no count: the segment shows activity, never an invented percentage.
 - **Never backwards, 100 % only after `Finish()`**, no remaining time until there is evidence. `Cancel()` keeps what is finished; `Fail()` closes the segment and the game goes on.

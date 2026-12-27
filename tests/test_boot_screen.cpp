@@ -130,6 +130,10 @@ void TestStages() {
         const float f = CalmFade(t);
         assert(f >= 0.2499f && f <= 0.5501f && std::fabs(CalmFade(t + 1.0 / 30) - f) < 0.02f); // no flashes
     }
+    State counted_line{"Preparing\u2026"};
+    assert(StatusLine(counted_line) == "Preparing\u2026");
+    counted_line.count = "3 of 9";
+    assert(StatusLine(counted_line) == "Preparing \u00B7 3 of 9");
     st.hint = "Press Space";
     assert(Diff(calm2, Draw(s, st)) > 0);
 }
