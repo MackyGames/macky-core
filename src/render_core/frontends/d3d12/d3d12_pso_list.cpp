@@ -349,7 +349,8 @@ std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cac
 
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
                                         const DxilSourceStore& sources, unsigned threads,
-                                        const std::function<void(uint32_t done, uint32_t total)>& progress) {
+                                        const std::function<void(uint32_t done, uint32_t total)>& progress,
+                                        const std::function<bool()>& stop) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<D3D12PsoKey> keys = list.Keys();
     D3D12PrepareStats st;
@@ -363,11 +364,17 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
     gpu::GpuCompiler& compiler = device.Gpu().Compiler();
 
     std::atomic<size_t> next{0};
+    size_t end = 0;  // of this batch
+    std::atomic<bool> stopped{false};
     std::atomic<uint32_t> translated{0}, built{0}, from_archive{0}, missing{0}, rejected{0}, not_buildable{0},
         remembered{0};
     auto is_remembered = [](const std::string& why) { return why.find("(remembered") != std::string::npos; };
     auto work = [&]() {
-        for (size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
+        for (size_t i = next.fetch_add(1); i < end && !stopped; i = next.fetch_add(1)) {
+            if (stop && stop()) {
+                stopped = true;
+                return;
+            }
             if (progress) progress(static_cast<uint32_t>(i), static_cast<uint32_t>(keys.size())); // the ones before it are taken
             const D3D12PsoKey& k = keys[i];
             RootSignatureDesc rs;
@@ -465,12 +472,17 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
             }
         }
     };
-    std::vector<std::thread> pool;
-    for (unsigned i = 1; i < threads; ++i) pool.emplace_back(work);
-    work();
-    for (auto& th : pool) th.join();
-    if (progress) progress(static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(keys.size()));
-    compiler.FlushArchiveStore();   // no compile runs any more
+    for (size_t from = 0; from < keys.size() && !stopped; from = end) {
+        end = std::min(keys.size(), from + kPrepareBatch);
+        next = from;
+        std::vector<std::thread> pool;
+        for (unsigned i = 1; i < threads; ++i) pool.emplace_back(work);
+        work();
+        for (auto& th : pool) th.join();
+        compiler.FlushArchiveStore();   // no compile runs now
+    }
+    st.stopped = stopped;
+    if (progress && !st.stopped) progress(static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(keys.size()));
 
     st.translated = translated;
     st.built = built;

@@ -72,7 +72,7 @@ Loose pieces for anyone who builds their own step:
 - `prep::Manifest`: sorted TSV `hash, name, stage, profile, size, status, reason`. Cleans absolute paths (`<path>`) and keeps only the file name.
 - `prep::NegativeCache`: what already failed, with its reason. It clears itself if the identity of the translator or the tool changes. Crashes, timeouts and pipelines that Metal refused are valid only for the same macOS build.
 - `prep::CompileGuard`: crash memory. See the D3D12 section for a complete example.
-- `prep::IdentifyTool(path)`: identity of an external tool (real path + size + mtime). An update of the converter invalidates its cache by itself.
+- `prep::IdentifyTool(path)`: which build of an external tool this is (the Mach-O `LC_UUID`, or the SHA-256 of any other file). Never its path or date: moving, signing or restoring the converter keeps the cache, a new version redoes it.
 - `prep::PruneVersionDirs`: keeps the 3 most recent version folders (always the current one).
 
 ### D3D12 (wired)
@@ -141,7 +141,7 @@ Everything lives outside the `.app`, in the game's cache folder.
 | Translator identity = hash of its sources at build time, without bumping a version by hand | `cmake/translator_identity.cmake`, `D3D9TranslatorIdentity()` | `macky-core:vivid/shader-translation#translation-cache-keys-and-refusals` |
 | The identity goes into the MSL on disk and into the stamp of the pipeline archives | `shader_cache` (format 2), `ArchiveStamp` | same |
 | Negative cache: a refusal is stored with its reason and is not retranslated | `prep::NegativeCache`, `negative_msl.tsv` | `macky-core:vivid/shader-translation#translation-cache-keys-and-refusals` |
-| External tool identity (path + size + mtime) in the key | `prep::IdentifyTool`, `MscCliConverter::Identity` | `macky-core:vivid/gpu-pipelines-and-memory#pipeline-shader-and-library-caches-on-disk` |
+| External tool identity (its build, not its path or date) in the key | `prep::IdentifyTool`, `MscCliConverter::Identity` | `macky-core:vivid/gpu-pipelines-and-memory#pipeline-shader-and-library-caches-on-disk` |
 | Crash memory per pipeline + macOS build; 60 s cap | `prep::CompileGuard`, `pso_guard/`, AOT `guard/` | `macky-core:vivid/gpu-pipelines-and-memory#pipelines-off-the-render-thread-prewarm-and-warm-up` |
 | Pipelines off the render thread, draws put off and counted (optional) | `MACKY_PSO_ASYNC`, counters `put_off`, `timeouts` | same |
 | Write-once archives with a `.keys` index; stamp that does not match → discarded | `shader_aot.mm`, `metal_backend.mm` | `macky-core:nx2apple/pipelines-and-prewarm#pipeline-archive-files` |

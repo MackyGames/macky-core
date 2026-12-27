@@ -103,7 +103,7 @@ RunEnd StepList::RunPending(const std::function<void(const Object&, bool)>& say)
             if (key.empty()) key = s.key();  // known only now (what was copied, what was captured)
             if (key.empty() || !Remember(s.name, key)) return say(FailedLine(s.name, "write_error"), true), RunEnd::Failed;
         }
-        say(DoneLine(s.name), true);
+        say(DoneLine(s.name, end.detail), true);
     }
     say(Object().Text("result", "ready"), true);
     return RunEnd::Ready;

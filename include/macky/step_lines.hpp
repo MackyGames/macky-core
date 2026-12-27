@@ -35,7 +35,7 @@ private:
 
 // The four lines of a step, for whoever has to keep or repeat them.
 Object RunningLine(const std::string& step, uint64_t done = 0, uint64_t total = 0, const std::string& detail = "");
-Object DoneLine(const std::string& step);
+Object DoneLine(const std::string& step, const std::string& detail = "");  // detail: done, but something was left out
 Object CancelledLine(const std::string& step);
 Object FailedLine(const std::string& step, const std::string& error, const std::string& detail = "");
 

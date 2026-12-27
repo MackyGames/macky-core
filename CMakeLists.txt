@@ -121,6 +121,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_hybrid.cpp
     src/x64_recomp/x64_guest_math.cpp
     src/x64_recomp/x64_guest_modules.cpp
+    src/x64_recomp/x64_code_capture.cpp
     src/x64_recomp/x64_lifter.cpp
     src/x64_recomp/x64_native.cpp
     src/x64_recomp/x64_concurrent.cpp
@@ -216,6 +217,7 @@ add_library(macky_core STATIC
     src/install/install.cpp
     src/install/step_lines.cpp
     src/install/step_list.cpp
+    src/install/copy_check.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -391,7 +393,8 @@ target_sources(macky_core PRIVATE
 set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 # ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
 target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp
-    src/render_core/frontends/d3d12/dxil_prep_converter.cpp)
+    src/render_core/frontends/d3d12/dxil_prep_converter.cpp
+    src/render_core/frontends/d3d12/graphics_step.cpp)
 # ---- end d3d12-msc ----
 
 # Tools and tests: ON only when macky-core is the top-level project. When a game pulls it in with
@@ -1480,6 +1483,11 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_step_list PRIVATE -UNDEBUG)
     add_dependencies(test_step_list macky_recomp)
     add_test(NAME step_list COMMAND test_step_list $<TARGET_FILE:macky_recomp>)
+
+    add_executable(test_copy_check tests/test_copy_check.cpp)
+    target_link_libraries(test_copy_check PRIVATE macky_core)
+    target_compile_options(test_copy_check PRIVATE -UNDEBUG)
+    add_test(NAME copy_check COMMAND test_copy_check)
 
     add_executable(test_prepare tests/test_prepare.cpp)
     target_link_libraries(test_prepare PRIVATE macky_core)

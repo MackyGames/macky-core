@@ -23,8 +23,8 @@ namespace macky::steps {
 
 struct StepEnd {
     enum class Kind { Done, Stopped, Failed } kind = Kind::Done;
-    std::string error, detail;  // stable code and technical detail, only for Failed
-    static StepEnd Ok() { return {}; }
+    std::string error, detail;  // stable code (only for Failed) and technical detail
+    static StepEnd Ok(std::string detail = "") { return {Kind::Done, "", std::move(detail)}; }
     static StepEnd Stop() { return {Kind::Stopped, "", ""}; }
     static StepEnd Fail(std::string error, std::string detail = "") { return {Kind::Failed, std::move(error), std::move(detail)}; }
 };

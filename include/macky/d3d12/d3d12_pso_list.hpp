@@ -163,6 +163,7 @@ struct D3D12PrepareStats {
     uint32_t rejected = 0;    // a stage the converter refused
     uint32_t not_buildable = 0;   // translated, but the gpu core cannot build it (tessellation, geometry ...)
     uint32_t remembered = 0;  // skipped by a verdict of an earlier run (crash, timeout, refusal), any stage
+    bool stopped = false;
     double seconds = 0.0;
     // Pipelines that did not get ready now. A remembered verdict is not news: the run that got it reported it.
     uint32_t Failed() const { return listed - std::min(listed, built + remembered); }
@@ -171,7 +172,7 @@ struct D3D12PrepareStats {
 // Opens <cache_dir>/d3d12_guard/ (next to pso_archive_d3d12): one CompileGuard + NegativeCache
 // shared by the converter (DxilTranslator::SetCompileGuard, keys "msc:<hash>") and the gpu core
 // (gpu::GpuCompiler::SetCompileGuard, keys "pso:<identity>"). The negative file is reset when
-// `tool_identity` (the translator's Identity(): converter version + library path/size/mtime) or
+// `tool_identity` (the translator's Identity(): converter version + the build of the library) or
 // kD3D12GuardVersion changes. Turns the markers a crashed run left into "crash" verdicts first
 // (RecoverCrashes); *recovered gets how many. nullptr when cache_dir is empty.
 constexpr const char* kD3D12GuardVersion = "d3d12-guard 1";
@@ -179,9 +180,12 @@ std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cac
                                                           size_t* recovered = nullptr);
 
 // Rebuilds every listed pipeline with `threads` workers (0 = hardware concurrency - 1, max 8).
-// The archive store of `device` should be open; flushes it at the end. `progress` is called from any worker, in no order.
+// The archive store of `device` should be open; it is flushed every kPrepareBatch pipelines, so a stop or a kill keeps
+// what was built. `progress` is called from any worker, in no order. `stop` is asked before each pipeline.
+constexpr size_t kPrepareBatch = 256;
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
                                         const DxilSourceStore& sources, unsigned threads = 0,
-                                        const std::function<void(uint32_t done, uint32_t total)>& progress = {});
+                                        const std::function<void(uint32_t done, uint32_t total)>& progress = {},
+                                        const std::function<bool()>& stop = {});
 
 } // namespace macky::d3d12

@@ -71,7 +71,12 @@ Object RunningLine(const std::string& step, uint64_t done, uint64_t total, const
     if (!detail.empty()) o.Text("detail", detail);
     return o;
 }
-Object DoneLine(const std::string& step) { return Object().Text("step", step).Text("state", "done"); }
+Object DoneLine(const std::string& step, const std::string& detail) {
+    Object o;
+    o.Text("step", step).Text("state", "done");
+    if (!detail.empty()) o.Text("detail", detail);
+    return o;
+}
 Object CancelledLine(const std::string& step) { return Object().Text("step", step).Text("state", "cancelled"); }
 Object FailedLine(const std::string& step, const std::string& error, const std::string& detail) {
     Object o;

@@ -145,19 +145,13 @@ std::string Describe(IRError* err, bool with_payload, std::string* reason) {
     return s;
 }
 
-// The loaded converter: install path, size and mtime of the image that holds IRCompilerCreate.
-// A converter update changes it even when IR_VERSION_* (the headers we built with) does not.
+// The build of the loaded converter (prep::ToolIdentity). A converter update changes it even when IR_VERSION_* (the
+// headers we built with) does not; moving the library into an app does not.
 std::string ConverterIdentity() {
     std::string id = "msc " + std::to_string(IR_VERSION_MAJOR) + "." + std::to_string(IR_VERSION_MINOR) + "." +
                      std::to_string(IR_VERSION_PATCH);
     Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&IRCompilerCreate), &info) && info.dli_fname) {
-        id += std::string(" ") + info.dli_fname;
-        struct stat st{};
-        if (::stat(info.dli_fname, &st) == 0)
-            id += " " + std::to_string(static_cast<long long>(st.st_size)) + " " +
-                  std::to_string(static_cast<long long>(st.st_mtimespec.tv_sec));
-    }
+    if (dladdr(reinterpret_cast<const void*>(&IRCompilerCreate), &info) && info.dli_fname) id += " " + prep::IdentifyTool(info.dli_fname).Key();
     return id;
 }
 
