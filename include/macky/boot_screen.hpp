@@ -87,6 +87,7 @@ struct State {
     bool reduce_motion = false; // macOS Reduce Motion: no travelling light, no falling pieces, fades instead
     std::string hint;           // what the player can do meanwhile ("Press Space to play now"); usually empty
     std::string count;          // "49 of 174 parts": follows the status on its line; apart, so VoiceOver reads the stage and not every part
+    bool detail_is_notice = false; // the detail is something to know, not a count: VoiceOver reads it with the status
 };
 
 /// The status line as it is drawn: the status and its count ("Preparing the game · 49 of 174 parts").

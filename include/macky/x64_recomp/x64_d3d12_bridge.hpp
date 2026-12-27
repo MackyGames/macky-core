@@ -63,6 +63,8 @@ struct X64D3d12BridgeConfig {
     std::string shader_cache_dir;
     // "Preparing the game" inside D3D12CreateDevice: pipelines done of the total. Any thread, in no order.
     std::function<void(uint32_t done, uint32_t total)> on_prepare;
+    // That step ended: how many pipelines failed (D3D12PrepareStats::Failed). Guest thread.
+    std::function<void(uint32_t failed)> on_prepared;
     // The first frame the game shows (a Present that worked). Guest thread.
     std::function<void()> on_first_present;
     // Print every bridged call (diagnostics).
