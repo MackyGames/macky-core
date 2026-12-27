@@ -409,7 +409,10 @@ MTLPrimitiveTopologyClass ToMtlTopologyClass(GpuPrimitive p) {
     return MTLPrimitiveTopologyClassTriangle;
 }
 
-constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+// Object and mesh: the draws of emulated hull / domain / geometry shaders. Left out of a barrier, they read buffers
+// that a copy recorded before the pass is still writing.
+constexpr MTLStages kRenderWork = MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh;
+constexpr MTLStages kAllWork = kRenderWork | MTLStageDispatch | MTLStageBlit;
 constexpr GpuTimeline kQueryPending = ~GpuTimeline(0);
 
 } // namespace
@@ -1996,7 +1999,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
         L.Note("\n  pass %s %ux%u colors %u depth %d", t ? static_cast<const TextureImpl*>(t)->tex.label.UTF8String : "none",
                t ? t->desc.width : 0, t ? t->desc.height : 0, d.color_count, d.depth_stencil != nullptr);
     }
-    L.OpenBarrier(L.render, MTLStageVertex | MTLStageFragment);
+    L.OpenBarrier(L.render, kRenderWork);
     {
         const GpuTexture* t = d.color_count && d.color[0].tex ? d.color[0].tex : d.depth_stencil;
         NSString* label = t ? static_cast<const TextureImpl*>(t)->tex.label : nil;
