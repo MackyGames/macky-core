@@ -111,6 +111,21 @@ std::string OneLine(std::string s) {
     return s;
 }
 
+// fs::remove_all deletes while it lists, and exFAT skips entries when a folder changes under the listing: it ends in
+// "Directory not empty" with most files still there. Here every folder is listed to the end first.
+bool RemoveTree(const fs::path& path) {
+    std::error_code ec;
+    if (fs::is_directory(fs::symlink_status(path, ec))) {
+        std::vector<fs::path> entries;
+        for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
+        if (ec) return false;
+        for (const auto& e : entries)
+            if (!RemoveTree(e)) return false;
+    }
+    fs::remove(path, ec);  // already gone is fine: macOS deletes "._name" together with "name"
+    return !ec;
+}
+
 } // namespace
 
 const char* ResultName(Result r) {
@@ -262,15 +277,13 @@ Result RemoveGame(const std::string& dest, const std::string& game_id) {
     Marker m;
     if (fs::is_symlink(dest, ec) || !ReadMarker(dest, &m) || m.game_id != game_id) return Result::NotOurs;
     // The marker goes last: a removal cut in the middle can be asked again.
-    for (fs::directory_iterator it(dest, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().filename() == kMarkerName) continue;
-        std::error_code failed;
-        fs::remove_all(it->path(), failed);
-        if (failed) return Result::NotWritable;
-    }
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(dest, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename() != kMarkerName) entries.push_back(it->path());
     if (ec) return Result::NotWritable;
-    fs::remove_all(dest, ec);
-    return ec ? Result::NotWritable : Result::Ok;
+    for (const auto& e : entries)
+        if (!RemoveTree(e)) return Result::NotWritable;
+    return RemoveTree(dest) ? Result::Ok : Result::NotWritable;
 }
 
 } // namespace macky::install
