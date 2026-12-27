@@ -28,6 +28,7 @@ C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static reco
 |---|---|
 | What is missing or what comes next | The [macky-core](https://github.com/orgs/MackyGames/projects/2) Project (repo `MackyGames/macky-core`): each task is a sub-issue of an epic; rules in *The board is GitHub Projects* of the root `AGENTS.md` |
 | Start the port of a new game (skeleton of `main()`, Sims 2 practices) | [docs/game-recipe.md](docs/game-recipe.md) |
+| The launcher of a game: shared layout, copying the player's copy, helper lines | [docs/launcher.md](docs/launcher.md) |
 | Architecture, CPU translation and phases | [PLAN.md](PLAN.md) |
 | Porting a new game: what exists and what is missing for its DirectX version | `knowledge/directx-versions/` (`ddraw-d3d7`, `d3d8`, `d3d9`, `d3d10-11`, `dxgi-d3d12`); `kb search "d3d9 gaps"` |
 | Preparing a game's shaders and pipeline cache | [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |

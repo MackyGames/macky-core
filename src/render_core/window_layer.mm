@@ -111,19 +111,22 @@ int ReadRememberedFullscreen(const std::string& state_dir) {
     return -1;
 }
 
-void RememberFullscreen(SDL_Window* window, const std::string& state_dir) {
-    if (!window || state_dir.empty()) return;
-    const bool on = WindowInNativeFullscreen(window);
+bool WriteRememberedFullscreen(const std::string& state_dir, bool on) {
     const std::string path = RememberedPath(state_dir);
     const std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::trunc);
-        if (!out) return;
         out << "# Full screen when the game last quit (MackyGames). Used when launch.cfg has no pantalla_completa=.\n"
             << "pantalla_completa=" << (on ? 1 : 0) << "\n";
-        if (!out) return;
+        out.flush();
+        if (!out) return false;
     }
-    std::rename(tmp.c_str(), path.c_str());
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+void RememberFullscreen(SDL_Window* window, const std::string& state_dir) {
+    if (!window || state_dir.empty()) return;
+    WriteRememberedFullscreen(state_dir, WindowInNativeFullscreen(window));
 }
 
 bool StartInNativeFullscreenIfWanted(SDL_Window* window, const std::string& state_dir, int configured) {
