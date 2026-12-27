@@ -5819,7 +5819,9 @@ void TestAomRetoldPrologue() {
                                     loading.want_h = pth;
                                     return;
                                 }
-                                SDL_SetWindowSize(it->second.win, ptw, pth);
+                                // In native full screen the window stays: as a borderless window over the whole screen, the
+                                // game's image is fitted to it and the mouse follows (WindowToClient).
+                                macky::ResizeWindowForGame(it->second.win, ptw, pth);
                                 int aw = 0, ah = 0;
                                 SDL_GetWindowSize(it->second.win, &aw, &ah);
                                 it->second.pt_w = aw;
