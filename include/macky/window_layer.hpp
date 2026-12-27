@@ -53,6 +53,7 @@ bool ResolveStartFullscreen(const char* env_value, int configured, int remembere
 // there is none. RememberFullscreen writes it from the window's state now (WindowInNativeFullscreen):
 // call it at the normal exit, before the window is destroyed. A crash keeps the previous value.
 int ReadRememberedFullscreen(const std::string& state_dir);
+bool WriteRememberedFullscreen(const std::string& state_dir, bool on); // a launcher's setting
 void RememberFullscreen(SDL_Window* window, const std::string& state_dir);
 
 // All of it for a game: resolves the choice (MACKY_PANTALLA_COMPLETA, `configured`, the remembered
