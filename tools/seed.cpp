@@ -7,7 +7,9 @@
 // The key file: --key, else $MACKY_SEED_KEY_FILE, else ~/Library/Application Support/MackyGames/keys/semilla.key.
 // It lives OUTSIDE every repo (mode 0600) and is never committed.
 #include "macky/ed25519.hpp"
+#ifdef __APPLE__
 #include "macky/app_update.hpp"
+#endif
 #include "macky/seed_update.hpp"
 
 #include <fcntl.h>
@@ -113,6 +115,7 @@ int main(int argc, char** argv) {
         std::cout << "version " << version << " ready in " << out << "\n";
         return 0;
     }
+#ifdef __APPLE__ // an app is packed and signed on a Mac; the seed tools also build on Linux
     if (cmd == "app") {
         const std::string app = argc > 2 ? argv[2] : "", out = opt("--out"), key = opt("--key", DefaultKeyFile());
         ed25519::Seed seed;
@@ -124,6 +127,7 @@ int main(int argc, char** argv) {
         std::cout << "update.json, its signature and the .zip are in " << out << "\n";
         return 0;
     }
+#endif
     std::cerr << "unknown command: " << cmd << "\n";
     return 2;
 }
