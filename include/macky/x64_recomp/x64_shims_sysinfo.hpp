@@ -36,6 +36,8 @@ X64CpuTopology QueryHostCpuTopology();
  *    required when the buffer is NULL or small.
  *  - GetActiveProcessorCount, GetMaximumProcessorCount, GetActiveProcessorGroupCount,
  *    GetMaximumProcessorGroupCount, GetNumaHighestNodeNumber, GetNumaNodeProcessorMask.
+ *  - GlobalMemoryStatusEx (64 bytes, dwLength must be 64), GlobalMemoryStatus and
+ *    GetPhysicallyInstalledSystemMemory from the Mac's real memory (hw.memsize, host_statistics64, vm.swapusage).
  * One package, one NUMA node, one processor group. `topology` overrides the host reading (tests).
  */
 void RegisterX64SysinfoShims(X64HybridExecutor& ex, std::optional<X64CpuTopology> topology = std::nullopt);

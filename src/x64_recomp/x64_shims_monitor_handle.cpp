@@ -6,10 +6,14 @@
 
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 
+#include "macky/x64_recomp/x64_shims_console.hpp"
+#include "macky/x64_recomp/x64_shims_imagehlp.hpp"
+
 #include "macky/dxgi/dxgi_device.hpp"
 #include "macky/win32_ui_system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +46,10 @@ struct Monitor {
     uint64_t handle = 0;
     std::string device;   // "\\.\DISPLAYn"
     int32_t rect[4] = {}; // left, top, right, bottom (pixels, virtual desktop)
+    uint32_t rotation = 1; // DXGI_MODE_ROTATION_* (1 = identity)
+    struct Mode { uint32_t width, height, hz; };
+    Mode current{};        // the current mode (hz rounded to the nearest integer)
+    std::vector<Mode> modes; // EnumDisplaySettings order: width, height, refresh ascending, no duplicates
 };
 
 // The only place that reads the screen list: dxgi::EnumerateOutputs() today. When DXGI moves the
@@ -64,6 +72,19 @@ public:
                 m.rect[1] = o.top;
                 m.rect[2] = o.right;
                 m.rect[3] = o.bottom;
+                m.rotation = o.rotation;
+                const auto hz = [](const dxgi::DXGI_RATIONAL& r) {
+                    return r.Denominator ? static_cast<uint32_t>((r.Numerator + r.Denominator / 2) / r.Denominator) : 60u;
+                };
+                m.current = {o.width, o.height, hz(o.refresh)};
+                for (const auto& d : o.modes) {
+                    const Monitor::Mode md{d.Width, d.Height, hz(d.RefreshRate)};
+                    const bool dup = std::any_of(m.modes.begin(), m.modes.end(), [&](const Monitor::Mode& x) {
+                        return x.width == md.width && x.height == md.height && x.hz == md.hz;
+                    });
+                    if (!dup) m.modes.push_back(md);
+                }
+                if (m.modes.empty() && m.current.width) m.modes.push_back(m.current);
                 monitors_.push_back(std::move(m));
             }
             taken_ = now;
@@ -133,10 +154,171 @@ uint64_t FromRect(MonitorList& list, const int32_t rect[4], uint32_t flags) {
 
 bool ReadRect(X64HybridExecutor& e, uint64_t va, int32_t rect[4]) { return va && e.ReadMem(va, rect, 16); }
 
+// ---- EnumDisplayDevices / EnumDisplaySettings ----------------------------------------------------
+
+std::string ReadWide(X64HybridExecutor& e, uint64_t va, size_t max_chars = 256) {
+    std::string out;
+    for (size_t i = 0; i < max_chars; ++i) {
+        uint16_t c = 0;
+        if (!e.ReadMem(va + 2 * i, &c, 2) || c == 0) break;
+        out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
+bool IEquals(const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
+// Writes `s` as a NUL-terminated CHAR / WCHAR array of `cap` elements at `buf` (truncated, always terminated).
+void PutString(uint8_t* buf, size_t cap, const std::string& s, bool wide) {
+    const size_t n = std::min(s.size(), cap - 1);
+    for (size_t i = 0; i < n; ++i) {
+        if (wide) { const uint16_t c = static_cast<unsigned char>(s[i]); std::memcpy(buf + 2 * i, &c, 2); }
+        else buf[i] = static_cast<uint8_t>(s[i]);
+    }
+}
+void Put32(uint8_t* buf, size_t off, uint32_t v) { std::memcpy(buf + off, &v, 4); }
+void Put16(uint8_t* buf, size_t off, uint16_t v) { std::memcpy(buf + off, &v, 2); }
+
+constexpr uint32_t kEddGetDeviceInterfaceName = 1;
+constexpr uint32_t kDisplayDeviceAttachedToDesktop = 1, kDisplayDevicePrimary = 4, kDisplayDeviceActive = 1, kDisplayDeviceAttached = 2;
+constexpr int32_t kEnumCurrentSettings = -1, kEnumRegistrySettings = -2;
+constexpr uint32_t kDmPosition = 0x20, kDmDisplayOrientation = 0x80, kDmBitsPerPel = 0x40000, kDmPelsWidth = 0x80000,
+                   kDmPelsHeight = 0x100000, kDmDisplayFrequency = 0x400000;
+
+void RegisterDisplayDevices(X64HybridExecutor& ex, std::shared_ptr<MonitorList> list) {
+    using H = X64HybridExecutor::ImportHandler;
+    const auto reg3 = [&](const char* fn, const H& h) {
+        ex.RegisterImport(fn, h);
+        ex.RegisterImport(std::string("user32.dll!") + fn, h);
+        ex.RegisterImport(std::string("api-ms-win-ntuser-sysparams-l1-1-0.dll!") + fn, h);
+    };
+
+    // BOOL EnumDisplayDevicesA/W(lpDevice, iDevNum, PDISPLAY_DEVICE, dwFlags). lpDevice NULL lists the adapters (one per
+    // output, "\\.\DISPLAYn"); a device name lists the monitors attached to it (one, iDevNum 0, "\\.\DISPLAYn\Monitor0").
+    // cb must cover everything up to DeviceKey (A: 296, W: 584 bytes); DeviceKey is written when cb covers it too (A: 424,
+    // W: 840). Past the last device -> FALSE with the last error untouched (loops end on it); a bad pointer or cb, or an
+    // unknown device name -> FALSE with ERROR_INVALID_PARAMETER. EDD_GET_DEVICE_INTERFACE_NAME makes a monitor's DeviceID
+    // its interface path.
+    const auto enum_devices = [list](bool wide) -> H {
+        return [list, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t dev_va = e.Arg(0), out = e.Arg(2);
+            const auto index = static_cast<uint32_t>(e.Arg(1));
+            const auto flags = static_cast<uint32_t>(e.Arg(3));
+            const size_t ch = wide ? 2 : 1;
+            const size_t o_str = 4 + 32 * ch, o_state = o_str + 128 * ch, o_id = o_state + 4, o_key = o_id + 128 * ch, full = o_key + 128 * ch;
+            auto fail = [&](uint32_t err) { if (err) SetLastError(e, err); Ret(cpu, 0); return true; };
+            uint32_t cb = 0;
+            if (!out || !e.ReadU32(out, cb) || cb < o_key) return fail(kErrorInvalidParameter);
+            const std::vector<Monitor>& ms = list->Get();
+            const Monitor* adapter = nullptr;
+            size_t adapter_index = 0;
+            if (dev_va) {
+                const std::string name = wide ? ReadWide(e, dev_va) : e.ReadCString(dev_va, 256);
+                for (size_t i = 0; i < ms.size(); ++i)
+                    if (IEquals(ms[i].device, name)) { adapter = &ms[i]; adapter_index = i; break; }
+                if (!adapter) return fail(kErrorInvalidParameter);
+                if (index != 0) return fail(0); // one monitor per adapter
+            } else {
+                if (index >= ms.size()) return fail(0);
+                adapter = &ms[index];
+                adapter_index = index;
+            }
+            std::vector<uint8_t> buf(full, 0);
+            Put32(buf.data(), 0, cb);
+            const std::string idx = std::to_string(adapter_index);
+            const std::string four = std::string(4 - std::min<size_t>(4, idx.size()), '0') + idx;
+            if (!dev_va) {
+                PutString(buf.data() + 4, 32, adapter->device, wide);
+                PutString(buf.data() + o_str, 128, "Apple GPU", wide);
+                Put32(buf.data(), o_state, kDisplayDeviceAttachedToDesktop | (adapter_index == 0 ? kDisplayDevicePrimary : 0u));
+                PutString(buf.data() + o_id, 128, "PCI\\VEN_106B&DEV_0000&SUBSYS_00000000&REV_00", wide);
+                PutString(buf.data() + o_key, 128,
+                          "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{5D2F8A1B-7E60-4B6A-9C3E-A7C9B8E24F1D}\\" + four, wide);
+            } else {
+                PutString(buf.data() + 4, 32, adapter->device + "\\Monitor0", wide);
+                PutString(buf.data() + o_str, 128, "Generic PnP Monitor", wide);
+                Put32(buf.data(), o_state, kDisplayDeviceActive | kDisplayDeviceAttached);
+                PutString(buf.data() + o_id, 128,
+                          (flags & kEddGetDeviceInterfaceName)
+                              ? "\\\\?\\DISPLAY#Default_Monitor#1&0&UID" + idx + "#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                              : "MONITOR\\DEFAULT_MONITOR\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\" + four,
+                          wide);
+                PutString(buf.data() + o_key, 128,
+                          "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\" + four, wide);
+            }
+            if (!e.WriteMem(out + 4, buf.data() + 4, std::min<size_t>(cb, full) - 4)) return fail(kErrorInvalidParameter);
+            Ret(cpu, 1);
+            return true;
+        };
+    };
+    reg3("EnumDisplayDevicesA", enum_devices(false));
+    reg3("EnumDisplayDevicesW", enum_devices(true));
+
+    // BOOL EnumDisplaySettings[Ex]A/W(lpszDeviceName, iModeNum, LPDEVMODE, [dwFlags]). NULL names the primary display.
+    // iModeNum 0.. walks the modes of the output (32 bpp, width/height/refresh ascending); ENUM_CURRENT_SETTINGS (-1) and
+    // ENUM_REGISTRY_SETTINGS (-2) give the current mode, with position and orientation. The end of the list -> FALSE with
+    // the last error untouched. DEVMODEA is 156 bytes, DEVMODEW 220; dmSize and dmDriverExtra are written back.
+    const auto enum_settings = [list](bool wide) -> H {
+        return [list, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t name_va = e.Arg(0), out = e.Arg(2);
+            const auto mode = static_cast<int32_t>(e.Arg(1));
+            const size_t ch = wide ? 2 : 1;
+            // Offsets that follow dmFormName[32] move by 32 * ch bytes.
+            const size_t o_fields = 32 * ch + 8, o_pos = o_fields + 4;
+            const size_t o_orientation = o_pos + 8, o_formname = o_orientation + 8 + 2 * 5; // color, duplex, yres, tt, collate
+            const size_t o_logpix = o_formname + 32 * ch, o_bpp = o_logpix + 2, o_w = o_bpp + 4, o_h = o_w + 4, o_flags = o_h + 4,
+                         o_freq = o_flags + 4, full = o_freq + 4 + 8 * 4; // ICM method/intent, media, dither, reserved x2, panning x2
+            auto fail = [&](uint32_t err) { if (err) SetLastError(e, err); Ret(cpu, 0); return true; };
+            if (!out) return fail(kErrorInvalidParameter);
+            const std::vector<Monitor>& ms = list->Get();
+            const Monitor* m = nullptr;
+            if (name_va) {
+                const std::string name = wide ? ReadWide(e, name_va) : e.ReadCString(name_va, 256);
+                for (const Monitor& c : ms) if (IEquals(c.device, name)) { m = &c; break; }
+                if (!m) return fail(kErrorInvalidParameter);
+            } else if (!ms.empty()) {
+                m = &ms.front();
+            }
+            if (!m) return fail(kErrorInvalidParameter);
+            const bool current = mode == kEnumCurrentSettings || mode == kEnumRegistrySettings;
+            if (!current && (mode < 0 || static_cast<size_t>(mode) >= m->modes.size())) return fail(mode < 0 ? kErrorInvalidParameter : 0);
+            const Monitor::Mode& md = current ? m->current : m->modes[static_cast<size_t>(mode)];
+            std::vector<uint8_t> buf(full, 0);
+            PutString(buf.data(), 32, m->device, wide);
+            Put16(buf.data(), 32 * ch, 0x0401);                          // dmSpecVersion (DM_SPECVERSION)
+            Put16(buf.data(), 32 * ch + 4, static_cast<uint16_t>(full)); // dmSize
+            uint32_t fields = kDmBitsPerPel | kDmPelsWidth | kDmPelsHeight | kDmDisplayFrequency;
+            if (current) {
+                fields |= kDmPosition | kDmDisplayOrientation;
+                Put32(buf.data(), o_pos, static_cast<uint32_t>(m->rect[0]));
+                Put32(buf.data(), o_pos + 4, static_cast<uint32_t>(m->rect[1]));
+                Put32(buf.data(), o_orientation, m->rotation >= 2 && m->rotation <= 4 ? m->rotation - 1 : 0); // DMDO_DEFAULT/90/180/270
+            }
+            Put32(buf.data(), o_fields, fields);
+            Put32(buf.data(), o_bpp, 32);
+            Put32(buf.data(), o_w, md.width);
+            Put32(buf.data(), o_h, md.height);
+            Put32(buf.data(), o_freq, md.hz);
+            if (!e.WriteMem(out, buf.data(), full)) return fail(kErrorInvalidParameter);
+            Ret(cpu, 1);
+            return true;
+        };
+    };
+    reg3("EnumDisplaySettingsA", enum_settings(false));
+    reg3("EnumDisplaySettingsW", enum_settings(true));
+    reg3("EnumDisplaySettingsExA", enum_settings(false));
+    reg3("EnumDisplaySettingsExW", enum_settings(true));
+}
+
 void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     using H = X64HybridExecutor::ImportHandler;
     auto list = std::make_shared<MonitorList>();
     auto reg = [&](const char* name, H h) { ex.RegisterImport(name, std::move(h)); };
+    RegisterDisplayDevices(ex, list);
 
     // HMONITOR MonitorFromPoint(POINT pt, DWORD flags): the POINT travels by value in RCX (x low, y high).
     reg("MonitorFromPoint", [list](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -216,7 +398,58 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     // BOOL EnumDisplayMonitors(HDC, LPCRECT clip, MONITORENUMPROC, LPARAM): with no DC model every HDC
     // is the screen, so the rectangle handed to the callback is the monitor's own (intersected with
     // `clip` when given; a monitor outside it is skipped). Stops at the first callback that returns 0.
-    auto enum_monitors = [list](X64CpuState& cpu, X64HybridExecutor& e) {
+    //
+    // AoMRT_s.exe's anti-tamper runs code from inside that callback which resolves kernel32!SetConsoleCtrlHandler by name
+    // hash over the loader's export tables (a miss is cached as 0 and tail-jumped to: rip 0). Publishing the export at
+    // registration would change the tables the game walks during startup (the step budget of the earlier clock check
+    // moves), so it happens here, once, at the first EnumDisplayMonitors, the first moment the game can need it.
+    // The same goes for the OpenEvent / OpenMutex / OpenSemaphore and file-mapping families (x64_shims_crt.cpp): the anti-tamper thread that
+    // starts a little later resolves OpenEventW (hash 0xfdf4656c5923183c, L"DBWIN_BUFFER_READY") the same way.
+    auto published = std::make_shared<bool>(false);
+    auto enum_monitors = [list, published](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!*published) {
+            *published = true;
+            for (const char* fn : {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
+                                   "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
+                                   "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx",
+                                   "UnmapViewOfFile", "BaseGetNamedObjectDirectory", "ReadProcessMemory",
+                                   "WriteProcessMemory", "PowerCreateRequest", "PowerSetRequest", "PowerClearRequest",
+                                   "SetThreadExecutionState"}) {
+                e.AddLoaderExport("kernel32.dll", fn);
+                e.AddLoaderExport("kernelbase.dll", fn);
+            }
+            // ntdll: the callback resolves the DLL-notification pair by hash (a miss is tail-jumped to: rip 0). Names start
+            // with Ldr, so they do not take part in the Nt*/Zw* syscall numbering.
+            e.AddLoaderExport("ntdll.dll", "LdrRegisterDllNotification");
+            e.AddLoaderExport("ntdll.dll", "LdrUnregisterDllNotification");
+            // dbghelp / imagehlp / ntdll image helpers: the callback resolves ImageNtHeader (FNV-1a 0xa943136a665deafd, wrapper
+            // 0x1438c7350, called from 0x1438b1b4d with an image base) the same way; a miss is tail-jumped to: rip 0.
+            PublishX64ImageHlpExports(e);
+            // kernel32 console family: the main thread (0x1437ec9c7) resolves GetConsoleWindow (hash 0xb7e62d30110fc1b0, wrapper
+            // 0x1438c4ed0) the same way; a miss is cached as 0 and tail-jumped to: rip 0.
+            PublishX64ConsoleExports(e);
+            // user32: the anti-tamper's window-scanning thread (0x1020) resolves GetShellWindow (hash 0x5baf20486d6dc273,
+            // wrapper 0x1438c61c8, cached at 0x1453fe960) and its siblings the same way: a miss is cached as 0 and tail-jumped to.
+            // None of these is imported by the exe, so they are exported here, after the clock check, not at registration.
+            for (const char* fn : {"GetShellWindow", "GetWindowThreadProcessId", "IsWindowVisible", "GetParent", "GetAncestor",
+                                   "GetWindow", "IsWindowEnabled", "IsZoomed", "GetWindowTextA", "GetWindowTextW",
+                                   "GetWindowTextLengthA", "GetWindowTextLengthW", "CallWindowProcA", "CallWindowProcW",
+                                   "GetDesktopWindow", "GetWindowRect", "GetClientRect", "ClientToScreen", "ScreenToClient",
+                                   "GetCursorPos", "SetCursorPos", "SetCapture", "GetForegroundWindow", "GetKeyState",
+                                   "GetAsyncKeyState", "ShowWindow",
+                                   // window enumeration: wrapper 0x1438c43a0 resolves EnumWindows (hash 0xd2be6263b1398dbd) from the
+                                   // callback thread 0x1028; GetClassNameW (0x51321b68af96ef7f) is its sibling
+                                   "EnumWindows", "EnumChildWindows", "EnumThreadWindows", "GetClassNameA", "GetClassNameW",
+                                   // the EnumWindows callback reads each window's style (GetWindowLongPtrA, hash 0x40d99f84f85ef56c, with
+                                   // GWL_STYLE on Progman) and layered state (GetLayeredWindowAttributes, 0x066adc4512ee3090)
+                                   "GetWindowLongA", "GetWindowLongW", "GetWindowLongPtrA", "GetWindowLongPtrW",
+                                   "GetLayeredWindowAttributes", "IsWindow", "IsChild", "GetWindowPlacement",
+                                   // display enumeration: wrapper 0x1438c4058 resolves EnumDisplayDevicesW (hash 0x27ec59b77a77ed0a)
+                                   "EnumDisplayDevicesA", "EnumDisplayDevicesW", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
+                                   "EnumDisplaySettingsExA", "EnumDisplaySettingsExW"}) {
+                e.AddLoaderExport("user32.dll", fn);
+            }
+        }
         const uint64_t hdc = e.Arg(0), clip_va = e.Arg(1), fn = e.Arg(2), data = e.Arg(3);
         int32_t clip[4];
         const bool has_clip = clip_va != 0;
@@ -346,6 +579,7 @@ void RegisterHandles(X64HybridExecutor& ex, X64HandleOps ops) {
 } // namespace
 
 void RegisterX64MonitorAndHandleShims(X64HybridExecutor& ex, X64HandleOps handles, X64WindowRectFn window_rect) {
+    RegisterX64ImageHlpShims(ex);
     RegisterMonitors(ex, std::move(window_rect));
     RegisterHandles(ex, std::move(handles));
 }

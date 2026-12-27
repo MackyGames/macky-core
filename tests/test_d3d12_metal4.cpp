@@ -382,6 +382,21 @@ int main() {
     assert(fence->SignalFromCpu(5) == S_OK && fence->GetCompletedValue() == 5);
     assert(fence->WaitForValue(4) == S_OK);
 
+    // ---- Device lost: macOS revokes GPU access after repeated hangs (last: there is no way back) -----
+    {
+        std::unique_ptr<D3D12Fence> after = device->CreateFence(0, 0);
+        assert(!gpu.Lost());
+        gpu.SimulateLossForTest();
+        gpu.Submit(gpu.BeginCommandList());
+        assert(queue->Signal(after.get(), 1) == S_OK);
+        assert(after->GetCompletedValue() == 0 && !gpu.Lost());   // a failed submission alone is not a loss
+        assert(swap->Present(0, 0) == S_OK);
+        assert(after->WaitForValue(1) == S_OK);                   // used to wait forever
+        assert(gpu.Lost() && after->GetCompletedValue() == UINT64_MAX);
+        assert(swap->Present(0, 0) == DXGI_ERROR_DEVICE_REMOVED);
+        std::printf("[test_d3d12_metal4] device lost: no wait hangs, Present answers DEVICE_REMOVED OK\n");
+    }
+
     std::printf("[test_d3d12_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(gpu.CompletedValue()));
     return 0;
 }

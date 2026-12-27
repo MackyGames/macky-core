@@ -18,6 +18,7 @@ They used to be copied in `sims2-mac/src/main.cpp`. The game now supplies only w
 | Summary | `X86RunSummary` | The `x86: N steps in S s` line with the lifted-code counters | Nothing |
 | Prepare | `macky/prepare_screen.hpp` | "Preparing the game" over `macky::prepare`: no Command Line Tools, "play now", pipelines in the title | `recomp_args` (e.g. `--lift-section .securom`) or the decrypted snapshot |
 | Boot screen | `macky/boot_screen_d3d9.hpp` | `boot_screen` over the host's own D3D9 device, redrawn only on change | Its `Style` (logo, colors) |
+| Loading bar | `macky/progress_plan.hpp`, `macky/loading_overlay.hpp` | One bar for the whole start, each stage as long as it really takes on this Mac; VoiceOver; the stone wall over an x64 game's window ([details](preparacion-y-cache.md#one-bar-for-the-whole-start-mackyprogress)) | Its stages with measured defaults, and its look |
 | Registry | `macky/win32_registry.hpp` | `RegSetSz`, `RegSetDword`, `EnableHkcuPersistenceIn(state_dir)` | The keys its real installer writes |
 
 What stays in Sims 2 because it is its own: EA's registry seeding, the engine's 10 px margin (`GameContentSize`, 0x696235), `userProps.xml`, skipping the intro, the Delete key, Cmd+A as its select sequence, the language mapping, preparing its shaders from `Materials.package`, and its CPU translator (the coverage module).

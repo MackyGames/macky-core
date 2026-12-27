@@ -37,9 +37,11 @@
 
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/prepare.hpp"
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
 #include <spawn.h>
@@ -71,7 +73,8 @@ namespace {
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --out <output.dylib> [--coverage <coverage_dir>] [--static]\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
-                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n";
+                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n"
+                 "       macky_recomp <game's pe32+.dll> --dll-cache <dir> [--image-base 0xVA] [--jobs J]\n";
 }
 
 std::string Quote(const std::string& s) { // POSIX shell single quotes
@@ -187,7 +190,10 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 
     const char* cxx_env = std::getenv("CXX");
     const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
-    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+    // -mno-outline: at -O2 clang moves repeated sequences to OUTLINED_FUNCTION_n (its size saving for arm64). Translated code
+    // is nothing but repeated sequences, and in a module past the 128 MB reach of a branch each of those calls goes through a
+    // chain of linker islands: 75 % of the time of AoM Retold's render thread (docs/hilos-invitados-estudio.md 12.2e).
+    const std::string cflags = "-std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
 
     size_t dirty = 0;
     for (const auto& u : units) dirty += u.dirty;
@@ -314,7 +320,7 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
               << "  relocations: " << st.reloc_targets << " DIR64 targets in code, " << st.roots_from_relocs << " new roots, "
               << st.relocs_inside_pdata << " inside .pdata functions, " << st.relocs_not_code << " not code\n"
               << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
-              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
+              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.inner_entries << " jumped into by other chunks, " << st.too_big << " too big, " << st.empty
               << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
               << "  instructions " << st.instructions << ": native " << st.native << " (" << pct(st.native, st.instructions)
               << "), step hook " << st.stepped << " (" << pct(st.stepped, st.instructions) << "), exits " << st.exits << "\n"
@@ -340,7 +346,8 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
 }
 
 int main(int argc, char** argv) {
-    std::string exe, coverage_dir, out, work_dir, image_snapshot;
+    std::string exe, coverage_dir, out, work_dir, image_snapshot, dll_cache;
+    uint64_t image_base = 0; // --image-base: a PE32+ relocated there first
     std::vector<std::string> extra_sections;
     std::vector<uint64_t> explain_vas; // 64-bit: PE32+ code lives at 0x14xxxxxxx
     bool static_mode = false; // --static, or no --coverage: discover every function of .text
@@ -359,6 +366,8 @@ int main(int argc, char** argv) {
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
         else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
+        else if (a == "--dll-cache") { if (!value(dll_cache)) return Usage(), 1; }
+        else if (a == "--image-base") { if (!value(v)) return Usage(), 1; image_base = std::strtoull(v.c_str(), nullptr, 0); }
         else if (a == "--progress") progress = true;
         else if (a == "--static") static_mode = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
@@ -374,6 +383,11 @@ int main(int argc, char** argv) {
         else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
         else { Usage(); return 1; }
     }
+    if (!dll_cache.empty() && !exe.empty()) { // a game DLL: its place in the cache and its base come from its hash
+        const std::string sha = macky::prepare::Sha256FileHex(exe);
+        if (out.empty()) out = macky::X64GuestDllModulePath(dll_cache, exe, sha);
+        if (!image_base) image_base = macky::X64GuestDllModuleBase(sha);
+    }
     if (exe.empty() || (out.empty() && explain_vas.empty())) {
         Usage();
         return 1;
@@ -385,13 +399,18 @@ int main(int argc, char** argv) {
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
     auto report = [&](const char* stage, size_t done, size_t total) {
-        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
+        // On a line of its own: the "\r  compiled n/N" counter leaves its line open, and the reader matches from the start.
+        if (progress) std::cout << "\nMACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
     };
     report("analyze", 0, 1);
 
     {
         macky::Pe64Image pe64;
         if (pe64.LoadFromFile(exe)) {
+            if (image_base && !pe64.Rebase(image_base)) {
+                std::cerr << "[macky_recomp] --image-base: " << pe64.Error() << "\n";
+                return 1;
+            }
             if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
             return RunX64(pe64, exe, work_dir, out_given ? out : std::string(), max_funcs, chunk_funcs, jobs, report, t_start, image_snapshot, explain_vas);
         }

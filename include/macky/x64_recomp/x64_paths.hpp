@@ -53,6 +53,13 @@ struct GuestFileLookup {
     std::string dos;   // the drive path it names ("C:\...")
     std::string host;  // host path ("" when no path_map prefix covers dos)
     bool trailing_separator = false; // the name ended with '\' (only a directory may)
+    // The name is a device that does not exist (VM / hypervisor / sandbox driver): the object manager
+    // fails before any file system sees the open, so even a create disposition ends NAME_NOT_FOUND.
+    bool absent_device = false;
+    // The name carried an NTFS alternate data stream ("::$DATA" or ":name"); ads_stream is "" for the default stream.
+    // host/dos name the base file.
+    bool ads = false;
+    std::string ads_stream;
     std::string why;
     struct stat st {};
 

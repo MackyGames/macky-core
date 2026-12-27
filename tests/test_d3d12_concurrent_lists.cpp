@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -450,6 +451,72 @@ int main() {
         Finish(*dev);
         open.Check("open across the held case");
         std::printf("[test_d3d12_concurrent_lists] list held by a Wait while 40 others finish, released after OK\n");
+    }
+
+    // ---- 3b. Several threads at once, each on its own list; only Begin, Close and Execute take turns -------------
+    {
+        constexpr int kThreads = 6, kRounds = 150;
+        constexpr uint32_t kViews = 64;
+        auto shared = Buffer(*dev, D3D12_HEAP_TYPE_DEFAULT, 64 * kViews, D3D12_RESOURCE_STATE_COMMON);
+        std::vector<std::atomic<uint64_t>> ids(kRounds * kViews);   // the texture buffer of each view, the same for every thread
+        std::vector<std::unique_ptr<D3D12Resource>> buffers;
+        for (int i = 0; i < kRounds; ++i) buffers.push_back(Buffer(*dev, D3D12_HEAP_TYPE_DEFAULT, 64 * kViews, D3D12_RESOURCE_STATE_COMMON));
+        std::vector<Job> jobs(kThreads);
+        for (int i = 0; i < kThreads; ++i) jobs[i].Init(sh, D3D12_COMMAND_LIST_TYPE_DIRECT, 400 + i, i % 3);
+        std::mutex turn;
+        std::atomic<int> wrong{0}, ready{0};
+        std::vector<std::thread> ts;
+        for (int i = 0; i < kThreads; ++i)
+            ts.emplace_back([&, i] {
+                Job& j = jobs[i];
+                D3D12_DESCRIPTOR_HEAP_DESC hd;
+                hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                hd.NumDescriptors = 2 * kViews;
+                std::unique_ptr<D3D12DescriptorHeap> heap;
+                { const std::lock_guard<std::mutex> l(turn); heap = dev->CreateDescriptorHeap(hd); }
+                const size_t at = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+                const auto* e = reinterpret_cast<const D3D12GpuDescriptor*>(at);
+                for (int round = 0; round < kRounds; ++round) {
+                    ++ready;
+                    while (ready < kThreads * (round + 1)) std::this_thread::yield();   // the same new buffer at the same time
+                    gpu::GpuCommandList* raw;
+                    { const std::lock_guard<std::mutex> l(turn); j.Begin(); raw = gpu.BeginCommandList(); }
+                    std::vector<const uint8_t*> mine;
+                    for (uint32_t v = 0; v < kViews; ++v) {
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC ud;
+                        ud.Format = DXGI_FORMAT_R32_UINT;
+                        ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                        ud.u[0] = 16 * v;
+                        ud.u[2] = 16;
+                        dev->CreateUnorderedAccessView(buffers[round].get(), &ud, {at + v * sizeof(D3D12GpuDescriptor)});
+                        uint64_t none = 0;
+                        const uint64_t id = e[v].texture_view_id;
+                        if (!id || (!ids[round * kViews + v].compare_exchange_strong(none, id) && none != id)) ++wrong;
+                        gpu::GpuAllocation a = raw->Ring().Allocate(16 << 10, 256);   // blocks come and go between the lists
+                        std::memset(a.cpu, i + 1, 16 << 10);
+                        mine.push_back(static_cast<const uint8_t*>(a.cpu));
+                    }
+                    dev->CopyDescriptorsSimple(kViews, {at + kViews * sizeof(D3D12GpuDescriptor)}, {at}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    if (std::memcmp(e, e + kViews, kViews * sizeof(D3D12GpuDescriptor)) != 0) ++wrong;
+                    for (int n = 0; n < 3; ++n) j.Step(n);
+                    for (const uint8_t* m : mine)
+                        for (size_t b = 0; b < (16 << 10); b += 512) if (m[b] != i + 1) ++wrong;
+                    gpu::GpuTimeline done;
+                    {
+                        const std::lock_guard<std::mutex> l(turn);
+                        gpu.Submit(raw);
+                        assert(j.list->Close() == S_OK);
+                        Execute(*direct, j);
+                        done = direct->LastSubmitted();
+                        gpu.Wait(done);
+                    }
+                    j.Check("threads");
+                }
+            });
+        for (std::thread& t : ts) t.join();
+        Finish(*dev);
+        assert(wrong == 0);
+        std::printf("[test_d3d12_concurrent_lists] %d threads recorded %d lists each at once OK\n", kThreads, kRounds);
     }
 
     // ---- 4. Many lists: the allocator pool and the ring stay bounded ---------------------------------

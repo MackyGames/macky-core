@@ -42,9 +42,11 @@ BootScreenD3D9::~BootScreenD3D9() {
 
 void BootScreenD3D9::Draw(const boot_screen::State& state) {
     const auto now = std::chrono::steady_clock::now();
-    const bool text_changed = !drawn_ || state.status != last_.status || state.detail != last_.detail;
-    const bool motion_due = (state.progress != last_.progress || std::fabs(state.pulse - last_.pulse) > 0.02f) &&
-                            now - last_render_ >= std::chrono::milliseconds(50);
+    const bool text_changed = !drawn_ || state.status != last_.status || state.detail != last_.detail || state.hint != last_.hint || state.count != last_.count;
+    // A screen with its own clock (time_s) moves on its own; the rest only change with the progress and the pulse.
+    const bool moves = state.time_s != last_.time_s;
+    const bool changed = state.progress != last_.progress || std::fabs(state.pulse - last_.pulse) > 0.02f || state.stages.size() != last_.stages.size();
+    const bool motion_due = (moves || changed) && now - last_render_ >= std::chrono::milliseconds(state.reduce_motion ? 100 : moves ? 33 : 50);
     if (tex_ && (text_changed || motion_due)) {
         D3DLOCKED_RECT lr{};
         if (tex_->LockRect(0, &lr, nullptr, 0) == D3D_OK) {

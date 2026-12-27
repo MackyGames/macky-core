@@ -19,6 +19,8 @@ namespace macky {
 namespace {
 
 CAMetalLayer* FindIn(NSView* view) {
+    // The loading screen covers the game's view with its own (loading_overlay.mm): never the game's layer.
+    if ([view isKindOfClass:NSClassFromString(@"MackyLoadingView")]) return nil;
     if ([view.layer isKindOfClass:[CAMetalLayer class]]) return (CAMetalLayer*)view.layer;
     for (NSView* sub in view.subviews) {
         if (CAMetalLayer* l = FindIn(sub)) return l;

@@ -18,6 +18,7 @@
 // TextureMinLODClamp are always on, as in VIvid (msc.rs L86-95, L616): without them the converter
 // ignores the LOD bias and min-LOD clamp carried by descriptor entries. They are part of the key.
 
+#include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/shader_prep.hpp"
 
@@ -51,7 +52,9 @@ constexpr const char* kDeploymentTarget = "15.0.0";
 // 2: compatibility flags in the key, converter identity in the key, vertex inputs in the file.
 // 3: compute threadgroup size in the file.
 // 4: the output configuration (OutputConfig) in the key.
-constexpr uint32_t kCacheFormat = 4;
+// 5: geometry/tessellation emulation (flag, input topology and layout in the key; emulation
+//    reflection and the stage-in metallib in the file).
+constexpr uint32_t kCacheFormat = 5;
 constexpr uint32_t kCompatibilityFlags = IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp;
 static_assert(IR_VERSION_MAJOR >= 3, "Metal Shader Converter 3.0 is the floor (texture arrays, manual 4.0 p. 6-7)");
 constexpr uint32_t kCacheMagic = 0x58444B4Du;   // "MKDX"
@@ -274,7 +277,7 @@ public:
         std::vector<uint8_t> rs_blob;
         std::string err;
         if (rs && !SerializeRootSignature(*rs, rs_blob, err)) return 0;
-        return Key(dxil, size, stage, rs_blob);
+        return Key(dxil, size, stage, rs_blob, nullptr);
     }
     bool HasTranslation(uint64_t key) const override {
         {
@@ -287,6 +290,16 @@ public:
 
     DxilTranslation Translate(const uint8_t* dxil, size_t size, ShaderStage stage,
                               const RootSignatureDesc* rs) override {
+        return Run(dxil, size, stage, rs, nullptr);
+    }
+    DxilTranslation TranslateEmulated(const uint8_t* dxil, size_t size, ShaderStage stage, const RootSignatureDesc* rs,
+                                      const DxilEmulation& emu) override {
+        return Run(dxil, size, stage, rs, &emu);
+    }
+
+private:
+    DxilTranslation Run(const uint8_t* dxil, size_t size, ShaderStage stage, const RootSignatureDesc* rs,
+                        const DxilEmulation* emu) {
         DxilTranslation t;
         t.dxil_hash = DxilContentHash(dxil, size);
         IRCompiler* compiler = CompilerForThisThread();
@@ -301,7 +314,7 @@ public:
             t.reason = "root signature: serialize";
             return t;
         }
-        const uint64_t key = Key(dxil, size, stage, rs_blob);
+        const uint64_t key = Key(dxil, size, stage, rs_blob, emu);
         t.hash = key;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -373,6 +386,13 @@ public:
         IRCompilerSetGlobalRootSignature(compiler, root);
         IRCompilerIgnoreRootSignature(compiler, root != nullptr);
         ApplyOutputConfig(compiler, kOutputConfig);   // reset by the converter after each compile
+        // Emulation settings persist in the compiler (metal_irconverter.h): set on every compile,
+        // so a thread's compiler never carries one PSO's mode into the next.
+        IRCompilerEnableGeometryAndTessellationEmulation(compiler, emu != nullptr);
+        IRCompilerSetStageInGenerationMode(compiler, emu && stage == ShaderStage::Vertex
+                                                         ? IRStageInCodeGenerationModeUseSeparateStageInFunction
+                                                         : IRStageInCodeGenerationModeUseMetalVertexFetch);
+        IRCompilerSetInputTopology(compiler, static_cast<IRInputTopology>(emu ? emu->input_topology : 0u));
 
         // Guarded by `scope` above. The compile is synchronous and in-process, so the 60 s cap
         // cannot interrupt it: one that ran past it is recorded as a "timeout" verdict afterwards.
@@ -396,8 +416,13 @@ public:
             t.metallib.resize(IRMetalLibGetBytecodeSize(lib));
             IRMetalLibGetBytecode(lib, t.metallib.data());
         }
+        bool stage_in_failed = false;
         if (IRObjectGetReflection(out, irs, refl)) {
             if (const char* n = IRShaderReflectionGetEntryPointFunctionName(refl)) t.entry = n;
+            if (emu) {
+                t.emulated = true;
+                stage_in_failed = !ReflectEmulation(compiler, refl, stage, *emu, &t);
+            }
             if (stage == ShaderStage::Vertex) {
                 IRVersionedVSInfo vs{};
                 if (IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &vs)) {
@@ -420,6 +445,13 @@ public:
         IRShaderReflectionDestroy(refl);
         IRMetalLibBinaryDestroy(lib);
         IRObjectDestroy(out);
+        if (stage_in_failed) {
+            t.metallib.clear();
+            if (t.error.empty()) t.error = "stage-in function not synthesized";
+            t.reason = "emulation: " + t.error;
+            Log(stage, size, t.error);
+            return refuse(t);
+        }
         if (stage == ShaderStage::Compute && !t.metallib.empty() && !t.entry.empty() &&
             !(t.threadgroup_size[0] && t.threadgroup_size[1] && t.threadgroup_size[2])) {
             // Metal takes the size at each dispatch: without it the kernel cannot run.
@@ -446,11 +478,131 @@ public:
     }
 
 private:
+    // Emulation reflection of the converted stage into t->emulation; the vertex stage also gets its
+    // stage-in function, synthesized from its reflection and the PSO input layout (manual 4.0,
+    // "Visible function vertex fetch"). False (t->error set) when the stage-in cannot be made.
+    static bool ReflectEmulation(IRCompiler* compiler, IRShaderReflection* refl, ShaderStage stage,
+                                 const DxilEmulation& emu, DxilTranslation* t) {
+        DxilEmulationInfo& x = t->emulation;
+        switch (stage) {
+            case ShaderStage::Vertex: {
+                IRVersionedVSInfo vs{};
+                if (!IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &vs)) {
+                    t->error = "no vertex reflection";
+                    return false;
+                }
+                x.vs_output_size = vs.info_1_0.vertex_output_size_in_bytes;
+                // The converter's input names ("texcoord1") -> upper-case semantic + index, matched
+                // to the PSO's elements by SemanticHash like the plain path (BuildMetallibPipelineDesc).
+                IRVersionedInputLayoutDescriptor L{};
+                L.version = IRInputLayoutDescriptorVersion_1;
+                std::vector<std::string> names;
+                names.reserve(vs.info_1_0.num_vertex_inputs);
+                bool ok = vs.info_1_0.num_vertex_inputs <= 31;
+                for (size_t i = 0; ok && i < vs.info_1_0.num_vertex_inputs; ++i) {
+                    const std::string n = vs.info_1_0.vertex_inputs[i].name ? vs.info_1_0.vertex_inputs[i].name : "";
+                    size_t end = n.size();
+                    while (end > 0 && n[end - 1] >= '0' && n[end - 1] <= '9') --end;
+                    std::string base = n.substr(0, end);
+                    for (char& c : base) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+                    const uint32_t index = end < n.size() ? static_cast<uint32_t>(std::strtoul(n.c_str() + end, nullptr, 10)) : 0u;
+                    const uint32_t hash = SemanticHash(base);
+                    const DxilInputElement* e = nullptr;
+                    for (const DxilInputElement& c : emu.input_layout)
+                        if (c.semantic_hash == hash && c.semantic_index == index) e = &c;
+                    if (!e) {
+                        t->error = "vertex input " + n + " has no input element";
+                        ok = false;
+                        break;
+                    }
+                    names.push_back(base);
+                    IRInputElementDescriptor1& d = L.desc_1_0.inputElementDescs[i];
+                    d.semanticIndex = index;
+                    d.format = static_cast<IRFormat>(e->format);
+                    d.inputSlot = e->slot;
+                    d.alignedByteOffset = e->offset;
+                    d.instanceDataStepRate = e->per_instance ? e->step_rate : 0u;
+                    d.inputSlotClass = e->per_instance ? IRInputClassificationPerInstanceData
+                                                       : IRInputClassificationPerVertexData;
+                }
+                IRShaderReflectionReleaseVertexInfo(&vs);
+                if (!ok) return false;
+                L.desc_1_0.numElements = static_cast<uint32_t>(names.size());
+                for (size_t i = 0; i < names.size(); ++i) L.desc_1_0.semanticNames[i] = names[i].c_str();
+                IRMetalLibBinary* si = IRMetalLibBinaryCreate();
+                const bool made = IRMetalLibSynthesizeStageInFunction(compiler, refl, &L, si);
+                if (made) {
+                    t->stage_in_metallib.resize(IRMetalLibGetBytecodeSize(si));
+                    IRMetalLibGetBytecode(si, t->stage_in_metallib.data());
+                }
+                IRMetalLibBinaryDestroy(si);
+                if (!made || t->stage_in_metallib.empty()) {
+                    t->error = "IRMetalLibSynthesizeStageInFunction failed";
+                    return false;
+                }
+                // The object function the mesh pipeline takes (IRRuntimeNewGeometryEmulationPipeline).
+                t->entry += ".dxil_irconverter_object_shader";
+                return true;
+            }
+            case ShaderStage::Geometry: {
+                IRVersionedGSInfo gs{};
+                if (IRShaderReflectionCopyGeometryInfo(refl, IRReflectionVersion_1_0, &gs)) {
+                    x.gs_input_primitive = gs.info_1_0.input_primitive;
+                    x.gs_max_input_prims_per_mesh_tg = gs.info_1_0.max_input_primitives_per_mesh_threadgroup;
+                    x.gs_instance_count = gs.info_1_0.instance_count;
+                    IRShaderReflectionReleaseGeometryInfo(&gs);
+                }
+                return true;
+            }
+            case ShaderStage::Hull: {
+                IRVersionedHSInfo hs{};
+                if (IRShaderReflectionCopyHullInfo(refl, IRReflectionVersion_1_0, &hs)) {
+                    const IRHSInfo_1_0& h = hs.info_1_0;
+                    x.hs_input_control_points = h.input_control_point_count;
+                    x.hs_output_control_points = h.output_control_point_count;
+                    x.hs_output_control_point_size = h.output_control_point_size;
+                    x.hs_patches_per_object_tg = h.max_patches_per_object_threadgroup;
+                    x.hs_object_threads_per_patch = h.max_object_threads_per_patch;
+                    x.hs_domain = h.tessellator_domain;
+                    x.hs_partitioning = h.tessellator_partitioning;
+                    x.hs_output_primitive = h.tessellator_output_primitive;
+                    x.hs_patch_constants_size = h.patch_constants_size;
+                    x.hs_max_tessellation_factor = h.max_tessellation_factor;
+                    IRShaderReflectionReleaseHullInfo(&hs);
+                }
+                return true;
+            }
+            case ShaderStage::Domain: {
+                IRVersionedDSInfo ds{};
+                if (IRShaderReflectionCopyDomainInfo(refl, IRReflectionVersion_1_0, &ds)) {
+                    const IRDSInfo_1_0& d = ds.info_1_0;
+                    x.ds_domain = d.tessellator_domain;
+                    x.ds_max_input_prims_per_mesh_tg = d.max_input_prims_per_mesh_threadgroup;
+                    x.ds_input_control_points = d.input_control_point_count;
+                    x.ds_input_control_point_size = d.input_control_point_size;
+                    x.ds_patch_constants_size = d.patch_constants_size;
+                    IRShaderReflectionReleaseDomainInfo(&ds);
+                }
+                return true;
+            }
+            default: return true;   // pixel: nothing more than the plain conversion
+        }
+    }
+
     // The whole DXIL container (every part, HASH included: a rewritten shader is a new key even if
     // its HASH part was not updated, unlike D3DMetal's cache, MetalHorizon PASSATION-IA.md:724),
     // stage, serialized root signature, converter version, settings and the loaded library.
-    uint64_t Key(const uint8_t* dxil, size_t size, ShaderStage stage, const std::vector<uint8_t>& rs_blob) const {
+    uint64_t Key(const uint8_t* dxil, size_t size, ShaderStage stage, const std::vector<uint8_t>& rs_blob,
+                 const DxilEmulation* emu) const {
         uint64_t key = Fnv(0xcbf29ce484222325ull, dxil, size);
+        if (emu) {
+            // Emulated conversions get their own keys (another function set in the metallib). The
+            // input layout only shapes the vertex stage's stage-in function.
+            key = Fnv(key, "emu", 3);
+            key = Fnv(key, &emu->input_topology, sizeof(emu->input_topology));
+            if (stage == ShaderStage::Vertex)
+                for (const DxilInputElement& e : emu->input_layout) key = Fnv(key, &e, sizeof(e));
+        }
         const auto st = static_cast<uint8_t>(stage);
         key = Fnv(key, &st, 1);
         key = Fnv(key, rs_blob.data(), rs_blob.size());
@@ -473,8 +625,9 @@ private:
         std::snprintf(name, sizeof(name), "/%016llx.mkdx", static_cast<unsigned long long>(key));
         return cache_dir_ + name;
     }
-    // File: magic, format, u32 entry length, u32 vertex input count, u32 threadgroup size[3], entry,
-    // inputs (u32 attribute, u32 name length, name), metallib bytes. Only what the converter
+    // File: magic, format, u32 entry length, u32 vertex input count, u32 threadgroup size[3], u32
+    // emulated, u32 stage-in size, DxilEmulationInfo, entry, inputs (u32 attribute, u32 name length,
+    // name), stage-in metallib bytes, metallib bytes. Only what the converter
     // produced from the user's own copy; it lives in Application Support, never in the repo.
     bool LoadDisk(uint64_t key, DxilTranslation& t) const {
         if (cache_dir_.empty()) return false;
@@ -490,6 +643,13 @@ private:
         if (b.size() < at + sizeof(tg)) return false;
         std::memcpy(tg, b.data() + at, sizeof(tg));
         at += sizeof(tg);
+        uint32_t emu[2];   // emulated flag, stage-in metallib size
+        DxilEmulationInfo info;
+        if (b.size() < at + sizeof(emu) + sizeof(info)) return false;
+        std::memcpy(emu, b.data() + at, sizeof(emu));
+        at += sizeof(emu);
+        std::memcpy(&info, b.data() + at, sizeof(info));
+        at += sizeof(info);
         if (b.size() < at + h[2]) return false;
         std::string entry(reinterpret_cast<const char*>(b.data() + at), h[2]);
         at += h[2];
@@ -503,7 +663,12 @@ private:
             inputs.push_back({std::string(reinterpret_cast<const char*>(b.data() + at), v[1]), v[0]});
             at += v[1];
         }
+        if (b.size() < at + emu[1]) return false;
+        t.stage_in_metallib.assign(b.begin() + static_cast<long>(at), b.begin() + static_cast<long>(at + emu[1]));
+        at += emu[1];
         if (b.size() <= at) return false;
+        t.emulated = emu[0] != 0;
+        t.emulation = info;
         t.entry = std::move(entry);
         t.vertex_inputs = std::move(inputs);
         std::memcpy(t.threadgroup_size, tg, sizeof(tg));
@@ -519,12 +684,16 @@ private:
                                static_cast<uint32_t>(t.vertex_inputs.size())};
         blob.append(reinterpret_cast<const char*>(h), sizeof(h));
         blob.append(reinterpret_cast<const char*>(t.threadgroup_size), sizeof(t.threadgroup_size));
+        const uint32_t emu[2] = {t.emulated ? 1u : 0u, static_cast<uint32_t>(t.stage_in_metallib.size())};
+        blob.append(reinterpret_cast<const char*>(emu), sizeof(emu));
+        blob.append(reinterpret_cast<const char*>(&t.emulation), sizeof(t.emulation));
         blob += t.entry;
         for (const DxilVertexInput& v : t.vertex_inputs) {
             const uint32_t x[2] = {v.attribute, static_cast<uint32_t>(v.name.size())};
             blob.append(reinterpret_cast<const char*>(x), sizeof(x));
             blob += v.name;
         }
+        blob.append(reinterpret_cast<const char*>(t.stage_in_metallib.data()), t.stage_in_metallib.size());
         blob.append(reinterpret_cast<const char*>(t.metallib.data()), t.metallib.size());
         const std::string path = PathFor(key);
         char suffix[40];
@@ -585,13 +754,19 @@ bool MetalShaderConverterRootLayout(const RootSignatureDesc& desc, RootArgumentL
         if (e) IRErrorDestroy(e);
         return false;
     }
-    // One location per root parameter, in parameter order (measured with MSC 4.0.3).
+    // One location per root parameter, in parameter order, then one for the static sampler table when
+    // there are static samplers (measured with MSC 4.0.3).
     std::vector<IRResourceLocation> loc(IRRootSignatureGetResourceCount(rs));
     IRRootSignatureGetResourceLocations(rs, loc.data());
     IRRootSignatureDestroy(rs);
     RootArgumentLayout l;
     uint32_t end = 0;
     for (size_t i = 0; i < loc.size(); ++i) {
+        if (i == desc.params.size() && !desc.samplers.empty()) {
+            l.static_samplers = loc[i].topLevelOffset;
+            end = std::max(end, l.static_samplers + static_cast<uint32_t>(loc[i].sizeBytes));
+            continue;
+        }
         RootArgumentLayout::Param p;
         p.type = i < desc.params.size() ? desc.params[i].type : ~0u;
         p.offset = loc[i].topLevelOffset;

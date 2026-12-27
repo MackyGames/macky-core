@@ -92,12 +92,16 @@ add_library(macky_core STATIC
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/render_core/gpu/gpu_metal4.mm
+    src/render_core/gpu/tessellator_tables.cpp
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
+    src/render_core/frontends/dxgi/present_dump.cpp
     src/render_core/frontends/dxgi/dxgi_metal.mm
     src/render_core/frontends/d3d12/d3d12_device.cpp
+    src/render_core/frontends/d3d12/d3d12_frame_trace.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
     src/render_core/frontends/d3d12/dxil_translator.cpp
+    src/render_core/frontends/d3d12/hlsl_compiler_dxc.cpp
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/shader_ir_msl.cpp
@@ -120,20 +124,67 @@ add_library(macky_core STATIC
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
+    src/x64_recomp/x64_guest_math.cpp
+    src/x64_recomp/x64_guest_modules.cpp
     src/x64_recomp/x64_lifter.cpp
     src/x64_recomp/x64_native.cpp
+    src/x64_recomp/x64_concurrent.cpp
+    src/x64_recomp/x64_shims_inline.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
+    src/x64_recomp/x64_shims_imagehlp.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
+    src/x64_recomp/x64_shims_version.cpp
+    src/x64_recomp/x64_shims_osversion.cpp
+    src/x64_recomp/x64_shims_winmm.cpp
+    src/x64_recomp/x64_shims_xinput.cpp
+    src/x64_recomp/x64_steam_isolation.cpp
+    src/x64_recomp/x64_shims_com.cpp
+    src/x64_recomp/x64_shims_wasapi.cpp
+    src/audio/host_output_coreaudio.cpp
+    src/audio/bed_output.cpp
+    src/audio/spatial.cpp
+    src/x64_recomp/x64_shims_winrt.cpp
+    src/x64_recomp/x64_shims_msxml_sax.cpp
+    src/x64_recomp/x64_shims_wic.cpp
+    src/x64_recomp/x64_shims_oleaut32.cpp
+    src/x64_recomp/x64_shims_bugsplat.cpp
+    src/x64_recomp/x64_shims_steam_api.cpp
+    src/x64_recomp/x64_shims_shell32.cpp
     src/x64_recomp/x64_shims_iphlpapi.cpp
+    src/x64_recomp/x64_shims_ws2_32.cpp
+    src/x64_recomp/x64_shims_bcrypt.cpp
+    src/x64_recomp/x64_shims_crypt32.cpp
+    src/x64_recomp/x64_shims_sspi.cpp
+    src/x64_recomp/x64_shims_winhttp.cpp
+    src/x64_recomp/x64_shims_wininet.cpp
+    src/x64_recomp/x64_shims_win32_ops.cpp
+    src/x64_recomp/x64_child_process.cpp
     src/x64_recomp/x64_shims_locale.cpp
+    src/x64_recomp/x64_shims_crt_fs.cpp
+    src/x64_recomp/x64_shims_crt_env.cpp
+    src/x64_recomp/x64_shims_crt_convert.cpp
+    src/x64_recomp/x64_shims_crt_errmsg.cpp
+    src/x64_recomp/x64_shims_crt_stdio.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp
     src/x64_recomp/x64_shims_user32_windows.cpp
+    src/x64_recomp/x64_shims_gdi32.cpp
+    src/x64_recomp/x64_gdi_text.cpp
+    src/x64_recomp/x64_shims_imm32.cpp
+    src/x64_recomp/x64_shims_console.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
+    src/x64_recomp/x64_files.cpp
     src/x64_recomp/x64_time.cpp
     src/x64_recomp/x64_random.cpp
+    src/x64_recomp/x64_shims_msvcp140_locale.cpp
+    src/x64_recomp/x64_shims_msvcp140_iostream.cpp
+    src/x64_recomp/x64_shims_msvcp140_ppl.cpp
+    src/x64_recomp/x64_shims_vcruntime_rtti.cpp
+    src/x64_recomp/x64_shims_threadpool.cpp
+    src/x64_recomp/x64_shims_fibers.cpp
+    src/x64_recomp/x64_shims_win32_sysmisc.cpp
     src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
@@ -179,6 +230,7 @@ add_library(macky_core STATIC
     src/game_host/game_guest.cpp
     src/game_host/game_input.cpp
     src/game_host/x86_game_host.cpp
+    src/game_host/x64_game_host.cpp
     src/game_host/prepare_screen.cpp
     src/game_host/boot_screen_d3d9.cpp
     src/shared_cache/state.cpp
@@ -207,6 +259,7 @@ set_source_files_properties(
 
 set_source_files_properties(
     src/render_core/gpu/gpu_metal4.mm
+    src/render_core/gpu/tessellator_tables.cpp
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc -mmacosx-version-min=26.0"
 )
@@ -260,6 +313,8 @@ find_path(MACKY_METAL_IRCONVERTER_INCLUDE metal_irconverter/metal_irconverter.h 
 if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
     message(STATUS "Metal Shader Converter: ${MACKY_METAL_IRCONVERTER_LIB}")
     target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/dxil_translator_msc.cpp)
+    set_source_files_properties(src/render_core/gpu/tessellator_tables.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${MACKY_METAL_IRCONVERTER_INCLUDE}")
     set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator_msc.cpp
         PROPERTIES INCLUDE_DIRECTORIES "${MACKY_METAL_IRCONVERTER_INCLUDE}")
     set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator.cpp
@@ -269,6 +324,36 @@ if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
     target_link_libraries(macky_core PUBLIC "${MACKY_METAL_IRCONVERTER_LIB}")
 else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
+endif()
+
+# Optional: Microsoft's DirectX Shader Compiler (HLSL -> DXIL) for d3dcompiler_47.dll!D3DCompile
+# (include/macky/d3d12/hlsl_compiler.hpp). Never linked: libdxcompiler is opened with dlopen at the
+# first runtime compile, from $MACKY_DXC_LIB or this path. Build it outside the repo (default search:
+# ../.deps/DirectXShaderCompiler/build/lib). Without it D3DCompile stays an unsupported import.
+find_library(MACKY_DXC_LIB dxcompiler
+    PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../.deps/DirectXShaderCompiler/build/lib" NO_DEFAULT_PATH)
+if(MACKY_DXC_LIB)
+    message(STATUS "DirectX Shader Compiler (dlopen): ${MACKY_DXC_LIB}")
+    set_source_files_properties(src/render_core/frontends/d3d12/hlsl_compiler_dxc.cpp
+        PROPERTIES COMPILE_DEFINITIONS "MACKY_DXC_LIB_PATH=\"${MACKY_DXC_LIB}\"")
+else()
+    message(STATUS "DirectX Shader Compiler not found: D3DCompile needs MACKY_DXC_LIB at runtime")
+endif()
+
+# Optional: OpenSSL 3 (Apache 2.0), linked statically, for Schannel DTLS in the x64 SSPI shims
+# (src/x64_recomp/x64_shims_sspi.cpp, PlayFab Party). Default: Homebrew's openssl@3. Without it Schannel stays a clear
+# SEC_E_SECPKG_NOT_FOUND wall (logged), never a crash.
+set(MACKY_OPENSSL_ROOT "/opt/homebrew/opt/openssl@3" CACHE PATH "OpenSSL 3 prefix with lib/libssl.a, lib/libcrypto.a, include/")
+find_path(MACKY_OPENSSL_INCLUDE openssl/ssl.h PATHS "${MACKY_OPENSSL_ROOT}/include" NO_DEFAULT_PATH)
+find_library(MACKY_OPENSSL_SSL_LIB NAMES libssl.a PATHS "${MACKY_OPENSSL_ROOT}/lib" NO_DEFAULT_PATH)
+find_library(MACKY_OPENSSL_CRYPTO_LIB NAMES libcrypto.a PATHS "${MACKY_OPENSSL_ROOT}/lib" NO_DEFAULT_PATH)
+if(MACKY_OPENSSL_INCLUDE AND MACKY_OPENSSL_SSL_LIB AND MACKY_OPENSSL_CRYPTO_LIB)
+    message(STATUS "OpenSSL 3 (static, Schannel DTLS): ${MACKY_OPENSSL_SSL_LIB}")
+    set_source_files_properties(src/x64_recomp/x64_shims_sspi.cpp PROPERTIES
+        COMPILE_DEFINITIONS MACKY_HAS_OPENSSL=1 INCLUDE_DIRECTORIES "${MACKY_OPENSSL_INCLUDE}")
+    target_link_libraries(macky_core PRIVATE "${MACKY_OPENSSL_SSL_LIB}" "${MACKY_OPENSSL_CRYPTO_LIB}")
+else()
+    message(STATUS "OpenSSL 3 not found: Schannel DTLS (SspiCli) disabled")
 endif()
 
 # ---- macky::prep: generic "Preparing the game" (include/macky/shader_prep.hpp) ----------------
@@ -392,6 +477,10 @@ if(MACKY_BUILD_TOOLS)
     add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
     add_dependencies(x86_certify x86_certify_native_bin)
     # x64 certifier: x86-64 forms (REX, r8-r15) × states, interpreter and native module against Rosetta.
+    # Drives a game's own FMOD Studio DLLs without the game (sound on the default output, mixer health).
+    add_executable(x64_fmod_probe tools/x64_fmod_probe.cpp)
+    target_link_libraries(x64_fmod_probe PRIVATE macky_core)
+
     add_executable(x64_certify tools/x64_certify.cpp)
     target_link_libraries(x64_certify PRIVATE macky_core)
     target_compile_options(x64_certify PRIVATE -UNDEBUG)
@@ -418,9 +507,15 @@ target_sources(macky_core PRIVATE
     src/formats/bar.cpp
     src/formats/dxbc.cpp
     src/boot_screen/boot_screen.mm
+    src/boot_screen/stone_screen.mm
+    src/boot_screen/loading_overlay.mm
+    src/boot_screen/stone_fracture.cpp
+    src/boot_screen/preview_window.mm
+    src/progress/progress_plan.cpp
 )
-set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" icucore)
+set_source_files_properties(src/boot_screen/boot_screen.mm src/boot_screen/loading_overlay.mm src/boot_screen/stone_screen.mm src/boot_screen/preview_window.mm
+    PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" "-framework IOKit" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # Debug CLI: bar list|extract, dxbc info, dbpf list, shaders d3d9|dxil.
@@ -434,6 +529,9 @@ if(MACKY_BUILD_TOOLS)
     # Audio probe: one beep per channel of a 5.1 (FL FR C LFE Ls Rs) to hear the spatial output.
     add_executable(macky_audio_probe tools/audio_probe.cpp)
     target_link_libraries(macky_audio_probe PRIVATE macky_core)
+    # Loading screen of Age of Mythology with controls (progress, stages, Reduce Motion) and its PNG captures.
+    add_executable(macky_aom_loading_preview tools/aom_loading_preview.cpp)
+    target_link_libraries(macky_aom_loading_preview PRIVATE macky_core)
     # Fullscreen probe: a window like a game's, native fullscreen, and whether macOS shows it
     # Direct or Composited (docs/modo-juego.md). Takes over the screen for a few seconds: manual only.
     add_executable(macky_display_probe tools/display_probe.mm)
@@ -762,6 +860,12 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
 
+    add_executable(test_dxgi_present_dump tests/test_dxgi_present_dump.cpp)
+    target_link_libraries(test_dxgi_present_dump PRIVATE macky_core)
+    target_compile_options(test_dxgi_present_dump PRIVATE -UNDEBUG)
+    add_test(NAME dxgi_present_dump COMMAND test_dxgi_present_dump)
+    set_tests_properties(dxgi_present_dump PROPERTIES TIMEOUT 60)
+
     add_executable(test_d3d12_queues tests/test_d3d12_queues.cpp)
     target_link_libraries(test_d3d12_queues PRIVATE macky_core)
     target_compile_options(test_d3d12_queues PRIVATE -UNDEBUG)
@@ -780,6 +884,25 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_d3d12_resources PRIVATE -UNDEBUG)
 
     add_test(NAME d3d12_resources COMMAND test_d3d12_resources)
+
+    add_executable(test_d3d12_views
+        tests/test_d3d12_views.cpp
+    )
+
+    target_link_libraries(test_d3d12_views
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_d3d12_views PRIVATE -UNDEBUG)
+
+    add_test(NAME d3d12_views COMMAND test_d3d12_views)
+
+    add_executable(test_d3d12_uav_clear tests/test_d3d12_uav_clear.cpp)
+    target_link_libraries(test_d3d12_uav_clear PRIVATE macky_core)
+    target_compile_options(test_d3d12_uav_clear PRIVATE -UNDEBUG)
+    add_test(NAME d3d12_uav_clear COMMAND test_d3d12_uav_clear)
+    set_tests_properties(d3d12_uav_clear PROPERTIES TIMEOUT 60)
 
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
     # Compile guard tests: a small metallib stands in for converted shaders (no game files).
@@ -862,6 +985,20 @@ if(MACKY_BUILD_TESTS)
     add_dependencies(test_x64_lifter_roots macky_recomp)
     add_test(NAME x64_lifter_roots COMMAND test_x64_lifter_roots $<TARGET_FILE:macky_recomp>)
 
+    # x86 memory ordering of the native modules' accesses (compiles the module prelude with clang++ at run time).
+    add_executable(test_x64_memory_order tests/test_x64_memory_order.cpp)
+    target_link_libraries(test_x64_memory_order PRIVATE macky_core)
+    target_compile_definitions(test_x64_memory_order PRIVATE MACKY_X64_RECOMP_SRC="${CMAKE_SOURCE_DIR}/src/x64_recomp")
+    add_test(NAME x64_memory_order COMMAND test_x64_memory_order)
+    set_tests_properties(x64_memory_order PROPERTIES RUN_SERIAL TRUE)
+
+    # Guest threads in parallel (MACKY_THREADS=concurrent), translated with macky_recomp and interpreted.
+    add_executable(test_x64_concurrent tests/test_x64_concurrent.cpp)
+    target_link_libraries(test_x64_concurrent PRIVATE macky_core)
+    add_dependencies(test_x64_concurrent macky_recomp)
+    add_test(NAME x64_concurrent COMMAND test_x64_concurrent $<TARGET_FILE:macky_recomp>)
+    set_tests_properties(x64_concurrent PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+
     add_executable(test_x64_hybrid
         tests/test_x64_hybrid.cpp
     )
@@ -907,6 +1044,185 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME x64_monitor_handle COMMAND test_x64_monitor_handle)
 
+    add_executable(test_x64_msvcp140_locale tests/test_x64_msvcp140_locale.cpp)
+    target_link_libraries(test_x64_msvcp140_locale PRIVATE macky_core)
+    target_compile_options(test_x64_msvcp140_locale PRIVATE -UNDEBUG)
+    add_test(NAME x64_msvcp140_locale COMMAND test_x64_msvcp140_locale)
+
+    add_executable(test_x64_msvcp140_iostream tests/test_x64_msvcp140_iostream.cpp)
+    target_link_libraries(test_x64_msvcp140_iostream PRIVATE macky_core)
+    target_compile_options(test_x64_msvcp140_iostream PRIVATE -UNDEBUG)
+    add_test(NAME x64_msvcp140_iostream COMMAND test_x64_msvcp140_iostream)
+
+    add_executable(test_x64_threadpool tests/test_x64_threadpool.cpp)
+    target_link_libraries(test_x64_threadpool PRIVATE macky_core)
+    target_compile_options(test_x64_threadpool PRIVATE -UNDEBUG)
+    add_test(NAME x64_threadpool COMMAND test_x64_threadpool)
+
+    add_executable(test_x64_msvcp140_ppl tests/test_x64_msvcp140_ppl.cpp)
+    target_link_libraries(test_x64_msvcp140_ppl PRIVATE macky_core)
+    target_compile_options(test_x64_msvcp140_ppl PRIVATE -UNDEBUG)
+    add_test(NAME x64_msvcp140_ppl COMMAND test_x64_msvcp140_ppl)
+
+    add_executable(test_x64_fibers tests/test_x64_fibers.cpp)
+    target_link_libraries(test_x64_fibers PRIVATE macky_core)
+    target_compile_options(test_x64_fibers PRIVATE -UNDEBUG)
+    add_test(NAME x64_fibers COMMAND test_x64_fibers)
+
+    add_executable(test_x64_vcruntime_rtti tests/test_x64_vcruntime_rtti.cpp)
+    target_link_libraries(test_x64_vcruntime_rtti PRIVATE macky_core)
+    target_compile_options(test_x64_vcruntime_rtti PRIVATE -UNDEBUG)
+    add_test(NAME x64_vcruntime_rtti COMMAND test_x64_vcruntime_rtti)
+
+    add_executable(test_x64_crt_fs tests/test_x64_crt_fs.cpp)
+    target_link_libraries(test_x64_crt_fs PRIVATE macky_core)
+    target_compile_options(test_x64_crt_fs PRIVATE -UNDEBUG)
+    add_test(NAME x64_crt_fs COMMAND test_x64_crt_fs)
+    add_executable(test_x64_crt_env tests/test_x64_crt_env.cpp)
+    target_link_libraries(test_x64_crt_env PRIVATE macky_core)
+    target_compile_options(test_x64_crt_env PRIVATE -UNDEBUG)
+    add_test(NAME x64_crt_env COMMAND test_x64_crt_env)
+    add_executable(test_x64_crt_convert tests/test_x64_crt_convert.cpp)
+    target_link_libraries(test_x64_crt_convert PRIVATE macky_core)
+    target_compile_options(test_x64_crt_convert PRIVATE -UNDEBUG)
+    add_test(NAME x64_crt_convert COMMAND test_x64_crt_convert)
+    add_executable(test_x64_crt_stdio tests/test_x64_crt_stdio.cpp)
+    target_link_libraries(test_x64_crt_stdio PRIVATE macky_core)
+    target_compile_options(test_x64_crt_stdio PRIVATE -UNDEBUG)
+    add_test(NAME x64_crt_stdio COMMAND test_x64_crt_stdio)
+
+    add_executable(test_x64_version tests/test_x64_version.cpp)
+    target_link_libraries(test_x64_version PRIVATE macky_core)
+    target_compile_options(test_x64_version PRIVATE -UNDEBUG)
+    add_test(NAME x64_version COMMAND test_x64_version)
+
+    add_executable(test_x64_win32_sysmisc tests/test_x64_win32_sysmisc.cpp)
+    target_link_libraries(test_x64_win32_sysmisc PRIVATE macky_core)
+    target_compile_options(test_x64_win32_sysmisc PRIVATE -UNDEBUG)
+    add_test(NAME x64_win32_sysmisc COMMAND test_x64_win32_sysmisc)
+
+    add_executable(test_x64_osversion tests/test_x64_osversion.cpp)
+    target_link_libraries(test_x64_osversion PRIVATE macky_core)
+    target_compile_options(test_x64_osversion PRIVATE -UNDEBUG)
+    add_test(NAME x64_osversion COMMAND test_x64_osversion)
+    add_executable(test_x64_winmm tests/test_x64_winmm.cpp)
+    target_link_libraries(test_x64_winmm PRIVATE macky_core)
+    target_compile_options(test_x64_winmm PRIVATE -UNDEBUG)
+    add_test(NAME x64_winmm COMMAND test_x64_winmm)
+    add_executable(test_x64_xinput tests/test_x64_xinput.cpp)
+    target_link_libraries(test_x64_xinput PRIVATE macky_core)
+    target_compile_options(test_x64_xinput PRIVATE -UNDEBUG)
+    add_test(NAME x64_xinput COMMAND test_x64_xinput)
+
+    add_executable(test_x64_com tests/test_x64_com.cpp)
+    target_link_libraries(test_x64_com PRIVATE macky_core)
+    target_compile_options(test_x64_com PRIVATE -UNDEBUG)
+    add_test(NAME x64_com COMMAND test_x64_com)
+
+    add_executable(test_x64_wasapi tests/test_x64_wasapi.cpp)
+    target_link_libraries(test_x64_wasapi PRIVATE macky_core)
+    target_compile_options(test_x64_wasapi PRIVATE -UNDEBUG)
+    add_test(NAME x64_wasapi COMMAND test_x64_wasapi)
+    add_executable(test_x64_winrt tests/test_x64_winrt.cpp)
+    target_link_libraries(test_x64_winrt PRIVATE macky_core)
+    target_compile_options(test_x64_winrt PRIVATE -UNDEBUG)
+    add_test(NAME x64_winrt COMMAND test_x64_winrt)
+
+    add_executable(test_x64_ws2_32 tests/test_x64_ws2_32.cpp)
+    target_link_libraries(test_x64_ws2_32 PRIVATE macky_core)
+    target_compile_options(test_x64_ws2_32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_ws2_32 COMMAND test_x64_ws2_32)
+    add_test(NAME x64_ws2_32_concurrent COMMAND test_x64_ws2_32)
+    set_tests_properties(x64_ws2_32_concurrent PROPERTIES ENVIRONMENT MACKY_THREADS=concurrent)
+
+    add_executable(test_x64_bcrypt tests/test_x64_bcrypt.cpp)
+    target_link_libraries(test_x64_bcrypt PRIVATE macky_core)
+    target_compile_options(test_x64_bcrypt PRIVATE -UNDEBUG)
+    add_test(NAME x64_bcrypt COMMAND test_x64_bcrypt)
+
+    add_executable(test_x64_crypt32 tests/test_x64_crypt32.cpp)
+    target_link_libraries(test_x64_crypt32 PRIVATE macky_core)
+    target_compile_options(test_x64_crypt32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_crypt32 COMMAND test_x64_crypt32)
+    add_executable(test_x64_sspi tests/test_x64_sspi.cpp)
+    target_link_libraries(test_x64_sspi PRIVATE macky_core)
+    target_compile_options(test_x64_sspi PRIVATE -UNDEBUG)
+    add_test(NAME x64_sspi COMMAND test_x64_sspi)
+
+    add_executable(test_x64_winhttp tests/test_x64_winhttp.cpp)
+    target_link_libraries(test_x64_winhttp PRIVATE macky_core)
+    target_compile_options(test_x64_winhttp PRIVATE -UNDEBUG)
+    add_test(NAME x64_winhttp COMMAND test_x64_winhttp)
+
+    add_executable(test_x64_wininet tests/test_x64_wininet.cpp)
+    target_link_libraries(test_x64_wininet PRIVATE macky_core)
+    target_compile_options(test_x64_wininet PRIVATE -UNDEBUG)
+    add_test(NAME x64_wininet COMMAND test_x64_wininet)
+
+    add_executable(test_x64_win32_ops tests/test_x64_win32_ops.cpp)
+    target_link_libraries(test_x64_win32_ops PRIVATE macky_core)
+    target_compile_options(test_x64_win32_ops PRIVATE -UNDEBUG)
+    add_test(NAME x64_win32_ops COMMAND test_x64_win32_ops)
+    add_executable(test_x64_child_process tests/test_x64_child_process.cpp)
+    target_link_libraries(test_x64_child_process PRIVATE macky_core)
+    add_test(NAME x64_child_process COMMAND test_x64_child_process)
+    set_tests_properties(x64_child_process PROPERTIES TIMEOUT 120)
+
+    add_executable(test_x64_guest_math tests/test_x64_guest_math.cpp)
+    target_link_libraries(test_x64_guest_math PRIVATE macky_core)
+    target_compile_options(test_x64_guest_math PRIVATE -UNDEBUG)
+    add_dependencies(test_x64_guest_math macky_recomp)
+    add_test(NAME x64_guest_math COMMAND test_x64_guest_math $<TARGET_FILE:macky_recomp>)
+    set_tests_properties(x64_guest_math PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test_x64_guest_modules tests/test_x64_guest_modules.cpp)
+    target_link_libraries(test_x64_guest_modules PRIVATE macky_core)
+    target_compile_options(test_x64_guest_modules PRIVATE -UNDEBUG)
+    add_dependencies(test_x64_guest_modules macky_recomp)
+    add_test(NAME x64_guest_modules COMMAND test_x64_guest_modules $<TARGET_FILE:macky_recomp>)
+
+    add_executable(test_x64_msxml_sax tests/test_x64_msxml_sax.cpp)
+    target_link_libraries(test_x64_msxml_sax PRIVATE macky_core)
+    target_compile_options(test_x64_msxml_sax PRIVATE -UNDEBUG)
+    add_test(NAME x64_msxml_sax COMMAND test_x64_msxml_sax)
+
+    add_executable(test_x64_wic tests/test_x64_wic.cpp)
+    target_link_libraries(test_x64_wic PRIVATE macky_core)
+    target_compile_options(test_x64_wic PRIVATE -UNDEBUG)
+    add_test(NAME x64_wic COMMAND test_x64_wic)
+
+    add_executable(test_x64_oleaut32 tests/test_x64_oleaut32.cpp)
+    target_link_libraries(test_x64_oleaut32 PRIVATE macky_core)
+    target_compile_options(test_x64_oleaut32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_oleaut32 COMMAND test_x64_oleaut32)
+
+    add_executable(test_x64_bugsplat tests/test_x64_bugsplat.cpp)
+    target_link_libraries(test_x64_bugsplat PRIVATE macky_core)
+    target_compile_options(test_x64_bugsplat PRIVATE -UNDEBUG)
+    add_test(NAME x64_bugsplat COMMAND test_x64_bugsplat)
+
+    add_executable(test_x64_steam_api tests/test_x64_steam_api.cpp)
+    target_link_libraries(test_x64_steam_api PRIVATE macky_core)
+    target_compile_options(test_x64_steam_api PRIVATE -UNDEBUG)
+    add_test(NAME x64_steam_api COMMAND test_x64_steam_api)
+    add_executable(test_x64_steam_isolation tests/test_x64_steam_isolation.cpp)
+    target_link_libraries(test_x64_steam_isolation PRIVATE macky_core)
+    target_compile_options(test_x64_steam_isolation PRIVATE -UNDEBUG)
+    add_test(NAME x64_steam_isolation COMMAND test_x64_steam_isolation)
+
+    add_executable(test_x64_shell32 tests/test_x64_shell32.cpp)
+    target_link_libraries(test_x64_shell32 PRIVATE macky_core)
+    target_compile_options(test_x64_shell32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_shell32 COMMAND test_x64_shell32)
+
+    add_executable(test_x64_createfile tests/test_x64_createfile.cpp)
+    target_link_libraries(test_x64_createfile PRIVATE macky_core)
+    target_compile_options(test_x64_createfile PRIVATE -UNDEBUG)
+    add_test(NAME x64_createfile COMMAND test_x64_createfile)
+    add_executable(test_x64_core_file tests/test_x64_core_file.cpp)
+    target_link_libraries(test_x64_core_file PRIVATE macky_core)
+    target_compile_options(test_x64_core_file PRIVATE -UNDEBUG)
+    add_test(NAME x64_core_file COMMAND test_x64_core_file)
+
     add_executable(test_x64_user32_registry
         tests/test_x64_user32_registry.cpp
     )
@@ -932,6 +1248,45 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_x64_user32_windows PRIVATE -UNDEBUG)
 
     add_test(NAME x64_user32_windows COMMAND test_x64_user32_windows)
+
+    add_executable(test_x64_gdi_text
+        tests/test_x64_gdi_text.cpp
+    )
+
+    target_link_libraries(test_x64_gdi_text
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_gdi_text PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_gdi_text COMMAND test_x64_gdi_text)
+
+    add_executable(test_x64_imm32
+        tests/test_x64_imm32.cpp
+    )
+
+    target_link_libraries(test_x64_imm32
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_imm32 PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_imm32 COMMAND test_x64_imm32)
+
+    add_executable(test_x64_console
+        tests/test_x64_console.cpp
+    )
+
+    target_link_libraries(test_x64_console
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_console PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_console COMMAND test_x64_console)
 
     add_executable(test_win32_cred
         tests/test_win32_cred.cpp
@@ -1115,7 +1470,7 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME prepare COMMAND test_prepare)
 
     # Formats: DBPF, BAR/DXBC/hlslc and boot screen (synthetic data only).
-    foreach(_fmt_test dbpf formats_bar_dxbc boot_screen)
+    foreach(_fmt_test dbpf formats_bar_dxbc boot_screen progress_plan stone_fracture)
         add_executable(test_${_fmt_test} tests/test_${_fmt_test}.cpp)
         target_link_libraries(test_${_fmt_test} PRIVATE macky_core)
         target_compile_options(test_${_fmt_test} PRIVATE -UNDEBUG)
@@ -1148,7 +1503,7 @@ endif()
 # cache folder with every other unbundled process (VIvid gives its tools their own identifier;
 # docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
-foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
+foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_views test_d3d12_msc test_x64_d3d12_bridge
                     test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot
                     macky_prep_bench test_prep_dxil)
     if(TARGET ${_macky_tool})

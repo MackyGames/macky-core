@@ -54,6 +54,7 @@ struct X64LiftStats {
     uint32_t relocs_not_code = 0;    // ... rejected: speculative decode hit invalid bytes / looked like data
     uint32_t functions = 0;          // functions translated
     uint32_t pdata_translated = 0;   // ... that start at a .pdata entry
+    uint32_t inner_entries = 0;      // places inside a .pdata chunk that another chunk jumps to
     uint32_t too_big = 0;            // left to the interpreter (max_instructions_per_function)
     uint32_t empty = 0;              // nothing decodable at the entry
     uint64_t instructions = 0;       // decoded instructions in translated functions

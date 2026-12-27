@@ -11,16 +11,13 @@ class X64HybridExecutor;
 /**
  * Randomness family, with the Windows signatures, return values and errors:
  *  - advapi32 / cryptbase!SystemFunction036 (RtlGenRandom, BOOLEAN) and bcryptprimitives!ProcessPrng (BOOL, TRUE).
- *  - bcrypt!BCryptGenRandom (NTSTATUS; BCRYPT_USE_SYSTEM_PREFERRED_RNG with a NULL handle, or a handle from
- *    BCryptOpenAlgorithmProvider; flag 0x1 BCRYPT_RNG_USE_ENTROPY_IN_BUFFER needs a handle and is accepted),
- *    BCryptOpenAlgorithmProvider / BCryptCloseAlgorithmProvider for L"RNG" only. Any other algorithm id
- *    stops the run (ShimFailed) when it is a real crypto algorithm (hashes, ciphers, signatures, KDFs: not
- *    implemented here) and returns STATUS_NOT_FOUND when it is unknown.
+ *  - bcrypt!BCryptGenRandom / BCryptOpenAlgorithmProvider / BCryptCloseAlgorithmProvider: now in x64_shims_bcrypt.hpp (same
+ *    semantics for L"RNG"), drawing from the byte source this family returns.
  *  - advapi32!CryptAcquireContextA/W (PROV_RSA_FULL / PROV_RSA_AES with CRYPT_VERIFYCONTEXT, no key store:
  *    named containers fail with NTE_BAD_KEYSET), CryptGenRandom, CryptReleaseContext (errors via last error).
  *  - UCRT rand_s (errno_t, 0..UINT_MAX, written to *out; a NULL out gives EINVAL).
  * Registered by bare name, so every api-set that forwards to these DLLs shares them. The synthetic
- * export tables of advapi32, cryptbase, bcrypt and bcryptprimitives list them (x64_hybrid.cpp), for
+ * export tables of advapi32, cryptbase and bcryptprimitives list them (x64_hybrid.cpp), for
  * guests that resolve by name hash.
  *
  * Source of bytes:
@@ -34,8 +31,11 @@ class X64HybridExecutor;
  *
  * `set_errno` stores the UCRT errno (rand_s); optional.
  */
-void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed = std::nullopt,
-                            std::function<void(X64HybridExecutor&, uint32_t)> set_errno = {});
+// Returns the family's byte source (same stream the APIs above draw from, thread-safe), for other shims such as
+// ole32!CoCreateGuid.
+using X64RandomFill = std::function<void(uint8_t*, size_t)>;
+X64RandomFill RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed = std::nullopt,
+                                     std::function<void(X64HybridExecutor&, uint32_t)> set_errno = {});
 
 // Exports of the synthetic modules for `module` (lowercase DLL name), for x64_hybrid.cpp.
 // Null-terminated array; nullptr when the module has none from this family.

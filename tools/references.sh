@@ -26,6 +26,7 @@ REPOS=(
   "nativeps5|https://github.com/computerguy526/nativeps5.git|"
   "MetalHorizon|https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher.git|"
   "daisy|https://github.com/nullmoth/daisy.git|"
+  "Longshot|https://git.magicbean.dev/MagicBeanDev/Longshot.git|"
 )
 
 want() { local n=$1; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }

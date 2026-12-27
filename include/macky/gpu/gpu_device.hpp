@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace macky::prep {
 class CompileGuard;
@@ -110,7 +112,7 @@ struct GpuRenderPassDesc {
         float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         bool store = true;
     };
-    Color color[4]{};
+    Color color[8]{};
     uint8_t color_count = 0;
     GpuTexture* depth_stencil = nullptr;
     bool clear_depth = false;
@@ -173,6 +175,11 @@ public:
     // (remembered)"), "compile timed out" or "gpu pipeline build failed". With a guard, a Metal
     // refusal is recorded (key GuardKey, reason with Metal's message, this macOS build only).
     GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
+    // Geometry / tessellation emulation pipeline (GpuEmulationPipelineDesc): a mesh pipeline,
+    // drawn only with GpuCommandList::DrawEmulated. Same cache, archive store and compile guard as
+    // GetPipeline (identity EmulationPipelineIdentity, guard key "mpso:<hex>").
+    GpuPipeline* GetEmulationPipeline(const GpuEmulationPipelineDesc& desc, std::string* why = nullptr);
+    static uint64_t EmulationPipelineIdentity(const GpuEmulationPipelineDesc& desc);
 
     // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
     // guard set, a pipeline that is neither cached nor in an archive is compiled on a helper thread
@@ -254,6 +261,9 @@ public:
     void SetScissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
     void SetVertexBuffer(uint32_t stream, uint64_t gpu_address, uint32_t stride);
     // stages: kStageVertex / kStageFragment / kStageCompute (each stage has its own table).
+    // kStageObject / kStageMesh share one table (emulation pipelines), which also receives every
+    // kStageVertex binding: root arguments bound for the vertex stage reach the VS of an emulated
+    // pipeline (object stage) and its DS / GS (mesh stage) the same way.
     void SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_address);
     // use_srgb binds srgb_resource_id (falls back to resource_id when there is no view).
     void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb = false);
@@ -268,6 +278,10 @@ public:
     // `index_bytes` long; the arguments' start index is relative to it.
     void DrawIndirect(uint64_t args);
     void DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args);
+    // Draw with an emulation pipeline (GetEmulationPipeline, bound with SetPipeline): the object
+    // threadgroup grid and the IRRuntimeDrawParams / IRRuntimeDrawInfo at object/mesh buffers 4 and
+    // 5 as metal_irconverter_runtime.h computes them, IRRuntimeVertexBuffers at buffer 6.
+    void DrawEmulated(const GpuEmulatedDraw& draw);
     void EndRenderPass();
 
     // ---- Compute (outside a render pass) ----
@@ -286,6 +300,21 @@ public:
     // Runs in order on the GPU, with barriers so later indirect commands read the result.
     void CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
                                   uint32_t max_count, uint64_t count_address);
+
+    // Fills (D3D12 ClearUnorderedAccessView*). Compute work of the transfer encoder, in recording
+    // order, with barriers on both sides (earlier transfers and dispatches finish first; later ones
+    // see the result). FillBuffer writes the 32-bit `pattern` over [dst, dst + bytes) (both 4-byte
+    // aligned; fillBuffer when its four bytes are equal, a kernel otherwise). FillBufferElements
+    // writes `count` elements of 1, 2, 4, 8 or 16 bytes from `dst` (aligned to the element, 4 at
+    // most), each the low bytes of `pattern`: a typed buffer view. FillTexture writes
+    // `value` into texels [x, x + w) x [y, y + h) of `level`, array layers (Tex3D: depth slices)
+    // [slice, slice + slices). `value` is in the texture's sample type: raw uint4 for the integer
+    // formats (R8Uint, R16Uint, R32Uint), float4 bits otherwise (Metal converts to the format).
+    // The texture needs kUsageStorage; block-compressed and depth formats are refused (false).
+    void FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern);
+    void FillBufferElements(uint64_t dst, uint32_t count, uint32_t element_bytes, const uint32_t pattern[4]);
+    bool FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x, uint32_t y,
+                     uint32_t w, uint32_t h, const uint32_t value[4]);
 
     // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
     // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of
@@ -312,7 +341,8 @@ public:
     void CopyTextureToBuffer(GpuTexture* src, const GpuTextureRegion& region, uint64_t dst, uint32_t pitch,
                              uint32_t image_pitch);
     // `src_region` of `src` into `dst` at (dst_level, dst_slice, dst_x, dst_y, dst_z). Same pixel
-    // format, or the sRGB / linear pair of a texture with srgb_view (its view is used).
+    // format, the sRGB / linear pair of a texture with srgb_view (its view is used), or two
+    // uncompressed formats of one texel size, whose bits are copied (D32Float -> R32Float).
     void CopyTextureToTexture(GpuTexture* src, const GpuTextureRegion& src_region, GpuTexture* dst,
                               uint32_t dst_level, uint32_t dst_slice, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z);
     // Every level and slice; same type, size, sample count and format.
@@ -361,6 +391,33 @@ public:
     GpuHeap* CreateHeapNoCopy(void* host, size_t bytes);
     GpuBuffer* CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes);
     GpuTexture* CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& desc);
+    // Names a resource in Metal captures (gpucapture / gpudebug, Xcode). A placed buffer shares its
+    // heap's MTLBuffer: the label of the last one named stays.
+    void SetLabel(GpuBuffer* buffer, const char* name);
+    void SetLabel(GpuTexture* tex, const char* name);
+    std::string LabelOf(const GpuTexture* tex) const;
+    // Bytes from a GPU address to the end of the allocation that holds it (0: none), and its host pointer when the
+    // memory is CPU visible.
+    size_t AddressableBytes(uint64_t gpu_address, void** cpu = nullptr) const;
+    // View of `tex` (newTextureViewWithPixelFormat:textureType:levels:slices:), cached on it: the
+    // same desc returns the same view, and the views go with the texture (Destroy). The view's desc
+    // is the view's (format, type, base level size, level count, slice count in depth); it can be
+    // bound, rendered to and written like any texture, but not destroyed on its own. A desc that
+    // covers the whole texture as it is returns `tex`. nullptr if Metal refuses (format of another
+    // size class, or a reinterpretation without GpuTextureDesc::format_views) or the range is out.
+    GpuTexture* GetTextureView(GpuTexture* tex, const GpuTextureViewDesc& desc);
+    // Makes a texture created without GpuTextureDesc::format_views accept views in `format`: when that takes the flag,
+    // its Metal texture is replaced by one that has it (always its own allocation), with the contents of the work
+    // already committed to the GPU. `tex` and its views stay valid; their resource ids change and `moved` gets each
+    // (old, new) pair, for whoever wrote them in a descriptor. True if the texture was replaced.
+    bool AllowFormatViews(GpuTexture* tex, GpuFormat format, std::vector<std::pair<uint64_t, uint64_t>>* moved);
+    // Typed buffer view (HLSL Buffer<T> / RWBuffer<T>): a texture buffer of `format` over `elements`
+    // elements of `buffer` from byte `offset`, as Metal Shader Converter reads it
+    // (IRDescriptorTableSetBufferView). Metal wants the texture at a 16-byte aligned offset, so the
+    // texture starts below `offset` and `*first_element` says how many elements to skip (the
+    // metadata's texture view offset). Cached on the buffer; 0 if Metal refuses.
+    uint64_t GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, GpuFormat format, uint32_t elements,
+                                  uint32_t* first_element);
     // Size and alignment a texture needs inside a Textures heap ({0, 0} if Metal cannot create it).
     GpuSizeAndAlign TextureSizeAndAlign(const GpuTextureDesc& desc) const;
     bool SupportsSampleCount(uint32_t count) const;
@@ -380,10 +437,19 @@ public:
     // Several lists may be open (begun, not submitted) at once, in any number: each holds its own
     // MTL4CommandAllocator from a device pool and its own ring view. Submit them in any order.
     GpuCommandList* BeginCommandList();
-    GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
+    // Commit + signalEvent(timeline). `hold`: the list may wait for the next ones and go with them in one commit, until
+    // Flush, a Submit without `hold` or a Wait for it; its timeline does not advance before that.
+    GpuTimeline Submit(GpuCommandList* list, bool hold = false);
+    void Flush(bool only_if_idle = false);       // held lists go now, or only when the GPU has nothing else to do
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
     GpuTimeline SubmittedValue() const;          // timeline of the last Submit
+    // From any thread: whether the GPU is past `t`, after waiting for it up to `ms`. Delivers nothing.
+    bool WaitReached(GpuTimeline t, uint32_t ms) const;
     void Wait(GpuTimeline t);                    // readback and tests only
+    // macOS revoked this process's GPU access after repeated hangs: nothing submitted runs any more. CompletedValue()
+    // then answers SubmittedValue(), so no wait hangs. There is no way back within the process.
+    bool Lost() const;
+    void SimulateLossForTest();                  // submissions from here on fail, as after a revocation
 
     std::string Name() const;
     uint64_t RecommendedWorkingSet() const;

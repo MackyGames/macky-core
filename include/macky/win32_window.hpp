@@ -51,6 +51,7 @@ constexpr uint32_t WM_NULL = 0x0000, WM_CREATE = 0x0001, WM_DESTROY = 0x0002, WM
                    WM_XBUTTONDOWN = 0x020B, WM_XBUTTONUP = 0x020C, WM_MOUSEHWHEEL = 0x020E, WM_MOUSELAST = 0x020E,
                    WM_CAPTURECHANGED = 0x0215, WM_MOUSEHOVER = 0x02A1, WM_MOUSELEAVE = 0x02A3, WM_USER = 0x0400;
 constexpr uint32_t WM_QUERYENDSESSION = 0x0011, WM_QUERYOPEN = 0x0013, WM_MOUSEACTIVATE = 0x0021,
+                   WM_ENTERSIZEMOVE = 0x0231, WM_EXITSIZEMOVE = 0x0232,
                    WM_WINDOWPOSCHANGING = 0x0046, WM_WINDOWPOSCHANGED = 0x0047, WM_NOTIFYFORMAT = 0x0055,
                    WM_NCPAINT = 0x0085, WM_DRAWCLIPBOARD = 0x0308, WM_CHANGECBCHAIN = 0x030D;
 constexpr uint32_t WS_POPUP = 0x80000000u, WS_CHILD = 0x40000000u, WS_VISIBLE = 0x10000000u,
@@ -175,6 +176,10 @@ struct HostWindowHooks {
     std::function<void(uint64_t hwnd, const std::string& title_utf8)> set_title;      // optional
     std::function<void(uint64_t hwnd, uint32_t style, uint32_t ex_style)> set_style;   // optional
     std::function<void(uint64_t hwnd)> activate;                                       // optional
+    // The guest's swap chain went to / left full screen (IDXGISwapChain::SetFullscreenState, or
+    // DXGI's Alt+Enter): the host may take the top-level window to native macOS full screen and
+    // back. Optional; without it the state is only remembered and the window stays as it is.
+    std::function<void(uint64_t hwnd, bool fullscreen)> set_fullscreen;
     // Cursor: warp (SetCursorPos) and confinement (ClipCursor; clipped == false releases it).
     std::function<void(int32_t x, int32_t y)> set_cursor_pos;
     std::function<void(bool clipped, int32_t left, int32_t top, int32_t right, int32_t bottom)> clip_cursor;

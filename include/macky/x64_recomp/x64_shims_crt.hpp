@@ -1,21 +1,26 @@
 #pragma once
 
+#include "macky/steam_bridge/steam_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <functional>
 #include <string>
+#include <atomic>
 #include <utility>
 #include <vector>
 
 namespace macky {
 
 // Progress counters the startup shims update (diagnostics for the startup tests).
+// The initializer counts may be read from another thread while the guest runs (loading screen).
 struct X64CrtShimStats {
-    uint64_t initterm_e_total = 0;   // non-null entries in the _initterm_e tables seen
-    uint64_t initterm_e_done = 0;    // entries that returned
-    uint64_t initterm_total = 0;     // non-null entries in the _initterm tables seen
-    uint64_t initterm_done = 0;
+    std::atomic<uint64_t> initterm_e_total{0};   // non-null entries in the _initterm_e tables seen
+    std::atomic<uint64_t> initterm_e_done{0};    // entries that returned
+    std::atomic<uint64_t> initterm_total{0};     // non-null entries in the _initterm tables seen
+    std::atomic<uint64_t> initterm_done{0};
     uint64_t current_initializer = 0; // entry being run when the last guest call started
     // Threads the guest created (CreateThread / _beginthreadex / NtCreateThreadEx), in creation order. Each one is a
     // real guest thread of the executor (X64HybridExecutor::CreateGuestThread), run under the serial token.
@@ -35,8 +40,12 @@ struct X64CrtShimConfig {
     std::string current_directory;
     // Windows path prefix -> host directory (case-insensitive prefix match, longest first), used
     // through GuestPathMap (x64_paths.hpp) by the Win32 file shims and the NT file syscalls alike.
-    // Read-only: nothing is ever written to the host.
+    // Read-only unless a prefix is also listed in writable_prefixes: nothing else is ever written to the host.
     std::vector<std::pair<std::string, std::string>> path_map;
+    // Windows path prefixes (each covered by path_map; never a drive root) where the file shims may create,
+    // delete, move and copy files on the host (DeleteFile, RemoveDirectory, CreateDirectory, MoveFile[Ex],
+    // CopyFile; see x64_files.hpp). Empty by default: the game's install directory is never writable.
+    std::vector<std::string> writable_prefixes;
     // Prints every path the file shims resolve (stderr).
     bool trace_files = false;
     // Environment block entries ("NAME=value").
@@ -44,6 +53,15 @@ struct X64CrtShimConfig {
     // Randomness (RtlGenRandom, BCryptGenRandom, CryptGenRandom, ProcessPrng, rand_s): empty -> real host
     // entropy; set -> one deterministic SplitMix64 stream seeded with it, for tests (see x64_random.hpp).
     std::optional<uint64_t> random_seed;
+    // steam_api64.dll: steam_bridge settings (url_launcher, injected_library, steamclient path). Unset -> real defaults;
+    // app_dir and command_line_args are always filled from the guest's install folder and command line.
+    std::optional<steam_bridge::Config> steam_config;
+    std::string steam_isolation_dir; // tests: SteamApiOptions::isolation_dir (empty: the real account, product behavior)
+    // Programs the guest may start with CreateProcess, by lower-case file name ("testwebclient.exe"), and the host program that
+    // answers for each: it gets the same arguments and standard streams. Any other is ERROR_FILE_NOT_FOUND.
+    std::map<std::string, std::string> child_programs;
+    // CredWrite / CredRead / CredEnumerate: file that keeps them between runs (0600, folder created 0700). Empty: memory only.
+    std::string credentials_path;
     X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
 };
 
@@ -59,5 +77,13 @@ struct X64CrtShimConfig {
  * shares them. Single guest thread: locks never contend.
  */
 void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimConfig& config = {});
+
+// Kernel waits seen from other shim modules (ws2_32 overlapped sockets), for the executor the shims above were registered
+// on. `poll` runs with the execution token held every time a WaitFor* / NtWaitFor* checks its objects, before the check:
+// it may complete I/O in guest memory and signal events. Pollers live as long as the registration (a new
+// RegisterX64CrtAndKernelBaseShims on the same executor drops them).
+bool X64AddWaitPoller(X64HybridExecutor& ex, std::function<void(X64HybridExecutor&)> poll);
+// SetEvent / ResetEvent on a kernel event handle from another shim module (token held). False if `handle` is not an event.
+bool X64SetEventHandleState(X64HybridExecutor& ex, uint64_t handle, bool signaled);
 
 } // namespace macky

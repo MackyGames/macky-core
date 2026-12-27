@@ -43,8 +43,12 @@ constexpr uint32_t kPadding = 0x1240;    // int3 padding
 // Functions for the stale-native-code cases (each with .pdata; all on the page 0x1000).
 constexpr uint32_t kConst = 0x1300;      // mov eax,7; ret
 constexpr uint32_t kSelfStore = 0x1340;  // if (rcx) mov dword [rip->imm of the mov below], 9 (native store); mov eax,7; ret
-constexpr uint32_t kStepWrite = 0x1380;  // if (rcx) rep stosb 9 over that imm (step hook: the interpreter writes); mov eax,7; ret
+constexpr uint32_t kStepWrite = 0x1380;  // if (rcx) stosb 9 over that imm (step hook: the interpreter writes); mov eax,7; ret
 constexpr uint32_t kCallHook = 0x13C0;   // call [rip->kHookSlot]; mov eax,7; ret
+constexpr uint32_t kSwitch = 0x1060;     // switch (ecx): two-level MSVC table, cases return 11 / 22, default 33
+constexpr uint32_t kSwitchMask = 0x1260; // switch (ecx & 3): no `ja`, the mask is the bound; cases return 1 / 2 / 3 / 4
+constexpr uint32_t kSwitchFar = 0x12A0;  // switch whose bound and base are nowhere in the function (rdx = image base): 5 / 6
+constexpr uint32_t kSwap = 0x13E0;       // mov eax,[rcx]; mov [rcx],edx; ret
 constexpr uint32_t kHookSlot = 0x2190;   // .rdata slot the test fills with a trampoline
 constexpr uint32_t kConstImm = kConst + 1, kSelfStoreImm = 0x1350, kStepWriteImm = 0x1396, kCallHookImm = 0x13CF;
 
@@ -85,7 +89,7 @@ std::vector<uint8_t> BuildPe() {
         Put<uint32_t>(f, opt + 112 + i * 8, rva);
         Put<uint32_t>(f, opt + 116 + i * 8, size);
     };
-    dir(3, kPdataRva, 84);
+    dir(3, kPdataRva, 132);
     dir(5, kRelocRva, 24);
     const size_t st = opt + 240;
     auto sec = [&](int i, const char* name, uint32_t va, uint32_t raw, uint32_t ch) {
@@ -125,7 +129,7 @@ std::vector<uint8_t> BuildPe() {
                                   0x48, 0x8D, 0x3D, 0x0A, 0x00, 0x00, 0x00, // lea rdi, [rip+10]
                                   0xB0, 0x09,                               // mov al, 9
                                   0xB9, 0x01, 0x00, 0x00, 0x00,             // mov ecx, 1
-                                  0xF3, 0xAA,                               // rep stosb
+                                  0x90, 0xAA,                               // nop; stosb
                                   0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};      // mov eax, 7; ret
     std::memcpy(f.data() + TextOff(kStepWrite), step_write, sizeof step_write);
     const uint8_t call_hook[] = {0x48, 0x83, 0xEC, 0x28,                   // sub rsp, 0x28
@@ -134,12 +138,43 @@ std::vector<uint8_t> BuildPe() {
                                  0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};      // mov eax, 7; ret
     std::memcpy(f.data() + TextOff(kCallHook), call_hook, sizeof call_hook);
 
+    const uint8_t swap[] = {0x8B, 0x01, 0x89, 0x11, 0xC3};
+    std::memcpy(f.data() + TextOff(kSwap), swap, sizeof swap);
+
+    const uint8_t sw[] = {0x83, 0xF9, 0x05, 0x77, 0x2A,                    // cmp ecx, 5; ja default
+                          0x48, 0x63, 0xC1,                                // movsxd rax, ecx
+                          0x48, 0x8D, 0x15, 0x91, 0xEF, 0xFF, 0xFF,        // lea rdx, [image base]
+                          0x0F, 0xB6, 0x84, 0x02, 0xA4, 0x10, 0x00, 0x00,  // movzx eax, byte [rdx+rax+0x10a4]
+                          0x8B, 0x8C, 0x82, 0x98, 0x10, 0x00, 0x00,        // mov ecx, [rdx+rax*4+0x1098]
+                          0x48, 0x03, 0xCA, 0xFF, 0xE1,                    // add rcx, rdx; jmp rcx
+                          0xB8, 11, 0, 0, 0, 0xC3, 0xB8, 22, 0, 0, 0, 0xC3, 0xB8, 33, 0, 0, 0, 0xC3};
+    static_assert(sizeof sw == 0x35);
+    std::memcpy(f.data() + TextOff(kSwitch), sw, sizeof sw);
+    for (uint32_t i = 0; i < 3; ++i) Put<uint32_t>(f, TextOff(0x1098) + 4 * i, kSwitch + 0x23 + 6 * i);
+    const uint8_t sw_bytes[] = {0, 1, 2, 1, 0, 2};
+    std::memcpy(f.data() + TextOff(0x10A4), sw_bytes, sizeof sw_bytes);
+
+    const uint8_t mask[] = {0x83, 0xE1, 0x03,                              // and ecx, 3
+                            0x48, 0x8D, 0x15, 0x96, 0xED, 0xFF, 0xFF,      // lea rdx, [image base]
+                            0x8B, 0x84, 0x8A, 0x90, 0x12, 0x00, 0x00,      // mov eax, [rdx+rcx*4+0x1290]
+                            0x48, 0x03, 0xC2, 0xFF, 0xE0,                  // add rax, rdx; jmp rax
+                            0xB8, 1, 0, 0, 0, 0xC3, 0xB8, 2, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 4, 0, 0, 0, 0xC3};
+    std::memcpy(f.data() + TextOff(kSwitchMask), mask, sizeof mask);
+    for (uint32_t i = 0; i < 4; ++i) Put<uint32_t>(f, TextOff(0x1290) + 4 * i, kSwitchMask + 0x16 + 6 * i);
+    const uint8_t far[] = {0x8B, 0x84, 0x8A, 0xB8, 0x12, 0x00, 0x00,       // mov eax, [rdx+rcx*4+0x12b8]
+                           0x48, 0x03, 0xC2, 0xFF, 0xE0,                   // add rax, rdx; jmp rax
+                           0xB8, 5, 0, 0, 0, 0xC3, 0xB8, 6, 0, 0, 0, 0xC3};
+    std::memcpy(f.data() + TextOff(kSwitchFar), far, sizeof far);
+    for (uint32_t i = 0; i < 2; ++i) Put<uint32_t>(f, TextOff(0x12B8) + 4 * i, kSwitchFar + 0x0C + 6 * i);
+
     // .pdata: entry, kPdataFn, kEncrypted (unwind info: zeros in .rdata).
-    const uint32_t pd[7][3] = {{kEntry, kEntry + 0x10, 0x2100},     {kPdataFn, 0x1040, 0x2100},
-                               {kEncrypted, 0x11A0, 0x2100},        {kConst, kConst + 6, 0x2100},
+    const uint32_t pd[11][3] = {{kEntry, kEntry + 0x10, 0x2100},     {kSwitch, kSwitch + 0x35, 0x2100},     {kPdataFn, 0x1040, 0x2100},
+                               {kEncrypted, 0x11A0, 0x2100},
+                               {kSwitchMask, kSwitchMask + 0x2E, 0x2100}, {kSwitchFar, kSwitchFar + 0x18, 0x2100}, {kConst, kConst + 6, 0x2100},
                                {kSelfStore, kSelfStore + 0x15, 0x2100}, {kStepWrite, kStepWrite + 0x1B, 0x2100},
-                               {kCallHook, kCallHook + 0x14, 0x2100}};
-    for (int i = 0; i < 7; ++i)
+                               {kCallHook, kCallHook + 0x14, 0x2100},
+                               {kSwap, kSwap + 5, 0x2100}};
+    for (int i = 0; i < 11; ++i)
         for (int j = 0; j < 3; ++j) Put<uint32_t>(f, kPdataRaw + i * 12 + j * 4, pd[i][j]);
 
     // .rdata: absolute pointers, each with a DIR64 relocation.
@@ -157,7 +192,7 @@ bool Contains(const std::string& s, const std::string& what) { return s.find(wha
 void TestRelocRoots() {
     macky::Pe64Image pe;
     assert(pe.LoadFromBytes(BuildPe()));
-    assert(pe.RuntimeFunctions().size() == 7);
+    assert(pe.RuntimeFunctions().size() == 11);
 
     macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe);
     assert(mod.success);
@@ -420,7 +455,7 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
     assert(file.LoadFromBytes(bytes));
     const std::string ex_text = macky::X64Lifter::Explain(file, {}, {kBase + kSelfStore, kBase + kStepWrite, kBase + kCallHook});
     assert(Contains(ex_text, "function 0x140001340..0x140001355 (.pdata): 5 instructions, native 5, step hook 0"));
-    assert(Contains(ex_text, "function 0x140001380..0x14000139b (.pdata): 8 instructions, native 7, step hook 1"));
+    assert(Contains(ex_text, "function 0x140001380..0x14000139b (.pdata): 9 instructions, native 8, step hook 1"));
 
     constexpr uint32_t kRwx = 0x40, kRw = 0x04, kRx = 0x20;
     static const uint8_t nine = 9;
@@ -447,6 +482,7 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
             });
         }
         uint64_t Call(uint32_t fn, uint64_t arg = 0) { return ex.CallGuest(kBase + fn, {arg}); }
+        uint32_t Swap(uint64_t va, uint32_t v) { return static_cast<uint32_t>(ex.CallGuest(kBase + kSwap, {va, v})); }
         void Protect(uint32_t prot) {
             uint32_t old = 0;
             assert(ex.VirtualProtect(kBase + kConst, 1, prot, &old));
@@ -536,6 +572,160 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         g.Protect(kRwx);
         assert(g.Call(kCallHook) == 7 && g.Call(kCallHook) == 7);
         assert(g.Stats().stale_exits == 0 && g.Stats().writable_enters == 2);
+    }
+    { // A thread parked inside a writable-page function: another thread's hooks compare only their own functions' bytes.
+        Guest g(file, mod);
+        g.Protect(kRwx);
+        bool parked = false;
+        uint64_t before = 0;
+        g.ex.RegisterImport("RewriteCaller", [&](macky::X64CpuState& cpu, macky::X64HybridExecutor& e) {
+            cpu.gpr[macky::X64CpuState::RAX] = 0;
+            if (e.CurrentThread().index != 0) { // the worker never comes back
+                parked = true;
+                e.BlockCurrentThread([] { return false; }, true, 0, "parked");
+                return true;
+            }
+            assert(e.CreateGuestThread(kBase + kCallHook, 0, {}));
+            e.BlockCurrentThread([&] { return parked; }, true, 0, "worker");
+            assert(parked);
+            before = e.GetNativeStats().rehashes;
+            return true;
+        });
+        const auto r = g.ex.Run(kBase + kCallHook, 100000);
+        assert(r.reason == macky::X64StopReason::Returned && g.Stats().rehashes == before + 1);
+    }
+    { // A switch jumps to its cases inside the function: no executor call, same result and steps as the interpreter.
+        Guest g(file, mod);
+        macky::X64HybridExecutor plain;
+        assert(plain.LoadPe(file));
+        g.ex.CallGuest(kBase + kSwitch, {9});
+        plain.CallGuest(kBase + kSwitch, {9});
+        const uint64_t hooks = g.Stats().call_hooks;
+        const int want[] = {11, 22, 33, 22, 11, 33, 33};
+        for (uint64_t i = 0; i < 7; ++i) {
+            assert(static_cast<int>(g.ex.CallGuest(kBase + kSwitch, {i})) == want[i]);
+            assert(static_cast<int>(plain.CallGuest(kBase + kSwitch, {i})) == want[i]);
+            assert(g.ex.StepsExecuted() == plain.StepsExecuted());
+        }
+        assert(g.Stats().call_hooks == hooks);
+    }
+    { // The same for a switch bounded by a mask and for one whose bound and base are out of sight.
+        Guest g(file, mod);
+        macky::X64HybridExecutor plain;
+        assert(plain.LoadPe(file));
+        g.ex.CallGuest(kBase + kSwitchMask, {0});
+        g.ex.CallGuest(kBase + kSwitchFar, {0, kBase});
+        const auto before = g.Stats();
+        for (uint64_t i = 0; i < 8; ++i) assert(static_cast<uint64_t>(g.ex.CallGuest(kBase + kSwitchMask, {i})) == 1 + (i & 3));
+        for (uint64_t i = 0; i < 2; ++i) assert(static_cast<uint64_t>(g.ex.CallGuest(kBase + kSwitchFar, {i, kBase})) == 5 + i);
+        for (uint64_t i = 0; i < 2; ++i) assert(static_cast<uint64_t>(plain.CallGuest(kBase + kSwitchFar, {i, kBase})) == 5 + i);
+        const auto after = g.Stats();
+        assert(after.call_hooks == before.call_hooks && after.interp_steps == before.interp_steps);
+    }
+    { // An indirect call into verified code goes straight in: same result and steps as the interpreter, and a callee
+      // whose bytes change afterwards is not called that way again.
+        Guest g(file, mod);
+        macky::X64HybridExecutor plain;
+        assert(plain.LoadPe(file));
+        for (auto* ex : {&g.ex, &plain}) assert(ex->WriteU64(kBase + kHookSlot, kBase + kSelfStore));
+        for (int i = 0; i < 1000; ++i) { // past the 4096-step event several times
+            assert(g.Call(kCallHook) == 7 && plain.CallGuest(kBase + kCallHook, {0}) == 7);
+            assert(g.ex.StepsExecuted() == plain.StepsExecuted());
+        }
+        const uint64_t direct = g.Stats().direct_calls;
+        assert(direct > 900 && g.ex.Cpu().gpr[macky::X64CpuState::RSP] == plain.Cpu().gpr[macky::X64CpuState::RSP]);
+        assert(g.ex.WriteMem(kBase + kSelfStoreImm, &nine, 1));
+        g.ex.InvalidateNativeCode(kBase + kSelfStore, kBase + kSelfStore + 0x15);
+        assert(g.ex.CallGuest(kBase + kSelfStore, {0}) == 9 && g.Call(kCallHook) == 7 && g.Stats().direct_calls == direct);
+    }
+    using E = macky::X64HybridExecutor;
+    { // Memory windows live across entries and hooks: after the first pass over 32 MiB apart, no more region walks.
+        Guest g(file, mod);
+        constexpr uint32_t kMiB = 1u << 20, kSpots = 32;
+        const uint64_t mem = g.ex.VirtualAlloc(0, kSpots * uint64_t(kMiB), E::kMemReserve | E::kMemCommit, kRw);
+        assert(mem);
+        for (uint32_t i = 0; i < kSpots; ++i) assert(g.Swap(mem + i * uint64_t(kMiB) + 8, i + 1) == 0);
+        const uint64_t walks = g.Stats().window_walks, hooks = g.Stats().translates;
+        for (uint32_t pass = 1; pass < 50; ++pass)
+            for (uint32_t i = 0; i < kSpots; ++i) assert(g.Swap(mem + i * uint64_t(kMiB) + 8, i + 1 + pass) == i + pass);
+        assert(g.Stats().window_walks == walks);
+        assert(g.Stats().translates == hooks); // nor does the translated code ask the executor: it has all of them at hand
+        // The end of a window, where the inline check gives up, and an access across two of them.
+        for (uint64_t at = kMiB - 40; at <= kMiB; ++at) {
+            const uint32_t v = 0xA5000000u + static_cast<uint32_t>(at);
+            uint32_t got = 0;
+            assert(g.Swap(mem + at, v) == (at == kMiB - 40 ? 0u : (v - 1) >> 8) && g.ex.ReadU32(mem + at, got) && got == v);
+        }
+    }
+    { // ... until a page is guarded: the next access raises (nobody handles it here), and its neighbours still work.
+        Guest g(file, mod);
+        const uint64_t mem = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit, kRw);
+        assert(g.Swap(mem + 0x3000, 1) == 0 && g.Swap(mem + 0x3000, 2) == 1);
+        uint32_t old = 0;
+        assert(g.ex.VirtualProtect(mem + 0x3000, 0x1000, kRw | E::kPageGuard, &old));
+        assert(g.Swap(mem + 0x2FFC, 5) == 0 && g.Swap(mem + 0x4000, 6) == 0 && !g.ex.GuestCallFailed());
+        g.Swap(mem + 0x3000, 3);
+        assert(g.ex.GuestCallFailed());
+        uint32_t kept = 0;
+        assert(g.ex.ReadU32(mem + 0x3000, kept) && kept == 2);
+    }
+    { // ... until its segment goes away.
+        Guest g(file, mod);
+        constexpr uint64_t kFar = 0x300000000ull;
+        assert(g.ex.MapRegion(kFar, 0x10000, "far") && g.Swap(kFar, 1) == 0 && g.Swap(kFar, 2) == 1);
+        assert(g.Swap(kFar + 0xFFFC, 7) == 0 && g.Swap(kFar + 0xFFFC, 8) == 7 && !g.ex.GuestCallFailed());
+        g.Swap(kFar + 0xFFFE, 9); // two of its bytes are past the segment
+        assert(g.ex.GuestCallFailed());
+        assert(g.ex.Memory().Unmap(kFar));
+        g.Swap(kFar, 3);
+        assert(g.ex.GuestCallFailed());
+    }
+    { // ... until watched pages are reset: every page's first write after a reset is recorded, next to plain memory too.
+        Guest g(file, mod);
+        const uint64_t plain = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit, kRw);
+        const uint64_t ww = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit | E::kMemWriteWatch, kRw);
+        const uint64_t after = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit, kRw);
+        assert(plain && ww == plain + 0x10000 && after == ww + 0x10000);
+        auto dirty = [&](bool reset) { return g.ex.GetWriteWatch(ww, 0x10000, 16, reset); };
+        assert(g.Swap(plain + 0xFFFC, 1) == 0 && g.Swap(after, 1) == 0 && dirty(false).empty());
+        assert(g.Swap(ww + 0x2000, 1) == 0 && g.Swap(ww + 0x2000, 2) == 1 && g.Swap(ww + 0x3000, 1) == 0);
+        assert((dirty(true) == std::vector<uint64_t>{ww + 0x2000, ww + 0x3000}));
+        assert(g.Swap(plain + 0xFFFC, 2) == 1 && g.Swap(after, 2) == 1 && dirty(false).empty());
+        assert(g.Swap(ww + 0x3000, 2) == 1 && (dirty(false) == std::vector<uint64_t>{ww + 0x3000}));
+        g.ex.ResetWriteWatch(ww, 0x10000);
+        assert(g.Swap(ww + 0x3000, 3) == 2 && dirty(false).size() == 1);
+        const uint64_t walks = g.Stats().window_walks; // a page already recorded is plain memory
+        for (uint32_t i = 3; i < 40; ++i) assert(g.Swap(ww + 0x3000, i + 1) == i);
+        assert(g.Stats().window_walks == walks);
+    }
+    { // Two MiB that share a slot of the table stay at hand together, and both go when their memory does.
+        Guest g(file, mod);
+        constexpr uint64_t kA = 0x300000000ull, kB = 0x1501600000ull; // (va >> 20 ^ va >> 32) & 4095 is 3 for both
+        assert(g.ex.VirtualAlloc(kA, 0x100000, E::kMemReserve | E::kMemCommit, kRw) == kA && g.ex.VirtualAlloc(kB, 0x100000, E::kMemReserve | E::kMemCommit, kRw) == kB);
+        assert(g.Swap(kA, 1) == 0 && g.Swap(kB, 1) == 0 && g.Swap(kA, 2) == 1);
+        const uint64_t walks = g.Stats().window_walks, hooks = g.Stats().translates;
+        for (uint32_t i = 2; i < 40; ++i) assert(g.Swap(kB, i) == i - 1 && g.Swap(kA, i + 1) == i);
+        assert(g.Stats().window_walks == walks && g.Stats().translates > hooks); // they do share it
+        assert(g.ex.VirtualFree(kB, 0, E::kMemRelease)); // the one in second place
+        assert(g.Swap(kA, 50) == 40);
+        g.Swap(kB, 1);
+        assert(g.ex.GuestCallFailed());
+    }
+    { // Taking memory away drops the windows over it and no others.
+        Guest g(file, mod);
+        constexpr uint64_t kFar = 0x300000000ull, kSize = 0x200000;
+        const uint64_t keep = g.ex.VirtualAlloc(0, 0x10000, E::kMemReserve | E::kMemCommit, kRw);
+        const uint64_t ww = g.ex.VirtualAlloc(0, 0x200000, E::kMemReserve | E::kMemCommit | E::kMemWriteWatch, kRw);
+        const uint64_t far = g.ex.VirtualAlloc(kFar, kSize, E::kMemReserve | E::kMemCommit, kRw); // owns its segment
+        assert(keep && ww && far == kFar);
+        assert(g.Swap(keep, 1) == 0 && g.Swap(ww + 0x100000, 1) == 0 && g.Swap(far, 1) == 0 && g.Swap(far + 0x100000, 1) == 0);
+        const uint64_t flushes = g.Stats().window_flushes, walks = g.Stats().window_walks;
+        g.ex.ResetWriteWatch(ww, 0x200000);
+        assert(g.ex.VirtualFree(far, 0, E::kMemRelease));
+        assert(g.Swap(keep, 2) == 1 && g.Stats().window_walks == walks && g.Stats().window_flushes == flushes);
+        assert(g.Swap(ww + 0x100000, 2) == 1 && g.ex.GetWriteWatch(ww, 0x200000, 16, false).size() == 1);
+        g.Swap(far + 0x100000, 2);
+        assert(g.ex.GuestCallFailed());
     }
     std::filesystem::remove_all(dir);
     std::cout << "[x64_lifter_roots] stale native code never runs after a rewrite OK" << std::endl;

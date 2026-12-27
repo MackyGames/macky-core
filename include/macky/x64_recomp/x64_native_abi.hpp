@@ -10,12 +10,14 @@
     struct X64State;                                                                                  \
     struct X64Window {                                                                                \
         uint64_t base;                                                                                \
+        uint64_t lim;   /* off = va - base may be accessed inline when off < lim: size - 31, so any access of up to 32 bytes fits */\
+        uint64_t delta; /* host address = va + delta (modulo 2^64) */                                 \
         uint64_t size;                                                                                \
-        uint8_t* host;                                                                                \
     };                                                                                                \
     typedef uint8_t* (*X64TranslateFn)(X64State* s, uint64_t va, uint64_t size, int write);           \
     typedef int (*X64StepFn)(X64State* s, uint64_t next_rip);                                         \
     typedef int (*X64CallFn)(X64State* s, uint64_t target, uint64_t return_rip, uint64_t frame_rsp);  \
+    typedef uint64_t (*X64TscFn)(X64State* s, uint64_t ran); /* rdtsc, `ran` instructions after the last hook */ \
     typedef int (*X64NativeFn)(X64State* s);                                                          \
     struct X64State {                                                                                 \
         uint64_t gpr[16];                                                                             \
@@ -28,12 +30,13 @@
         uintptr_t host_stack_guard;                                                                   \
         const uint8_t* fn_ok;                                                                         \
         uint8_t* ymm; /* the thread's X64CpuState::ymm (16 x 32 bytes): shared with the interpreter */ \
-        X64Window win[8];                                                                             \
-        uint32_t win_next;                                                                            \
-        uint32_t pad0;                                                                                \
+        uint32_t* mxcsr; /* and its X64CpuState::mxcsr */                                             \
+        X64Window stk;  /* the window of the last access through rsp */                               \
+        X64Window* win; /* the thread's windows: 4,096, direct-mapped by MiB of guest address (mx_slot) */\
         X64TranslateFn translate;                                                                     \
         X64StepFn step;                                                                               \
         X64CallFn call;                                                                               \
+        X64TscFn tsc;                                                                                 \
         void* host;                                                                                   \
     };                                                                                                \
     struct X64ModuleEntry {                                                                           \

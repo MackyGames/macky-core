@@ -1,8 +1,11 @@
 #include "macky/d3d12/d3d12_device.hpp"
+#include "d3d12_frame_trace.hpp"
+#include "macky/shader_prep.hpp"
 
 #include "macky/dxgi/dxgi_device.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +114,39 @@ bool ToPrimitive(D3D_PRIMITIVE_TOPOLOGY t, GpuPrimitive* out) {
     }
 }
 
+// The IA topology of a draw with an emulation PSO as IRRuntimePrimitiveType (*out). Null when it
+// fits the PSO, else the drop reason: a tessellation PSO takes an N-control-point patch list with N
+// = the hull shader's input control points (the runtime maps every patch list to its triangle
+// value); a GS PSO takes the topologies of its input primitive (D3D12 leaves other pairings
+// undefined; the debug layer reports them).
+const char* EmulatedPrimitive(D3D_PRIMITIVE_TOPOLOGY t, const D3D12PipelineState& pso, uint8_t* out) {
+    if (pso.ControlPoints()) {
+        if (t != static_cast<uint32_t>(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + pso.ControlPoints() - 1)
+            return "IA topology is not the patch list of the hull shader's control point count";
+        *out = 3;
+        return nullptr;
+    }
+    // IRInputPrimitive of the GS: 1 point, 2 line, 3 triangle, 6 line adj, 7 triangle adj.
+    uint8_t prim = 0;
+    uint32_t input = 0;
+    switch (t) {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: prim = 0, input = 1; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST: prim = 1, input = 2; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: prim = 2, input = 2; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: prim = 3, input = 3; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: prim = 4, input = 3; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ: prim = 5, input = 6; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: prim = 7, input = 6; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ: prim = 6, input = 7; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
+            return "triangle strip with adjacency has no geometry emulation in Metal Shader Converter";
+        default: return "primitive topology not set or not valid for a geometry shader";
+    }
+    if (pso.GeometryInputPrimitive() != input) return "IA topology does not match the geometry shader input primitive";
+    *out = prim;
+    return nullptr;
+}
+
 D3D12_PRIMITIVE_TOPOLOGY_TYPE TypeOf(GpuPrimitive p) {
     switch (p) {
         case GpuPrimitive::Points: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
@@ -217,6 +253,8 @@ constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
 // 4, kIRArgumentBufferUniformsBindPoint 5). This header stays free of the converter's headers.
 constexpr uint32_t kMscHeapBindPoint[2] = {0, 1};
 constexpr uint32_t kMscArgumentBufferBindPoint = 2;
+constexpr uint32_t kMscHullDomainArgumentBufferBindPoint = 3;
+constexpr uint32_t kMscVertexBuffersBindPoint = 6;   // kIRVertexBufferBindPoint: IRRuntimeVertexBuffers (emulation)
 constexpr uint32_t kMscDrawArgumentsBindPoint = 4;
 constexpr uint32_t kMscUniformsBindPoint = 5;
 
@@ -248,6 +286,7 @@ uint64_t FloatBits(float f) {
 // ================================================================================================
 
 void D3D12DropCounter::Note(const std::string& reason) {
+    const std::lock_guard<std::recursive_mutex> lock(mu_);
     if (counts_[reason]++ == 0)
         std::fprintf(stderr, "[d3d12] dropped (first time; counted, summary every %llds): %s\n",
                      static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(interval).count()),
@@ -261,6 +300,7 @@ void D3D12DropCounter::Tick() {
 }
 
 void D3D12DropCounter::Summary(bool final) {
+    const std::lock_guard<std::recursive_mutex> lock(mu_);
     last_summary_ = std::chrono::steady_clock::now();
     if (total_ == 0 || (!final && total_ == total_at_summary_)) return;
     std::string line;
@@ -385,6 +425,11 @@ D3D12DescriptorHeap::D3D12DescriptorHeap(GpuDevice& device, const D3D12_DESCRIPT
 }
 
 D3D12DescriptorHeap::~D3D12DescriptorHeap() {
+    if (list_) {
+        const std::lock_guard<std::mutex> lock(list_->mu);
+        auto& v = list_->heaps;
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    }
     if (views_) device_.Destroy(views_);   // deferred past the next Submit
 }
 
@@ -440,6 +485,7 @@ D3D12RootSignature::D3D12RootSignature(RootSignatureDesc desc)
 uint64_t D3D12RootSignature::HashLayout(const RootArgumentLayout& l) {
     std::vector<uint32_t> words;
     words.push_back(l.size);
+    words.push_back(l.static_samplers);
     for (const RootArgumentLayout::Param& p : l.params) {
         words.push_back(p.type);
         words.push_back(p.offset);
@@ -474,16 +520,27 @@ void D3D12Fence::Update() {
 }
 
 uint64_t D3D12Fence::GetCompletedValue() {
+    if (device_.Lost()) return UINT64_MAX;   // as D3D12 does with every fence of a removed device
     Update();
     return value_;
 }
 
 bool D3D12Fence::Reaches(uint64_t value) {
+    if (device_.Lost()) return true;
     Update();
     if (value_ >= value) return true;
     for (const auto& p : pending_)
         if (p.first >= value) return true;
     return false;
+}
+
+GpuTimeline D3D12Fence::TimelineOf(uint64_t value) {
+    if (device_.Lost()) return 0;
+    Update();
+    if (value_ >= value) return 0;
+    for (const auto& p : pending_)
+        if (p.first >= value) return p.second;
+    return 0;
 }
 
 HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
@@ -496,6 +553,7 @@ HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
 }
 
 HRESULT D3D12Fence::WaitForValue(uint64_t value) {
+    if (device_.Lost()) return S_OK;
     Update();
     if (value_ >= value) return S_OK;
     for (const auto& p : pending_) {
@@ -520,12 +578,14 @@ HRESULT D3D12CommandAllocator::Reset() {
 GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim, std::string* why) {
     const auto i = static_cast<size_t>(prim);
     if (i >= 5 || TypeOf(prim) != topology_type_) return nullptr;
-    if (!variants_[i]) {
+    GpuPipeline* p = variants_[i].load(std::memory_order_acquire);
+    if (!p) {
         GpuPipelineDesc d = desc_;
         d.topology = prim;
-        variants_[i] = compiler_.GetPipeline(d, why);
+        p = compiler_.GetPipeline(d, why);   // the same one for whoever asks
+        variants_[i].store(p, std::memory_order_release);
     }
-    return variants_[i];
+    return p;
 }
 
 // ================================================================================================
@@ -535,6 +595,14 @@ GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim, std::string* why) {
 D3D12GraphicsCommandList::D3D12GraphicsCommandList(GpuDevice& device, D3D12_COMMAND_LIST_TYPE type,
                                                    D3D12DropCounter* drops)
     : device_(device), type_(type), drops_(drops) {}
+
+namespace {
+std::string TraceList(const gpu::GpuCommandList* l) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "L%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(l) & 0xFFFFFFFull));
+    return b;
+}
+}  // namespace
 
 bool D3D12GraphicsCommandList::Drop(const std::string& reason) {
     ++skipped_draws_;
@@ -681,6 +749,12 @@ void D3D12GraphicsCommandList::ResourceBarrier(uint32_t count, const D3D12_RESOU
 
 void D3D12GraphicsCommandList::FlushBarriers() {
     if (barriers_.empty()) return;
+    if (trace::Active())
+        for (const PendingBarrier& p : barriers_)
+            if (p.resource && p.resource->Texture())
+                trace::Line("    barrier " + TraceList(list_) + " " + device_.LabelOf(p.resource->Texture()) + " type" +
+                            std::to_string(static_cast<int>(p.type)) + " " + prep::Hex64(p.before).substr(10) + ">" +
+                            prep::Hex64(p.after).substr(10));
     // A texture leaving render-target use must see its pending clear first; transitions into
     // RENDER_TARGET keep the clear pending so it folds into the next pass's loadAction.
     constexpr uint32_t kTargetStates = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -712,7 +786,7 @@ void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
     };
     for (size_t i = 0; i < color_clears_.size();) {
         const ColorClear& c = color_clears_[i];
-        if (only && c.texture != only) {
+        if (only && c.texture != only && c.owner != only) {
             ++i;
             continue;
         }
@@ -722,11 +796,12 @@ void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
         rp.color[0].clear = true;
         std::memcpy(rp.color[0].rgba, c.rgba, sizeof(c.rgba));
         run(rp);
+        if (trace::Active()) trace::Line("    clear " + TraceList(list_) + " " + device_.LabelOf(c.texture));
         color_clears_.erase(color_clears_.begin() + static_cast<std::ptrdiff_t>(i));
     }
     for (size_t i = 0; i < depth_clears_.size();) {
         const DepthClear& c = depth_clears_[i];
-        if (only && c.texture != only) {
+        if (only && c.texture != only && c.owner != only) {
             ++i;
             continue;
         }
@@ -747,6 +822,10 @@ void D3D12GraphicsCommandList::EndPass() {
     list_->EndRenderPass();
     pass_open_ = false;
     bound_pipeline_ = nullptr;
+    if (trace::Active() && trace::SaveOutputs()) {
+        for (uint32_t i = 0; i < num_rtv_; ++i) trace::SaveTexture(device_, list_, trace_pass_, "rt" + std::to_string(i), rtv_[i]);
+        trace::SaveTexture(device_, list_, trace_pass_, "depth", dsv_);
+    }
 }
 
 bool D3D12GraphicsCommandList::EnsurePass() {
@@ -781,6 +860,20 @@ bool D3D12GraphicsCommandList::EnsurePass() {
     pass_open_ = true;
     bound_pipeline_ = nullptr;
     ++render_passes_;
+    if (trace::Active()) {
+        trace_pass_ = trace::NextSequence();
+        std::string s = std::to_string(trace_pass_) + " pass " + TraceList(list_);
+        auto add = [&](const GpuTexture* t, bool clear) {
+            s += t ? " [" + device_.LabelOf(t) + " id" + prep::Hex64(t->resource_id) + " fmt" +
+                         std::to_string(static_cast<int>(t->desc.format)) + " " + std::to_string(t->desc.width) + "x" +
+                         std::to_string(t->desc.height) + (clear ? " clear]" : "]")
+                   : " [none]";
+        };
+        for (uint32_t i = 0; i < num_rtv_; ++i) add(rtv_[i], rp.color[i].clear);
+        s += " depth";
+        add(dsv_, rp.clear_depth);
+        trace::Line(s);
+    }
     ApplyPassState();
     return true;
 }
@@ -811,7 +904,7 @@ void D3D12GraphicsCommandList::OMSetRenderTargets(uint32_t count, const D3D12_CP
                                                   bool single_handle_range, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
     if (!Recording("OMSetRenderTargets")) return;
     if (count > kMaxRenderTargets) {
-        Log("OMSetRenderTargets: more than 4 render targets (gpu::GpuRenderPassDesc limit)");
+        Log("OMSetRenderTargets: more than 8 render targets (gpu::GpuRenderPassDesc limit)");
         count = kMaxRenderTargets;
     }
     GpuTexture* next[kMaxRenderTargets]{};
@@ -863,7 +956,7 @@ void D3D12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE
             return;
         }
     }
-    ColorClear c{d->texture, {rgba[0], rgba[1], rgba[2], rgba[3]}};
+    ColorClear c{d->texture, d->resource->Texture(), {rgba[0], rgba[1], rgba[2], rgba[3]}};
     color_clears_.push_back(c);
 }
 
@@ -888,7 +981,407 @@ void D3D12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE
         c.stencil |= cs;
         return;
     }
-    depth_clears_.push_back({d->texture, cd, cs, depth, stencil});
+    depth_clears_.push_back({d->texture, d->resource->Texture(), cd, cs, depth, stencil});
+}
+
+// ---- UAV clears ----------------------------------------------------------------------------
+
+namespace {
+
+// Channel layout of a format, logical RGBA order (DXGI values: dxgiformat.h).
+enum class ChKind : uint8_t { kUnorm, kSnorm, kFloat, kUint, kSint };
+struct ChLayout {
+    uint8_t n = 0;          // 0: not a format a UAV clear handles
+    ChKind kind[4]{};
+    uint8_t bits[4]{};
+};
+
+ChLayout Layout(ChKind k, uint8_t n, uint8_t b0, uint8_t b1 = 0, uint8_t b2 = 0, uint8_t b3 = 0) {
+    ChLayout l;
+    l.n = n;
+    const uint8_t b[4] = {b0, b1 ? b1 : b0, b2 ? b2 : b0, b3 ? b3 : b0};
+    for (uint8_t i = 0; i < n; ++i) {
+        l.kind[i] = k;
+        l.bits[i] = b[i];
+    }
+    return l;
+}
+
+ChLayout ViewLayout(uint32_t f) {
+    using K = ChKind;
+    switch (f) {
+        case 2: return Layout(K::kFloat, 4, 32);    // R32G32B32A32_FLOAT
+        case 3: return Layout(K::kUint, 4, 32);     // _UINT
+        case 4: return Layout(K::kSint, 4, 32);     // _SINT
+        case 6: return Layout(K::kFloat, 3, 32);    // R32G32B32_FLOAT
+        case 7: return Layout(K::kUint, 3, 32);
+        case 8: return Layout(K::kSint, 3, 32);
+        case 10: return Layout(K::kFloat, 4, 16);   // R16G16B16A16_FLOAT
+        case 11: return Layout(K::kUnorm, 4, 16);
+        case 12: return Layout(K::kUint, 4, 16);
+        case 13: return Layout(K::kSnorm, 4, 16);
+        case 14: return Layout(K::kSint, 4, 16);
+        case 16: return Layout(K::kFloat, 2, 32);   // R32G32_FLOAT
+        case 17: return Layout(K::kUint, 2, 32);
+        case 18: return Layout(K::kSint, 2, 32);
+        case 24: return Layout(K::kUnorm, 4, 10, 10, 10, 2);   // R10G10B10A2_UNORM
+        case 25: return Layout(K::kUint, 4, 10, 10, 10, 2);    // R10G10B10A2_UINT
+        case 26: {                                              // R11G11B10_FLOAT
+            ChLayout l = Layout(K::kFloat, 3, 11, 11, 10);
+            return l;
+        }
+        case 28: return Layout(K::kUnorm, 4, 8);    // R8G8B8A8_UNORM
+        case 30: return Layout(K::kUint, 4, 8);
+        case 31: return Layout(K::kSnorm, 4, 8);
+        case 32: return Layout(K::kSint, 4, 8);
+        case 34: return Layout(K::kFloat, 2, 16);   // R16G16_FLOAT
+        case 35: return Layout(K::kUnorm, 2, 16);
+        case 36: return Layout(K::kUint, 2, 16);
+        case 37: return Layout(K::kSnorm, 2, 16);
+        case 38: return Layout(K::kSint, 2, 16);
+        case 41: return Layout(K::kFloat, 1, 32);   // R32_FLOAT
+        case 42: return Layout(K::kUint, 1, 32);
+        case 43: return Layout(K::kSint, 1, 32);
+        case 49: return Layout(K::kUnorm, 2, 8);    // R8G8_UNORM
+        case 50: return Layout(K::kUint, 2, 8);
+        case 51: return Layout(K::kSnorm, 2, 8);
+        case 52: return Layout(K::kSint, 2, 8);
+        case 54: return Layout(K::kFloat, 1, 16);   // R16_FLOAT
+        case 56: return Layout(K::kUnorm, 1, 16);
+        case 57: return Layout(K::kUint, 1, 16);
+        case 58: return Layout(K::kSnorm, 1, 16);
+        case 59: return Layout(K::kSint, 1, 16);
+        case 61: return Layout(K::kUnorm, 1, 8);    // R8_UNORM
+        case 62: return Layout(K::kUint, 1, 8);
+        case 63: return Layout(K::kSnorm, 1, 8);
+        case 64: return Layout(K::kSint, 1, 8);
+        case 87: return Layout(K::kUnorm, 4, 8);    // B8G8R8A8_UNORM (channels stay logical RGBA)
+        default: return {};
+    }
+}
+
+ChLayout StorageLayout(GpuFormat f) {
+    using K = ChKind;
+    switch (f) {
+        case GpuFormat::BGRA8: case GpuFormat::RGBA8: return Layout(K::kUnorm, 4, 8);
+        case GpuFormat::R8Uint: return Layout(K::kUint, 1, 8);
+        case GpuFormat::R16Uint: return Layout(K::kUint, 1, 16);
+        case GpuFormat::R32Uint: return Layout(K::kUint, 1, 32);
+        case GpuFormat::R16Float: return Layout(K::kFloat, 1, 16);
+        case GpuFormat::RG16Float: return Layout(K::kFloat, 2, 16);
+        case GpuFormat::RGBA16Float: return Layout(K::kFloat, 4, 16);
+        case GpuFormat::R32Float: return Layout(K::kFloat, 1, 32);
+        case GpuFormat::RG32Float: return Layout(K::kFloat, 2, 32);
+        case GpuFormat::RGBA32Float: return Layout(K::kFloat, 4, 32);
+        case GpuFormat::BGR10A2Unorm: case GpuFormat::RGB10A2Unorm: return Layout(K::kUnorm, 4, 10, 10, 10, 2);
+        case GpuFormat::RG11B10Float: return Layout(K::kFloat, 3, 11, 11, 10);
+        case GpuFormat::R8Unorm: return Layout(K::kUnorm, 1, 8);
+        case GpuFormat::RG8Unorm: return Layout(K::kUnorm, 2, 8);
+        case GpuFormat::RGBA16Unorm: return Layout(K::kUnorm, 4, 16);
+        case GpuFormat::RG16Unorm: return Layout(K::kUnorm, 2, 16);
+        case GpuFormat::RGBA32Uint: return Layout(K::kUint, 4, 32);
+        case GpuFormat::RG32Uint: return Layout(K::kUint, 2, 32);
+        case GpuFormat::RGBA8Snorm: return Layout(K::kSnorm, 4, 8);
+        default: return {};   // sRGB, depth, block-compressed, shared exponent: not UAV formats
+    }
+}
+
+uint32_t Mask(uint8_t bits) { return bits >= 32 ? 0xFFFFFFFFu : (1u << bits) - 1u; }
+
+uint32_t F32Bits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+float BitsF32(uint32_t b) {
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+
+// float16 <-> float, round to nearest even (IEEE half). NaN keeps a quiet NaN.
+uint32_t ToHalf(float f) {
+    const uint32_t x = F32Bits(f);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t ax = x & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) return sign | 0x7E00u;   // NaN
+    if (ax >= 0x47800000u) return sign | 0x7C00u;  // >= 65536 (and inf): inf
+    if (ax < 0x38800000u) {                        // below the smallest normal half: subnormal or 0
+        if (ax < 0x33000000u) return sign;         // under half of the smallest subnormal: zero
+        // value = m * 2^(e - 150); in units of the smallest subnormal (2^-24): m >> (126 - e).
+        const uint32_t e = ax >> 23, m = (ax & 0x7FFFFFu) | 0x800000u;
+        const uint32_t sh = 126 - e;               // >= 14
+        const uint32_t q = m >> sh, r = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+        return sign | (q + (r > half || (r == half && (q & 1u))));
+    }
+    uint32_t h = ((ax - 0x38000000u) >> 13);       // rebias 127 -> 15
+    const uint32_t r = ax & 0x1FFFu;
+    if (r > 0x1000u || (r == 0x1000u && (h & 1))) ++h;
+    return sign | h;
+}
+
+float FromHalf(uint32_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    if (e == 0) {
+        const float v = std::ldexp(static_cast<float>(m), -24);
+        return sign ? -v : v;
+    }
+    if (e == 31) return BitsF32(sign | 0x7F800000u | (m << 13));
+    return BitsF32(sign | ((e + 112) << 23) | (m << 13));
+}
+
+// Unsigned small floats (5-bit exponent, bias 15): float11 (6-bit mantissa), float10 (5-bit).
+float FromSmallFloat(uint32_t v, uint8_t bits) {
+    const uint32_t mb = bits - 5;
+    const uint32_t e = v >> mb, m = v & ((1u << mb) - 1u);
+    if (e == 0) return std::ldexp(static_cast<float>(m), -14 - static_cast<int>(mb));
+    if (e == 31) return m ? BitsF32(0x7FC00000u) : BitsF32(0x7F800000u);
+    return std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mb), static_cast<int>(e) - 15);
+}
+
+uint32_t EncodeFloat(ChKind k, uint8_t bits, float f) {
+    switch (k) {
+        case ChKind::kFloat:
+            if (bits == 32) return F32Bits(f);
+            if (bits == 16) {
+                if (f == f) f = std::max(-65504.0f, std::min(65504.0f, f));
+                return ToHalf(f);
+            }
+            // float11 / float10: no sign; finite values clamp to the largest, then truncate.
+            if (f != f) return bits == 11 ? 0x7C1u : 0x3E1u;
+            if (!(f > 0.0f)) return 0;
+            f = std::min(f, bits == 11 ? 65024.0f : 64512.0f);
+            return (ToHalf(f) >> (15 - bits)) & Mask(bits);   // drop the low mantissa bits
+        case ChKind::kUnorm: {
+            if (f != f) return 0;
+            f = std::max(0.0f, std::min(1.0f, f));
+            return static_cast<uint32_t>(std::nearbyint(f * static_cast<float>(Mask(bits))));
+        }
+        case ChKind::kSnorm: {
+            if (f != f) return 0;
+            f = std::max(-1.0f, std::min(1.0f, f));
+            const int32_t v = static_cast<int32_t>(std::nearbyint(f * static_cast<float>(Mask(bits - 1))));
+            return static_cast<uint32_t>(v) & Mask(bits);
+        }
+        default: return 0;
+    }
+}
+
+uint32_t DecodeToStorage(ChKind k, uint8_t bits, uint32_t v) {
+    switch (k) {
+        case ChKind::kUint: case ChKind::kSint: return v;
+        case ChKind::kFloat:
+            if (bits == 32) return v;
+            if (bits == 16) return F32Bits(FromHalf(v));
+            return F32Bits(FromSmallFloat(v, bits));
+        case ChKind::kUnorm: return F32Bits(static_cast<float>(v) / static_cast<float>(Mask(bits)));
+        case ChKind::kSnorm: {
+            const uint32_t sign = 1u << (bits - 1);
+            const int32_t s = static_cast<int32_t>((v ^ sign) - sign);   // sign-extend
+            return F32Bits(std::max(-1.0f, static_cast<float>(s) / static_cast<float>(Mask(bits - 1))));
+        }
+    }
+    return 0;
+}
+
+void LogUavOnce(const std::string& what) {
+    static std::set<std::string> seen;
+    if (seen.insert(what).second) std::fprintf(stderr, "[d3d12] %s\n", what.c_str());
+}
+
+} // namespace
+
+bool D3D12UavClearValue(DXGI_FORMAT view_format, GpuFormat storage, const uint32_t raw[4], bool is_float,
+                        uint32_t out[4], const char** why) {
+    const ChLayout v = ViewLayout(view_format), s = StorageLayout(storage);
+    if (!v.n) {
+        *why = "view format a UAV clear does not handle (typeless, sRGB, depth, packed 16-bit or compressed)";
+        return false;
+    }
+    if (!s.n) {
+        *why = "resource storage format a UAV clear does not handle";
+        return false;
+    }
+    if (v.n != s.n) {
+        *why = "view and resource formats have different channel counts";
+        return false;
+    }
+    for (uint8_t i = 0; i < v.n; ++i) {
+        if (v.bits[i] != s.bits[i]) {
+            *why = "view and resource formats have different channel sizes";
+            return false;
+        }
+    }
+    if (is_float)
+        for (uint8_t i = 0; i < v.n; ++i)
+            if (v.kind[i] == ChKind::kUint || v.kind[i] == ChKind::kSint) {
+                *why = "ClearUnorderedAccessViewFloat on an integer view format (invalid in D3D12; dropped like DXVK)";
+                return false;
+            }
+    for (uint8_t i = 0; i < 4; ++i) {
+        if (i >= v.n) {
+            out[i] = 0;
+            continue;
+        }
+        const uint32_t bits = is_float ? EncodeFloat(v.kind[i], v.bits[i], BitsF32(raw[i])) : raw[i] & Mask(v.bits[i]);
+        out[i] = DecodeToStorage(s.kind[i], s.bits[i], bits);
+    }
+    return true;
+}
+
+uint32_t D3D12UavClearElement(DXGI_FORMAT view_format, const uint32_t raw[4], bool is_float, uint32_t out[4],
+                              const char** why) {
+    const ChLayout v = ViewLayout(view_format);
+    if (!v.n) {
+        *why = "view format a UAV clear does not handle (typeless, sRGB, depth, packed 16-bit or compressed)";
+        return 0;
+    }
+    uint32_t ch[4] = {};
+    for (uint8_t i = 0; i < v.n; ++i) {
+        if (is_float && (v.kind[i] == ChKind::kUint || v.kind[i] == ChKind::kSint)) {
+            *why = "ClearUnorderedAccessViewFloat on an integer view format (invalid in D3D12; dropped like DXVK)";
+            return 0;
+        }
+        ch[i] = is_float ? EncodeFloat(v.kind[i], v.bits[i], BitsF32(raw[i])) : raw[i] & Mask(v.bits[i]);
+    }
+    if (view_format == dxgi::DXGI_FORMAT_B8G8R8A8_UNORM) std::swap(ch[0], ch[2]);   // memory order
+    out[0] = out[1] = out[2] = out[3] = 0;
+    uint32_t bit = 0;   // channels are packed from the low bits up; none straddles a 32-bit word
+    for (uint8_t i = 0; i < v.n; ++i) {
+        out[bit / 32] |= ch[i] << (bit % 32);
+        bit += v.bits[i];
+    }
+    return bit / 8;
+}
+
+void D3D12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                            D3D12Resource* resource, const uint32_t values[4],
+                                                            uint32_t num_rects, const D3D12_RECT* rects) {
+    if (!Recording("ClearUnorderedAccessViewUint") || !values) return;
+    if (resource && trace::Watched(device_, resource->Texture()))
+        trace::WatchLine(device_, resource->Texture(), "ClearUnorderedAccessViewUint " + std::to_string(values[0]));
+    ClearUav(cpu, resource, values, false, num_rects, rects);
+}
+
+void D3D12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                             D3D12Resource* resource, const float values[4],
+                                                             uint32_t num_rects, const D3D12_RECT* rects) {
+    if (!Recording("ClearUnorderedAccessViewFloat") || !values) return;
+    uint32_t raw[4];
+    std::memcpy(raw, values, sizeof(raw));
+    if (resource && trace::Watched(device_, resource->Texture()))
+        trace::WatchLine(device_, resource->Texture(), "ClearUnorderedAccessViewFloat " + std::to_string(values[0]));
+    ClearUav(cpu, resource, raw, true, num_rects, rects);
+}
+
+void D3D12GraphicsCommandList::ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Resource* resource, const uint32_t raw[4],
+                                        bool is_float, uint32_t num_rects, const D3D12_RECT* rects) {
+    const char* what = is_float ? "ClearUnorderedAccessViewFloat" : "ClearUnorderedAccessViewUint";
+    auto skip = [&](const char* why) { LogUavOnce(std::string(what) + ": " + why + ": skipped"); };
+    const auto* entry = reinterpret_cast<const D3D12GpuDescriptor*>(cpu.ptr);
+    if (!resource || !entry) return skip("null resource or descriptor");
+    // The view as created (format, mip, slices, element size) when the slot still holds it;
+    // otherwise what the entry and the resource say (resource format, mip 0, every slice).
+    D3D12UavView recorded;
+    const D3D12UavView* view = nullptr;
+    if (uav_views_ && uav_views_->Get(cpu.ptr, recorded) && recorded.resource == resource &&
+        std::memcmp(&recorded.entry, entry, sizeof(*entry)) == 0)
+        view = &recorded;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = view && view->has_desc ? &view->desc : nullptr;
+    FlushBarriers();
+    EndPass();
+
+    if (GpuBuffer* b = resource->Buffer()) {
+        uint64_t va = entry->gpu_va, bytes = entry->metadata & 0xFFFFFFFFu;
+        uint32_t stride = 4;
+        bool typed = entry->metadata >> 63;
+        if (desc) {
+            if (desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return skip("buffer with a texture view");
+            const bool is_raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
+            stride = is_raw ? 4u : desc->BufferStride();
+            typed = !stride;
+        }
+        if (!va || !bytes) return skip("empty buffer view");
+        if (va < b->gpu_address || va + bytes > b->gpu_address + b->size) return skip("buffer view outside the resource");
+        // Elements a rect list selects (left / right, clamped to the view).
+        auto each_range = [&](uint64_t elements, auto&& fill) {
+            if (!num_rects || !rects) return fill(uint64_t(0), elements);
+            for (uint32_t i = 0; i < num_rects; ++i) {
+                const uint64_t l = static_cast<uint64_t>(std::max<int32_t>(0, rects[i].left));
+                const uint64_t r = std::min<uint64_t>(elements, static_cast<uint64_t>(std::max<int32_t>(0, rects[i].right)));
+                if (l < r) fill(l, r);
+            }
+        };
+        if (typed) {
+            if (!desc) return skip("typed buffer view whose description is not known");
+            uint32_t element[4];
+            const char* why = nullptr;
+            const uint32_t size = D3D12UavClearElement(desc->Format, raw, is_float, element, &why);
+            if (!size) return skip(why);
+            if (va % std::min(size, 4u)) return skip("typed buffer view not aligned to its element");
+            each_range(bytes / size, [&](uint64_t first, uint64_t last) {
+                list_->FillBufferElements(va + first * size, static_cast<uint32_t>(last - first), size, element);
+            });
+            return;
+        }
+        if (is_float) return skip("float clear of a raw / structured buffer (no format: invalid, as in vkd3d-proton)");
+        if ((va | bytes | stride) & 3) return skip("buffer view not 4-byte aligned");
+        each_range(bytes / stride, [&](uint64_t first, uint64_t last) {
+            list_->FillBuffer(va + first * stride, static_cast<size_t>((last - first) * stride), raw[0]);
+        });
+        return;
+    }
+
+    GpuTexture* t = resource->Texture();
+    if (!t) return skip("resource without storage");
+    if (!entry->texture_view_id) return skip("empty texture view");
+    MaterializeClears(t);   // a pending RTV clear of this texture comes first
+    ResourceShape shape;
+    if (!ShapeOf(resource->GetDesc(), &shape)) return skip("invalid resource description");
+    uint32_t mip = 0, first = 0, count = 0xFFFFFFFFu;
+    DXGI_FORMAT format = resource->GetDesc().Format;
+    if (desc) {
+        if (desc->Format != dxgi::DXGI_FORMAT_UNKNOWN) format = desc->Format;
+        switch (desc->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->u[0]; first = 0; count = 1; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE3D:   // FirstWSlice / WSize (-1: to the end)
+                mip = desc->u[0];
+                first = desc->u[1];
+                count = desc->u[2];
+                break;
+            default: return skip("texture view dimension not handled (MSAA or buffer)");
+        }
+    }
+    if (desc && desc->u[1] != 0 &&
+        (desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D))
+        return skip("plane slice != 0");
+    if (mip >= shape.mips) return skip("mip slice outside the resource");
+    const uint32_t w = std::max(1u, static_cast<uint32_t>(shape.width >> mip));
+    const uint32_t h = std::max(1u, shape.height >> mip);
+    const uint32_t layers = t->desc.type == GpuTextureType::Tex3D ? std::max(1u, shape.depth >> mip) : shape.array;
+    if (first >= layers) return skip("array / depth slice outside the resource");
+    count = std::min(count, layers - first);
+    uint32_t value[4];
+    const char* why = nullptr;
+    if (!D3D12UavClearValue(format, t->desc.format, raw, is_float, value, &why)) return skip(why);
+    auto fill = [&](int64_t l, int64_t tp, int64_t r, int64_t bt) {
+        l = std::max<int64_t>(l, 0);
+        tp = std::max<int64_t>(tp, 0);
+        r = std::min<int64_t>(r, w);
+        bt = std::min<int64_t>(bt, h);
+        if (l >= r || tp >= bt) return;
+        if (!list_->FillTexture(t, mip, first, count, static_cast<uint32_t>(l), static_cast<uint32_t>(tp),
+                                static_cast<uint32_t>(r - l), static_cast<uint32_t>(bt - tp), value))
+            skip("texture the gpu core cannot write from a kernel (no ALLOW_UNORDERED_ACCESS or format)");
+    };
+    if (!num_rects || !rects) {
+        fill(0, 0, w, h);
+    } else {
+        for (uint32_t i = 0; i < num_rects; ++i) fill(rects[i].left, rects[i].top, rects[i].right, rects[i].bottom);
+    }
 }
 
 void D3D12GraphicsCommandList::RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports) {
@@ -941,6 +1434,10 @@ void D3D12GraphicsCommandList::SetRootSignature(RootBindings& b, const D3D12Root
     if (b.sig == sig) return;   // vkd3d-proton: same root signature, arguments kept
     b.sig = sig;
     std::memset(b.args, 0, sizeof(b.args));
+    if (sig && sig->Layout().static_samplers != RootArgumentLayout::kNoStaticSamplers) {
+        const uint64_t table = sig->StaticSamplerTable();
+        std::memcpy(b.args + sig->Layout().static_samplers, &table, 8);
+    }
     b.dirty = true;
 }
 
@@ -1081,12 +1578,27 @@ bool D3D12GraphicsCommandList::PrepareDraw() {
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
-    GpuPrimitive prim;
-    if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
-    GpuPipeline* p = pso_->Pipeline(prim);
-    if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
+    GpuPipeline* p = pso_->EmulationPipeline();
+    if (p) {
+        if (const char* bad = EmulatedPrimitive(topology_, *pso_, &emu_primitive_)) return skip(bad);
+    } else {
+        GpuPrimitive prim;
+        if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
+        p = pso_->Pipeline(prim);
+        if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
+    }
     FlushBarriers();
+    if (trace::Active() && converted) {
+        if (trace::SaveInputsOf(pso_->label)) {
+            EndPass();   // the copies of its inputs cannot be recorded inside a pass
+            const uint32_t seq = trace::NextSequence();
+            trace::Line(std::to_string(seq) + " inputs of " + pso_->label);
+            trace::Bindings(device_, list_, seq, pso_->label, *graphics_.sig, graphics_.args, true);
+        }
+    }
     if (!EnsurePass()) return skip("no render target bound");
+    if (trace::Active())
+        trace::Line("  draw " + pso_->label + " vp " + std::to_string(viewport_.Width) + "x" + std::to_string(viewport_.Height));
     if (scissor_.right <= scissor_.left || scissor_.bottom <= scissor_.top) return skip("empty scissor rect");
     if (p != bound_pipeline_) {
         list_->SetPipeline(p);
@@ -1137,6 +1649,9 @@ void D3D12GraphicsCommandList::BindConverterArguments() {
         GpuAllocation a = list_->Ring().Allocate(bytes, 16);
         std::memcpy(a.cpu, graphics_.args, bytes);
         list_->SetBuffer(kVF, kMscArgumentBufferBindPoint, a.gpu_address);
+        // Emulated hull and domain stages read the same root arguments at
+        // kIRArgumentBufferHullDomainBindPoint (3) of the object / mesh stages.
+        list_->SetBuffer(kStageObject | kStageMesh, kMscHullDomainArgumentBufferBindPoint, a.gpu_address);
         graphics_.dirty = false;
         ++argument_uploads_;
     }
@@ -1168,10 +1683,43 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
     list_->SetBuffer(kStageVertex, kMscUniformsBindPoint, a.gpu_address + 32);
 }
 
+void D3D12GraphicsCommandList::EncodeEmulatedDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t start,
+                                                  int32_t base_vertex, bool index32, uint32_t start_instance) {
+    // IRRuntimeVertexBuffers (31 x {address, length, stride}) for the stage-in function, which
+    // fetches by D3D12 input slot; the object stage reads it at kIRVertexBufferBindPoint.
+    struct VertexBuffer {
+        uint64_t address;
+        uint32_t length;
+        uint32_t stride;
+    };
+    static_assert(sizeof(VertexBuffer) == 16, "IRRuntimeVertexBuffer layout");
+    GpuAllocation vb = list_->Ring().Allocate(sizeof(VertexBuffer) * 31, 16);
+    auto* out = static_cast<VertexBuffer*>(vb.cpu);
+    std::memset(out, 0, sizeof(VertexBuffer) * 31);
+    for (uint32_t s = 0; s < kMaxVertexStreams; ++s)
+        out[s] = {vbs_[s].BufferLocation, vbs_[s].SizeInBytes, vbs_[s].StrideInBytes};
+    gpu::GpuEmulatedDraw d;
+    d.primitive = emu_primitive_;
+    d.indexed = indexed;
+    d.index32 = index32;
+    d.count = count;
+    d.instances = instances;
+    d.start = start;
+    d.base_vertex = base_vertex;
+    d.base_instance = start_instance;
+    d.index_buffer = indexed ? ib_.BufferLocation : 0;
+    d.vertex_buffers = vb.gpu_address;
+    list_->DrawEmulated(d);
+}
+
 void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
     if (!PrepareDraw()) return;
+    if (pso_->EmulationPipeline()) {
+        EncodeEmulatedDraw(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
+        return;
+    }
     if (pso_->FromMetallib())
         BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
     list_->Draw(start_vertex, vertex_count, instance_count, start_instance);
@@ -1191,6 +1739,10 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         return;
     }
     if (!PrepareDraw()) return;
+    if (pso_->EmulationPipeline()) {
+        EncodeEmulatedDraw(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
+        return;
+    }
     if (pso_->FromMetallib())
         BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
     const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
@@ -1213,7 +1765,21 @@ bool D3D12GraphicsCommandList::PrepareDispatch() {
     EndPass();
     list_->SetComputePipeline(p);
     if (converted) BindComputeArguments();
+    if (trace::Active() && converted) {
+        trace_pass_ = trace::NextSequence();
+        trace::Line(std::to_string(trace_pass_) + " dispatch " + TraceList(list_) + " " + pso_->label);
+        list_->Barrier(kStageCompute | kStageBlit, kStageBlit);
+        trace::Bindings(device_, list_, trace_pass_, pso_->label, *compute_.sig, compute_.args, true);
+        list_->Barrier(kStageBlit, kStageCompute);
+    }
     return true;
+}
+
+void D3D12GraphicsCommandList::TraceDispatchOutputs() {
+    if (!trace::Active() || !trace::SaveOutputs() || !compute_.sig) return;
+    list_->Barrier(kStageCompute, kStageBlit);
+    trace::SaveUavs(device_, list_, trace_pass_, *compute_.sig, compute_.args);
+    list_->Barrier(kStageBlit, kStageCompute);
 }
 
 void D3D12GraphicsCommandList::BindComputeArguments() {
@@ -1240,7 +1806,9 @@ void D3D12GraphicsCommandList::BindComputeArguments() {
 void D3D12GraphicsCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!Recording("Dispatch") || !x || !y || !z) return;
     if (!PrepareDispatch()) return;
+    if (trace::Active()) trace::Line("    groups " + std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(z));
     list_->Dispatch(x, y, z);
+    TraceDispatchOutputs();
 }
 
 void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count,
@@ -1288,6 +1856,11 @@ void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig
     if (dispatch) {
         if (!PrepareDispatch()) return;
         for (uint32_t i = 0; i < max_count; ++i) list_->DispatchIndirect(base + i * step);
+        TraceDispatchOutputs();
+        return;
+    }
+    if (pso_ && pso_->EmulationPipeline()) {
+        Drop("ExecuteIndirect with a hull/domain/geometry PSO: indirect emulated draws are not implemented");
         return;
     }
     if (!PrepareDraw()) return;
@@ -1394,6 +1967,8 @@ void D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATI
         region.w = std::min(box.right - box.left, di.w - dst_x);
         region.h = std::min(box.bottom - box.top, di.h - dst_y);
         region.d = std::min(box.back - box.front, di.d - dst_z);
+        if (trace::Watched(device_, d->Texture()))
+            trace::WatchLine(device_, d->Texture(), "CopyTextureRegion from " + device_.LabelOf(s->Texture()));
         list_->CopyTextureToTexture(s->Texture(), region, d->Texture(), di.mip, di.slice, dst_x, dst_y, dst_z);
         return;
     }
@@ -1451,6 +2026,12 @@ void D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATI
                                    static_cast<uint32_t>(image_pitch));
         return;
     }
+    if (trace::Watched(device_, d->Texture()))
+        trace::WatchLine(device_, d->Texture(),
+                         "CopyTextureRegion " + std::to_string(region.x) + "," + std::to_string(region.y) + " " +
+                             std::to_string(region.w) + "x" + std::to_string(region.h) + " pitch " + std::to_string(pitch) +
+                             " fmt " + std::to_string(static_cast<int>(fp.Format)),
+                         b->cpu ? static_cast<const uint8_t*>(b->cpu) + buf_offset : nullptr, row_bytes, rows, pitch);
     if (widen == DepthWidening::kNone) {
         list_->CopyBufferToTexture(b->gpu_address + buf_offset, static_cast<uint32_t>(pitch),
                                    static_cast<uint32_t>(image_pitch), d->Texture(), region);
@@ -1507,6 +2088,7 @@ void D3D12GraphicsCommandList::CopyResource(D3D12Resource* dst, D3D12Resource* s
     MaterializeClears(st);
     MaterializeClears(dt);
     EndPass();
+    if (trace::Watched(device_, dt)) trace::WatchLine(device_, dt, "CopyResource from " + device_.LabelOf(st));
     if (dt->desc.format == st->desc.format) {
         list_->CopyTexture(st, dt);
         return;
@@ -1596,14 +2178,17 @@ bool D3D12CommandQueue::Drain() {
         } else if (op.kind == Op::kSignal) {
             // Paired with the last submission of the whole device: the one Metal queue runs every
             // D3D12 queue's work in submission order, so this is after everything released so far.
+            device_.Flush();   // whoever waits for the value waits for those lists
             op.fence->QueueSignal(op.value, device_.SubmittedValue());
         } else {
-            last_submitted_ = device_.Submit(op.list);
+            if (trace::Active()) trace::Line("==== submit list " + TraceList(op.list));
+            last_submitted_ = device_.Submit(op.list, true);
             for (gpu::GpuBuffer* b : op.staging) device_.Destroy(b);   // deferred past this Submit
         }
         ops_.pop_front();
         progress = true;
     }
+    if (progress) device_.Flush(true);   // a GPU with work to do can wait for the frame's next lists
     return progress;
 }
 
@@ -1818,6 +2403,7 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_
     if (!IsQueueType(type) || !allocator) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
     l->clock_ = &clock_;
+    l->uav_views_ = &uav_views_;
     if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
     return l;
 }
@@ -1826,6 +2412,7 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateClosedCommandList(D
     if (!IsQueueType(type)) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
     l->clock_ = &clock_;
+    l->uav_views_ = &uav_views_;
     return l;
 }
 
@@ -1842,6 +2429,10 @@ bool D3D12Device::TextureDescFor(const D3D12_RESOURCE_DESC& desc, GpuTextureDesc
     GpuTextureDesc td;
     const bool ds = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     td.format = dxgi::ToGpuResourceFormat(desc.Format, ds, &td.srgb_view);
+    // A TYPELESS resource is viewed in the formats of its family (D3D12 casting rules).
+    // Render targets start without that: it costs lossless compression, which a full-screen target pays on every pass,
+    // and most are only ever seen in one format. ViewOf turns it on when a view asks.
+    td.format_views = dxgi::IsTypeless(desc.Format) && !ds && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     if (td.format == GpuFormat::Invalid) {
         *why = "format without a Metal equivalent";
         return false;
@@ -2097,6 +2688,11 @@ std::unique_ptr<D3D12DescriptorHeap> D3D12Device::CreateDescriptorHeap(const D3D
         return nullptr;
     std::unique_ptr<D3D12DescriptorHeap> h(new D3D12DescriptorHeap(*gpu_, desc));
     if (h->HoldsViews() && (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && !h->views_) return nullptr;
+    if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        h->list_ = view_heaps_;
+        const std::lock_guard<std::mutex> lock(view_heaps_->mu);
+        view_heaps_->heaps.push_back(h.get());
+    }
     return h;
 }
 
@@ -2106,7 +2702,48 @@ uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYP
                                      : sizeof(D3D12Descriptor));
 }
 
+void D3D12UavViews::Set(size_t handle, const D3D12UavView& v) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    map_[handle] = v;
+    any_.store(true, std::memory_order_release);
+}
+
+void D3D12UavViews::Erase(size_t handle) {
+    if (!any_.load(std::memory_order_acquire)) return;
+    const std::lock_guard<std::mutex> lock(mu_);
+    map_.erase(handle);
+}
+
+bool D3D12UavViews::Get(size_t handle, D3D12UavView& out) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = map_.find(handle);
+    if (it == map_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void D3D12UavViews::Copy(size_t dst, size_t src, uint32_t count, size_t increment) {
+    if (!any_.load(std::memory_order_acquire)) return;
+    const std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::pair<size_t, D3D12UavView>> moved;
+    for (uint32_t i = 0; i < count; ++i)
+        if (const auto it = map_.find(src + i * increment); it != map_.end()) moved.emplace_back(dst + i * increment, it->second);
+    for (uint32_t i = 0; i < count; ++i) map_.erase(dst + i * increment);
+    for (auto& m : moved) map_[m.first] = m.second;
+}
+
+void D3D12UavViews::Retarget(const std::vector<std::pair<uint64_t, uint64_t>>& moved) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    for (auto& [handle, view] : map_)
+        for (const auto& [from, to] : moved)
+            if (view.entry.texture_view_id == from) {
+                view.entry.texture_view_id = to;
+                break;
+            }
+}
+
 void D3D12Device::Pending(const std::string& what) {
+    const std::lock_guard<std::mutex> lock(pending_mu_);
     if (pending_[what]++ == 0) std::fprintf(stderr, "[d3d12] pending (once): %s\n", what.c_str());
 }
 
@@ -2117,12 +2754,53 @@ std::unique_ptr<D3D12RootSignature> D3D12Device::CreateRootSignature(const RootS
                      r->Layout().size, kMaxRootArgumentBytes);
         return nullptr;
     }
+    if (!desc.samplers.empty()) {
+        r->static_sampler_table_ = StaticSamplerTable(desc.samplers);
+        if (!r->static_sampler_table_) {
+            std::fprintf(stderr, "[d3d12] CreateRootSignature: no memory for %zu static samplers\n", desc.samplers.size());
+            return nullptr;
+        }
+    }
     return r;
+}
+
+uint64_t D3D12Device::StaticSamplerTable(const std::vector<StaticSampler>& samplers) {
+    // The converter reads the same 24-byte entries as a sampler heap, indexed by position in the
+    // description (not by register), so each one is an ordinary CreateSampler.
+    std::vector<D3D12GpuDescriptor> table(samplers.size());
+    for (size_t i = 0; i < samplers.size(); ++i) {
+        const StaticSampler& s = samplers[i];
+        D3D12_SAMPLER_DESC d;
+        d.Filter = s.filter;
+        d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_u);
+        d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_v);
+        d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(s.address_w);
+        d.MipLODBias = s.mip_lod_bias;
+        d.MaxAnisotropy = s.max_anisotropy;
+        d.ComparisonFunc = s.comparison_func;
+        // D3D12_STATIC_BORDER_COLOR: 0 transparent black, 1 opaque black, 2 opaque white.
+        for (int c = 0; c < 3; ++c) d.BorderColor[c] = s.border_color == 2 ? 1.0f : 0.0f;
+        d.BorderColor[3] = s.border_color == 0 ? 0.0f : 1.0f;
+        d.MinLOD = s.min_lod;
+        d.MaxLOD = s.max_lod;
+        CreateSampler(d, {reinterpret_cast<size_t>(&table[i])});
+        if (!table[i].gpu_va) return 0;
+    }
+    std::vector<uint64_t> key(table.size() * sizeof(D3D12GpuDescriptor) / 8);
+    std::memcpy(key.data(), table.data(), key.size() * 8);
+    GpuBuffer*& b = static_sampler_tables_[key];
+    if (!b) {
+        b = gpu_->CreateBuffer(key.size() * 8, true);
+        if (!b) return 0;
+        std::memcpy(b->cpu, key.data(), key.size() * 8);
+    }
+    return b->gpu_address;
 }
 
 void D3D12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
+    uav_views_.Erase(dest.ptr);
     *e = {};
     if (!desc) return;   // null CBV
     // IRDescriptorTableSetBuffer(entry, gpu_va, metadata = size).
@@ -2134,6 +2812,7 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
+    uav_views_.Erase(dest.ptr);
     *e = {};
     if (!resource) return;   // null descriptor
     if (GpuBuffer* b = resource->Buffer()) {
@@ -2144,7 +2823,8 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
         const bool raw = desc->BufferFlags() & D3D12_BUFFER_SRV_FLAG_RAW;
         const uint32_t stride = raw ? 4u : desc->BufferStride();
         if (!stride) {
-            Pending("CreateShaderResourceView: typed buffer views (texture buffer) not implemented");
+            WriteTypedBufferView(b, desc->Format, desc->BufferFirstElement(), desc->BufferNumElements(), e,
+                                 "CreateShaderResourceView");
             return;
         }
         const uint64_t first = desc->BufferFirstElement() * stride;
@@ -2157,26 +2837,144 @@ void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_
         e->metadata = bytes & 0xFFFFFFFFu;   // IRDescriptorTableGetBufferMetadata, untyped
         return;
     }
-    const GpuTexture* t = resource->Texture();
+    GpuTexture* t = resource->Texture();
     if (!t) return;
-    bool srgb = false;
     float min_lod = 0.0f;
+    const GpuTexture* view = t;
     if (desc) {
         if (desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             Pending("CreateShaderResourceView: component swizzle not implemented (identity used)");
-        const uint32_t mips = desc->MipLevels();
-        if (desc->MostDetailedMip() != 0 || (mips != 0xFFFFFFFFu && mips != 0 && mips < t->desc.mip_levels))
-            Pending("CreateShaderResourceView: mip subset not implemented (whole chain bound)");
-        if (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) std::memcpy(&min_lod, &desc->u[3], 4);
-        const GpuFormat vf = desc->Format == dxgi::DXGI_FORMAT_UNKNOWN ? t->desc.format : dxgi::ToGpuFormat(desc->Format);
-        if (vf != t->desc.format) {
-            srgb = t->srgb_resource_id != 0;
-            if (!srgb) Pending("CreateShaderResourceView: format reinterpretation not implemented (resource format used)");
+        // Union layouts (d3d12.h): Texture2D {MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp},
+        // Texture2DArray {MostDetailedMip, MipLevels, FirstArraySlice, ArraySize, PlaneSlice, MinLODClamp},
+        // Texture3D / TextureCube {MostDetailedMip, MipLevels, ResourceMinLODClamp}.
+        GpuTextureType type = t->desc.type;
+        uint32_t first_slice = 0, slices = 0, clamp_word = 0xFFu;
+        switch (desc->ViewDimension) {
+            case D3D12_SRV_DIMENSION_TEXTURE1D:
+            case D3D12_SRV_DIMENSION_TEXTURE2D:
+                type = GpuTextureType::Tex2D;
+                slices = 1;
+                clamp_word = desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? 3 : 2;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+                type = GpuTextureType::Tex2DArray;
+                first_slice = desc->u[2];
+                slices = desc->u[3];
+                clamp_word = desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ? 5 : 4;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE3D:
+                type = GpuTextureType::Tex3D;
+                clamp_word = 2;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURECUBE:
+                type = GpuTextureType::Cube;
+                slices = 6;
+                clamp_word = 2;
+                break;
+            default:   // MS and cube arrays: the resource as it is
+                break;
+        }
+        const bool has_mips = clamp_word != 0xFFu;
+        const uint32_t most = has_mips ? desc->MostDetailedMip() : 0;
+        const uint32_t levels = has_mips && desc->MipLevels() != 0xFFFFFFFFu ? desc->MipLevels() : 0;
+        if (has_mips) {
+            // The clamp is absolute (resource levels); the converted shader applies it in the view's.
+            std::memcpy(&min_lod, &desc->u[clamp_word], 4);
+            min_lod = std::max(0.0f, min_lod - static_cast<float>(most));
+        }
+        view = ViewOf(resource, desc->Format, type, most, levels, first_slice, slices, "CreateShaderResourceView");
+        if (!view) view = t;
+    }
+    trace::NoteView(view->resource_id, const_cast<GpuTexture*>(view), t);
+    // IRDescriptorTableSetTexture(entry, texture, minLODClamp, 0).
+    e->texture_view_id = view->resource_id;
+    e->metadata = FloatBits(min_lod);
+}
+
+void D3D12Device::RetargetViews(const std::vector<std::pair<uint64_t, uint64_t>>& moved) {
+    {
+        const std::lock_guard<std::mutex> lock(view_heaps_->mu);
+        for (D3D12DescriptorHeap* h : view_heaps_->heaps) {
+            auto* e = reinterpret_cast<D3D12GpuDescriptor*>(h->Base());
+            for (uint32_t i = 0; i < h->desc_.NumDescriptors; ++i)
+                for (const auto& [from, to] : moved)
+                    if (e[i].texture_view_id == from) {
+                        e[i].texture_view_id = to;
+                        break;
+                    }
         }
     }
-    // IRDescriptorTableSetTexture(entry, texture, minLODClamp, 0).
-    e->texture_view_id = srgb ? t->srgb_resource_id : t->resource_id;
-    e->metadata = FloatBits(min_lod);
+    uav_views_.Retarget(moved);
+}
+
+GpuTexture* D3D12Device::ViewOf(D3D12Resource* resource, DXGI_FORMAT format, GpuTextureType type, uint32_t base_level,
+                                uint32_t levels, uint32_t first_slice, uint32_t slices, const char* what) {
+    GpuTexture* t = resource->Texture();
+    const GpuFormat tf = t->desc.format;
+    GpuFormat vf = tf;
+    // Depth resources: their SRVs (R32_FLOAT, R24_UNORM_X8, ...) read the depth texture itself.
+    if (format != dxgi::DXGI_FORMAT_UNKNOWN && tf != GpuFormat::D32Float && tf != GpuFormat::D32Float_S8) {
+        vf = dxgi::ToGpuFormat(format);
+        if (vf == GpuFormat::Invalid) {
+            Pending(std::string(what) + ": view format " + std::to_string(format) +
+                    " has no core equivalent (resource format used)");
+            vf = tf;
+        }
+    }
+    // Whole resource in its own type and format: the texture itself.
+    const uint32_t mips = std::max(1u, t->desc.mip_levels);
+    const uint32_t all_slices = t->desc.type == GpuTextureType::Tex2DArray ? std::max(1u, t->desc.depth)
+                                : t->desc.type == GpuTextureType::Cube   ? 6u
+                                                                         : 1u;
+    const bool whole = type == t->desc.type && base_level == 0 && (levels == 0 || levels >= mips) &&
+                       first_slice == 0 && (slices == 0 || slices >= all_slices);
+    if (whole && vf == tf) return t;
+    GpuTextureViewDesc v;
+    v.format = vf;
+    v.type = type;
+    v.base_level = base_level;
+    v.level_count = levels;
+    v.base_slice = first_slice;
+    v.slice_count = slices;
+    if (vf != tf && dxgi::IsTypeless(resource->GetDesc().Format)) {
+        std::vector<std::pair<uint64_t, uint64_t>> moved;
+        if (gpu_->AllowFormatViews(t, vf, &moved)) RetargetViews(moved);
+    }
+    GpuTexture* view = gpu_->GetTextureView(t, v);
+    if (!view)
+        Pending(std::string(what) + ": view refused (resource format " + std::to_string(resource->GetDesc().Format) +
+                ", view format " + std::to_string(format) + ", type " + std::to_string(static_cast<int>(type)) +
+                ", mips " + std::to_string(base_level) + "+" + std::to_string(levels) + ", slices " +
+                std::to_string(first_slice) + "+" + std::to_string(slices) + "): resource bound");
+    return view;
+}
+
+void D3D12Device::WriteTypedBufferView(GpuBuffer* b, DXGI_FORMAT format, uint64_t first, uint32_t count,
+                                       D3D12GpuDescriptor* e, const char* what) {
+    const GpuFormat f = dxgi::ToGpuFormat(format);
+    const uint32_t bytes = dxgi::DxgiPlane(format, 0).bytes;
+    if (f == GpuFormat::Invalid || !bytes || dxgi::DxgiPlane(format, 0).block != 1) {
+        Pending(std::string(what) + ": typed buffer format " + std::to_string(format) + " has no core equivalent");
+        return;
+    }
+    const uint64_t offset = first * bytes;
+    const uint64_t size = uint64_t(count) * bytes;
+    if (!count || offset + size > b->size) {
+        std::fprintf(stderr, "[d3d12] %s: typed buffer view out of range\n", what);
+        return;
+    }
+    uint32_t skip = 0;
+    const uint64_t id = gpu_->GetTextureBufferView(b, offset, f, count, &skip);
+    if (!id) {
+        Pending(std::string(what) + ": Metal refused the texture buffer (format " + std::to_string(format) + ")");
+        return;
+    }
+    // IRDescriptorTableSetBufferView: address of the view, the texture buffer, and the metadata
+    // (size, element offset of the view inside the 16-byte aligned texture, typed bit).
+    e->gpu_va = b->gpu_address + offset;
+    e->texture_view_id = id;
+    e->metadata = (size & 0xFFFFFFFFu) | (uint64_t(skip & 0xFFu) << 32) | (uint64_t(1) << 63);
 }
 
 void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
@@ -2184,7 +2982,22 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
     auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
     if (!e) return;
     *e = {};
-    if (!resource) return;
+    if (!resource) {
+        uav_views_.Erase(dest.ptr);
+        return;
+    }
+    WriteUnorderedAccessView(resource, desc, e);
+    // Recorded even when the entry could not be filled (refused format): the clear then says why.
+    D3D12UavView v;
+    v.resource = resource;
+    v.has_desc = desc != nullptr;
+    v.desc = desc ? *desc : D3D12_UNORDERED_ACCESS_VIEW_DESC{};
+    v.entry = *e;
+    uav_views_.Set(dest.ptr, v);
+}
+
+void D3D12Device::WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                           D3D12GpuDescriptor* e) {
     if (GpuBuffer* b = resource->Buffer()) {
         if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
             Pending("CreateUnorderedAccessView: buffer without a BUFFER view description");
@@ -2193,7 +3006,8 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
         const bool raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
         const uint32_t stride = raw ? 4u : desc->BufferStride();
         if (!stride) {
-            Pending("CreateUnorderedAccessView: typed buffer views (texture buffer) not implemented");
+            WriteTypedBufferView(b, desc->Format, desc->BufferFirstElement(), desc->BufferNumElements(), e,
+                                 "CreateUnorderedAccessView");
             return;
         }
         const uint64_t first = desc->BufferFirstElement() * stride;
@@ -2206,10 +3020,36 @@ void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12
         e->metadata = bytes & 0xFFFFFFFFu;
         return;
     }
-    const GpuTexture* t = resource->Texture();
+    GpuTexture* t = resource->Texture();
     if (!t) return;
     if (!(t->desc.usage & kUsageStorage)) Log("CreateUnorderedAccessView: texture without ALLOW_UNORDERED_ACCESS");
-    if (desc && desc->MipSlice() != 0) Pending("CreateUnorderedAccessView: mip slice != 0 not implemented (mip 0 bound)");
+    // Texture2D {MipSlice, PlaneSlice}, Texture2DArray {MipSlice, FirstArraySlice, ArraySize, PlaneSlice},
+    // Texture3D {MipSlice, FirstWSlice, WSize}: one level, as D3D12 binds it.
+    if (desc) {
+        GpuTextureType type = t->desc.type;
+        uint32_t first_slice = 0, slices = 0;
+        switch (desc->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+            case D3D12_UAV_DIMENSION_TEXTURE2D: type = GpuTextureType::Tex2D; slices = 1; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                type = GpuTextureType::Tex2DArray;
+                first_slice = desc->u[1];
+                slices = desc->u[2];
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                type = GpuTextureType::Tex3D;
+                if (desc->u[1] != 0 || (desc->u[2] != 0xFFFFFFFFu && desc->u[2] < std::max(1u, t->desc.depth >> desc->MipSlice())))
+                    Pending("CreateUnorderedAccessView: Texture3D W-slice range (whole depth bound)");
+                break;
+            default: break;
+        }
+        GpuTexture* view = ViewOf(resource, desc->Format, type, desc->MipSlice(), 1, first_slice, slices,
+                                  "CreateUnorderedAccessView");
+        e->texture_view_id = (view ? view : t)->resource_id;
+        trace::NoteView(e->texture_view_id, view ? view : t, t);
+        return;
+    }
     e->texture_view_id = t->resource_id;
 }
 
@@ -2252,6 +3092,8 @@ void D3D12Device::CopyDescriptorsSimple(uint32_t count, D3D12_CPU_DESCRIPTOR_HAN
     // Entries are plain data (no references held), so a copy is a byte copy, as on Windows.
     std::memmove(reinterpret_cast<void*>(dest.ptr), reinterpret_cast<const void*>(src.ptr),
                  size_t(count) * GetDescriptorHandleIncrementSize(type));
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        uav_views_.Copy(dest.ptr, src.ptr, count, sizeof(D3D12GpuDescriptor));   // the UAV records travel with the entries
 }
 
 void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
@@ -2263,18 +3105,17 @@ void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RE
         Log("CreateRenderTargetView: null or non-texture resource (null RTVs are open)");
         return;
     }
-    if (desc && (desc->MipSlice != 0 || desc->FirstArraySlice != 0)) {
-        Log("CreateRenderTargetView: mip/array slice != 0 not supported by gpu::GpuRenderPassDesc yet");
-        return;
-    }
-    if (desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN &&
-        dxgi::ToGpuFormat(desc->Format) != resource->Texture()->desc.format) {
-        Log("CreateRenderTargetView: format reinterpretation (views) not supported yet");
-        return;
+    GpuTexture* target = resource->Texture();
+    if (desc) {
+        // One level and one slice (the bridge reports array sizes > 1 as pending).
+        const bool array = desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        target = ViewOf(resource, desc->Format, GpuTextureType::Tex2D, desc->MipSlice, 1,
+                        array ? desc->FirstArraySlice : 0, 1, "CreateRenderTargetView");
+        if (!target) return;   // null RTV, as before: draws to it are dropped
     }
     d->kind = D3D12Descriptor::kRtv;
     d->resource = resource;
-    d->texture = resource->Texture();
+    d->texture = target;
     d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format
                                                                  : dxgi::FromGpuFormat(resource->Texture()->desc.format);
 }
@@ -2290,13 +3131,27 @@ void D3D12Device::CreateDepthStencilView(D3D12Resource* resource, const D3D12_DE
         Log("CreateDepthStencilView: resource is not a depth format");
         return;
     }
-    if (desc && desc->MipSlice != 0) {
-        Log("CreateDepthStencilView: mip slice != 0 not supported yet");
-        return;
+    GpuTexture* target = resource->Texture();
+    // One level and one slice (the bridge reports array sizes > 1 as pending). AoM Retold draws each shadow cascade
+    // through its own slice of one array.
+    const bool array = desc && desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    if (desc && (desc->MipSlice != 0 || array)) {
+        GpuTextureViewDesc v;
+        v.format = f;
+        v.type = GpuTextureType::Tex2D;
+        v.base_level = desc->MipSlice;
+        v.level_count = 1;
+        v.base_slice = array ? desc->FirstArraySlice : 0;
+        v.slice_count = 1;
+        target = gpu_->GetTextureView(resource->Texture(), v);
+        if (!target) {
+            Log("CreateDepthStencilView: mip or array slice out of range");
+            return;
+        }
     }
     d->kind = D3D12Descriptor::kDsv;
     d->resource = resource;
-    d->texture = resource->Texture();
+    d->texture = target;
     d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format : dxgi::FromGpuFormat(f);
 }
 
@@ -2321,7 +3176,7 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreateGraphicsPipelineStateFrom
         return nullptr;
     };
     if (!desc.VS.msl || !desc.VS.entry) return fail("vertex shader missing");
-    if (desc.NumRenderTargets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (desc.NumRenderTargets > kMaxRenderTargets) return fail("more than 8 render targets");
     if (desc.SampleDesc.Count != 1) return fail("MSAA pipelines are not supported yet");
     if (desc.BlendState.AlphaToCoverageEnable) return fail("AlphaToCoverageEnable is not supported yet");
     const D3D12_RASTERIZER_DESC& rs = desc.RasterizerState;
@@ -2451,31 +3306,17 @@ constexpr uint32_t kMscStageInAttributeBase = 11;
 
 } // namespace
 
-bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuPipelineDesc* out,
-                                            std::string* why) {
+namespace {
+
+// Render targets, blending, sample count and depth format of a metallib PSO (plain or emulated).
+bool BuildOutputState(const D3D12PsoState& s, GpuPipelineDesc& pd, std::string* why) {
     auto fail = [why](std::string w) {
         if (why) *why = std::move(w);
         return false;
     };
-    const D3D12PsoState& s = d.state;
-    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
-    if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
-    if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
-    if (s.num_render_targets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (s.num_render_targets > kMaxRenderTargets) return fail("more than 8 render targets");
     if (s.sample_count > 1) return fail("MSAA pipelines are not supported yet");
     if (s.alpha_to_coverage) return fail("AlphaToCoverageEnable is not supported yet");
-
-    GpuCompiler& comp = gpu_->Compiler();
-    GpuPipelineDesc pd;
-    if (!comp.LoadLibrary(d.vs->metallib.data(), d.vs->metallib.size(), d.vs->entry.c_str(), d.vs->hash))
-        return fail("vertex metallib rejected by Metal");
-    pd.vertex_shader = d.vs->hash;
-    if (d.ps && d.ps->ok) {
-        if (!comp.LoadLibrary(d.ps->metallib.data(), d.ps->metallib.size(), d.ps->entry.c_str(), d.ps->hash))
-            return fail("pixel metallib rejected by Metal");
-        pd.fragment_shader = d.ps->hash;
-    }
-
     pd.color_count = static_cast<uint8_t>(s.num_render_targets);
     pd.sample_count = 1;
     for (uint32_t i = 0; i < s.num_render_targets; ++i) {
@@ -2500,6 +3341,33 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
         pd.depth_stencil_format = dxgi::ToGpuFormat(static_cast<DXGI_FORMAT>(s.dsv_format));
         if (pd.depth_stencil_format != GpuFormat::D32Float && pd.depth_stencil_format != GpuFormat::D32Float_S8)
             return fail("unsupported DSV format " + std::to_string(s.dsv_format));
+    }
+    return true;
+}
+
+} // namespace
+
+bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuPipelineDesc* out,
+                                            std::string* why) {
+    auto fail = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    const D3D12PsoState& s = d.state;
+    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
+    if (d.other_stages) return fail("hull/domain/geometry PSOs are emulation pipelines (BuildEmulationPipelineDesc)");
+    if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
+
+    GpuCompiler& comp = gpu_->Compiler();
+    GpuPipelineDesc pd;
+    if (!BuildOutputState(s, pd, why)) return false;
+    if (!comp.LoadLibrary(d.vs->metallib.data(), d.vs->metallib.size(), d.vs->entry.c_str(), d.vs->hash))
+        return fail("vertex metallib rejected by Metal");
+    pd.vertex_shader = d.vs->hash;
+    if (d.ps && d.ps->ok) {
+        if (!comp.LoadLibrary(d.ps->metallib.data(), d.ps->metallib.size(), d.ps->entry.c_str(), d.ps->hash))
+            return fail("pixel metallib rejected by Metal");
+        pd.fragment_shader = d.ps->hash;
     }
 
     // Vertex inputs the shader reads, matched to input elements by semantic.
@@ -2537,6 +3405,81 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
     return true;
 }
 
+bool D3D12Device::BuildEmulationPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuEmulationPipelineDesc* out,
+                                             std::string* why) {
+    auto fail = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    const D3D12PsoState& s = d.state;
+    if (s.compute || !d.other_stages) return fail("not a hull/domain/geometry PSO");
+    auto emulated = [](const DxilTranslation* t) { return t && t->ok && t->emulated; };
+    if (!emulated(d.vs) || d.vs->stage_in_metallib.empty())
+        return fail("vertex shader not converted for geometry/tessellation emulation");
+    if ((d.hs != nullptr) != (d.ds != nullptr)) return fail("hull and domain shaders come together");
+    if (d.hs && (!emulated(d.hs) || !emulated(d.ds))) return fail("hull/domain shader not converted for emulation");
+    if (d.gs && !emulated(d.gs)) return fail("geometry shader not converted for emulation");
+    if (!d.hs && !d.gs) return fail("no hull/domain/geometry shader");
+    if (d.ps && d.ps->ok && !d.ps->emulated) return fail("pixel shader not converted for emulation");
+    // D3D12 rule: a PSO with a hull shader takes PATCH topology type, and only such a PSO does.
+    if ((d.hs != nullptr) != (s.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH))
+        return fail("PATCH topology type goes with a hull shader and only with one");
+
+    GpuEmulationPipelineDesc e;
+    if (!BuildOutputState(s, e.base, why)) return false;
+    GpuCompiler& comp = gpu_->Compiler();
+    auto load = [&](const std::vector<uint8_t>& lib, const char* entry, uint64_t hash) {
+        return comp.LoadLibrary(lib.data(), lib.size(), entry, hash) != nullptr;
+    };
+    if (!load(d.vs->metallib, d.vs->entry.c_str(), d.vs->hash))
+        return fail("vertex (object) metallib rejected by Metal");
+    e.base.vertex_shader = d.vs->hash;
+    // The stage-in library is keyed by its VS translation (whose key holds the input layout).
+    e.stage_in = HashBytesFnv1a(&d.vs->hash, sizeof(d.vs->hash)) ^ 0x73746167652d696eull;   // "stage-in"
+    if (!load(d.vs->stage_in_metallib, "irconverter_stage_in_shader", e.stage_in))
+        return fail("stage-in metallib rejected by Metal");
+    if (d.ps && d.ps->ok) {
+        if (!load(d.ps->metallib, d.ps->entry.c_str(), d.ps->hash)) return fail("pixel metallib rejected by Metal");
+        e.base.fragment_shader = d.ps->hash;
+    }
+    e.vs_output_size = d.vs->emulation.vs_output_size;
+    if (!e.vs_output_size) return fail("vertex shader output size unknown");
+    if (d.hs) {
+        const DxilEmulationInfo& h = d.hs->emulation;
+        const DxilEmulationInfo& ds = d.ds->emulation;
+        // What IRRuntimeValidateTessellationPipeline checks: the HS output control points are the
+        // DS input ones (D3D12 refuses mismatched signatures at PSO creation too).
+        if (h.hs_output_control_points != ds.ds_input_control_points ||
+            h.hs_output_control_point_size != ds.ds_input_control_point_size ||
+            h.hs_patch_constants_size != ds.ds_patch_constants_size)
+            return fail("hull outputs do not match domain inputs");
+        if (!h.hs_input_control_points || !h.hs_patches_per_object_tg || !h.hs_object_threads_per_patch)
+            return fail("hull reflection incomplete");
+        if (!load(d.hs->metallib, "irconverter_hull_shader", d.hs->hash)) return fail("hull metallib rejected by Metal");
+        if (!load(d.ds->metallib, "irconverter_dxil_domain_shader", d.ds->hash))
+            return fail("domain metallib rejected by Metal");
+        e.hull = d.hs->hash;
+        e.domain = d.ds->hash;
+        e.hs_patches_per_object_tg = h.hs_patches_per_object_tg;
+        e.hs_input_control_points = h.hs_input_control_points;
+        e.hs_object_threads_per_patch = h.hs_object_threads_per_patch;
+        e.max_tess_factor = h.hs_max_tessellation_factor;
+        e.tess_output_primitive = static_cast<uint8_t>(h.hs_output_primitive);
+        e.max_input_prims_per_mesh_tg = ds.ds_max_input_prims_per_mesh_tg;
+        if (!e.tess_output_primitive || e.tess_output_primitive > 4) return fail("tessellator output primitive unknown");
+    }
+    if (d.gs) {
+        if (!load(d.gs->metallib, d.gs->entry.c_str(), d.gs->hash))
+            return fail("geometry metallib rejected by Metal");
+        e.geometry = d.gs->hash;
+        e.max_input_prims_per_mesh_tg = d.gs->emulation.gs_max_input_prims_per_mesh_tg;
+        e.gs_instance_count = std::max(1u, d.gs->emulation.gs_instance_count);
+    }
+    if (!e.max_input_prims_per_mesh_tg) return fail("mesh threadgroup primitive count unknown");
+    *out = e;
+    return true;
+}
+
 std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& d) {
     const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(d.state.topology_type);
     if (d.state.compute) {
@@ -2558,15 +3501,19 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
         pso->metallib_ = true;
         pso->topology_type_ = type;
         pso->compute_pipeline_ = cp;
+        pso->label = "cs:" + prep::Hex64(cs->hash);
         if (d.root_signature)
             pso->root_layout_hash_ = D3D12RootSignature::HashLayout(ComputeRootArgumentLayout(*d.root_signature));
         return pso;
     }
     std::string why;
     GpuPipelineDesc pd;
-    if (!BuildMetallibPipelineDesc(d, &pd, &why)) return CreateUnusablePipelineState(d.state.compute != 0, type, why);
+    GpuEmulationPipelineDesc ed;
+    if (d.other_stages ? !BuildEmulationPipelineDesc(d, &ed, &why) : !BuildMetallibPipelineDesc(d, &pd, &why))
+        return CreateUnusablePipelineState(d.state.compute != 0, type, why);
     std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
-    pso->desc_ = pd;
+    pso->desc_ = d.other_stages ? ed.base : pd;
+    pso->label = "vs:" + prep::Hex64(d.vs ? d.vs->hash : 0) + " fs:" + prep::Hex64(d.ps ? d.ps->hash : 0);
     pso->topology_type_ = type;
     pso->metallib_ = true;
     if (d.root_signature)
@@ -2609,6 +3556,16 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
     // (GpuCompiler::SetCompileGuard), so this build and the prepare step share it; a key it skips
     // makes the PSO unusable with the remembered reason ("crashed compiler (remembered)").
     std::string build_why;
+    if (d.other_stages) {
+        // One mesh pipeline serves every IA topology of the type (the topology reaches the object
+        // stage at each draw, IRRuntimeDrawInfo).
+        pso->emulation_ = gpu_->Compiler().GetEmulationPipeline(ed, &build_why);
+        pso->control_points_ = ed.hs_input_control_points;
+        pso->gs_input_primitive_ = d.gs ? d.gs->emulation.gs_input_primitive : 0u;
+        if (!pso->emulation_)
+            pso->unusable_reason_ = build_why.empty() ? std::string("gpu emulation pipeline build failed") : build_why;
+        return pso;
+    }
     if (!pso->Pipeline(pd.topology, &build_why)) {
         pso->unusable_reason_ = build_why.empty() ? std::string("gpu pipeline build failed") : build_why;
         return pso;
