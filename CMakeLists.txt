@@ -31,42 +31,37 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 
-# Compile Metal shaders to .metallib at build time via xcrun
-set(MSL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/basic.metal")
-set(AIR_FILE "${CMAKE_CURRENT_BINARY_DIR}/basic.air")
+# macky-core's own Metal shaders, as a .metallib made at build time. The compiler comes only with full Xcode and its Metal Toolchain.
+# Without it (Command Line Tools are enough for the rest) the file holds the source text, and macOS compiles it when the game opens
+# (metal_library.hpp). A bundle for other people is built with the compiler.
+execute_process(COMMAND xcrun -sdk macosx metal --version RESULT_VARIABLE _metal_found OUTPUT_QUIET ERROR_QUIET)
+if(_metal_found EQUAL 0)
+    set(_metal_default ON)
+else()
+    set(_metal_default OFF)
+endif()
+option(MACKY_METAL_COMPILER "Compile macky-core's Metal shaders at build time (needs Xcode's Metal Toolchain)" ${_metal_default})
+if(NOT MACKY_METAL_COMPILER)
+    message(STATUS "Metal compiler not used: macky-core's own shaders are compiled when the game opens")
+endif()
+
+function(macky_metallib source output)
+    if(MACKY_METAL_COMPILER)
+        add_custom_command(OUTPUT "${output}"
+            COMMAND xcrun -sdk macosx metal -c "${source}" -o "${output}.air"
+            COMMAND xcrun -sdk macosx metallib "${output}.air" -o "${output}"
+            DEPENDS "${source}" COMMENT "Compiling ${source}")
+    else()
+        add_custom_command(OUTPUT "${output}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${source}" "${output}"
+            DEPENDS "${source}" COMMENT "Copying ${source} (no Metal compiler)")
+    endif()
+endfunction()
+
 set(METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_basic.metallib")
-
-add_custom_command(
-    OUTPUT "${AIR_FILE}"
-    COMMAND xcrun -sdk macosx metal -c "${MSL_SOURCE}" -o "${AIR_FILE}"
-    DEPENDS "${MSL_SOURCE}"
-    COMMENT "Compiling Metal shader basic.metal"
-)
-
-add_custom_command(
-    OUTPUT "${METALLIB_FILE}"
-    COMMAND xcrun -sdk macosx metallib "${AIR_FILE}" -o "${METALLIB_FILE}"
-    DEPENDS "${AIR_FILE}"
-    COMMENT "Linking macky_basic.metallib"
-)
-
-set(DDRAW_MSL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/ddraw_present.metal")
-set(DDRAW_AIR_FILE "${CMAKE_CURRENT_BINARY_DIR}/ddraw_present.air")
 set(DDRAW_METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_ddraw_present.metallib")
-
-add_custom_command(
-    OUTPUT "${DDRAW_AIR_FILE}"
-    COMMAND xcrun -sdk macosx metal -c "${DDRAW_MSL_SOURCE}" -o "${DDRAW_AIR_FILE}"
-    DEPENDS "${DDRAW_MSL_SOURCE}"
-    COMMENT "Compiling Metal shader ddraw_present.metal"
-)
-
-add_custom_command(
-    OUTPUT "${DDRAW_METALLIB_FILE}"
-    COMMAND xcrun -sdk macosx metallib "${DDRAW_AIR_FILE}" -o "${DDRAW_METALLIB_FILE}"
-    DEPENDS "${DDRAW_AIR_FILE}"
-    COMMENT "Linking macky_ddraw_present.metallib"
-)
+macky_metallib("${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/basic.metal" "${METALLIB_FILE}")
+macky_metallib("${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/ddraw_present.metal" "${DDRAW_METALLIB_FILE}")
 
 add_custom_target(macky_shaders ALL DEPENDS "${METALLIB_FILE}" "${DDRAW_METALLIB_FILE}")
 
@@ -656,7 +651,9 @@ if(MACKY_BUILD_TESTS)
             macky_core
     )
 
-    add_test(NAME shader_translator COMMAND test_shader_translator)
+    if(MACKY_METAL_COMPILER)
+        add_test(NAME shader_translator COMMAND test_shader_translator)
+    endif()
 
     add_executable(test_pso_list tests/test_pso_list.cpp)
     target_link_libraries(test_pso_list PRIVATE macky_core)
@@ -906,21 +903,17 @@ if(MACKY_BUILD_TESTS)
 
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
     # Compile guard tests: a small metallib stands in for converted shaders (no game files).
-    set(D3D12_GUARD_TEST_AIR "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.air")
+    # Without the Metal compiler it is source text, which these two tests cannot use: they are built but not registered.
     set(D3D12_GUARD_TEST_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.metallib")
-    add_custom_command(
-        OUTPUT "${D3D12_GUARD_TEST_METALLIB}"
-        COMMAND xcrun -sdk macosx metal -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d12_guard_test.metal" -o "${D3D12_GUARD_TEST_AIR}"
-        COMMAND xcrun -sdk macosx metallib "${D3D12_GUARD_TEST_AIR}" -o "${D3D12_GUARD_TEST_METALLIB}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d12_guard_test.metal"
-        COMMENT "Compiling d3d12_guard_test.metallib"
-    )
+    macky_metallib("${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d12_guard_test.metal" "${D3D12_GUARD_TEST_METALLIB}")
     add_executable(test_d3d12_msc tests/test_d3d12_msc.cpp "${D3D12_GUARD_TEST_METALLIB}")
     target_link_libraries(test_d3d12_msc PRIVATE macky_core)
     target_compile_options(test_d3d12_msc PRIVATE -UNDEBUG)
     target_compile_definitions(test_d3d12_msc PRIVATE MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}"
         MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
-    add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
+    if(MACKY_METAL_COMPILER)
+        add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
+    endif()
     # ---- end d3d12-msc ----
 
     # ---- d3d12-compute: compute, ExecuteIndirect, StartInstance (batch 4) ----
@@ -938,7 +931,9 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_prep_dxil PRIVATE -UNDEBUG)
     target_compile_definitions(test_prep_dxil PRIVATE MACKY_PREP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
         MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
-    add_test(NAME prep_dxil COMMAND test_prep_dxil)
+    if(MACKY_METAL_COMPILER)
+        add_test(NAME prep_dxil COMMAND test_prep_dxil)
+    endif()
     # ---- end prep-dxil ----
     add_executable(test_d3d12_concurrent_lists tests/test_d3d12_concurrent_lists.cpp)
     target_link_libraries(test_d3d12_concurrent_lists PRIVATE macky_core)
