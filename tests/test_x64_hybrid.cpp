@@ -5967,10 +5967,10 @@ void TestAomRetoldPrologue() {
         macky::guion::Hooks guion_hooks = macky::game::X64GuionHooks(
             [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); });
         // Operator step for long runs: `orden <file>` waits until <file> exists, then runs the one line in it
-        // ("clic X Y", "clic_derecho X Y", "tecla NAME", "cerrar" or "nada") through the same hooks and deletes the file, so
+        // ("clic X Y", "clic_derecho X Y", "arrastre X1 Y1 X2 Y2 [SECONDS]", "tecla NAME", "cerrar" or "nada") through the same hooks and deletes the file, so
         // whoever watches the frame dumps decides each input after seeing the screen, without restarting the game.
-        guion_hooks.commands["orden"] = [click = guion_hooks.click, key = guion_hooks.key](
-                                            const std::vector<std::string>& args, double) -> macky::guion::CommandResult {
+        guion_hooks.commands["orden"] = [click = guion_hooks.click, key = guion_hooks.key, to_host, drag_t0 = 0u](
+                                            const std::vector<std::string>& args, double) mutable -> macky::guion::CommandResult {
             if (args.size() != 1) return macky::guion::CommandResult::Fail("usage: orden <file>");
             std::ifstream in(args[0]);
             if (!in) return macky::guion::CommandResult::Pending();
@@ -5983,6 +5983,40 @@ void TestAomRetoldPrologue() {
                 in >> x >> y;
                 ok = click && click(x, y, op == "clic" ? 0 : 1);
                 detail += " " + std::to_string(x) + " " + std::to_string(y);
+            } else if (op == "arrastre") { // left button held from one point to the other, one step per tick
+                int x2 = 0, y2 = 0;
+                double secs = 1.0;
+                in >> x >> y >> x2 >> y2;
+                if (double v = 0; in >> v) secs = std::max(v, 0.05);
+                const Uint32 now = SDL_GetTicks();
+                const bool first = drag_t0 == 0;
+                if (first) drag_t0 = std::max<Uint32>(now, 1);
+                const double f = std::min(1.0, (now - drag_t0) / (secs * 1000.0));
+                uint32_t id = 0;
+                float wx = 0, wy = 0;
+                if (to_host(x + static_cast<int>((x2 - x) * f), y + static_cast<int>((y2 - y) * f), &id, &wx, &wy)) {
+                    SDL_Event m{};
+                    m.type = SDL_MOUSEMOTION;
+                    m.motion.windowID = id;
+                    m.motion.state = first ? 0 : SDL_BUTTON_LMASK;
+                    m.motion.x = static_cast<int>(wx);
+                    m.motion.y = static_cast<int>(wy);
+                    SDL_PushEvent(&m);
+                    if (first || f >= 1.0) {
+                        SDL_Event b{};
+                        b.type = first ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+                        b.button.windowID = id;
+                        b.button.button = SDL_BUTTON_LEFT;
+                        b.button.state = first ? SDL_PRESSED : SDL_RELEASED;
+                        b.button.clicks = 1;
+                        b.button.x = m.motion.x;
+                        b.button.y = m.motion.y;
+                        SDL_PushEvent(&b);
+                    }
+                    ok = !first && f >= 1.0;
+                }
+                if (ok) drag_t0 = 0;
+                detail += " " + std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(x2) + " " + std::to_string(y2);
             } else if (op == "tecla") {
                 std::string name;
                 in >> name;

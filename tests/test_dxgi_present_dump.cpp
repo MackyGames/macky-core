@@ -63,6 +63,23 @@ static void TestConfig() {
     unsetenv("MACKY_DUMP_PRESENT_LIST");
 }
 
+static void TestFlash() {
+    FlashDetector d;
+    std::string why;
+    std::vector<uint32_t> scene, bright;
+    for (uint32_t i = 0; i < 64; ++i) scene.push_back(0xFF000000u | (i * 3u) << 16 | (200u - i * 2u) << 8 | (i * 2u));
+    for (uint32_t px : scene) bright.push_back(px + 0x050505u);
+    const std::vector<uint32_t> fuchsia(64, 0xFFFF00FFu), black(64, 0xFF000000u);
+    assert(!d.Check(scene, &why));   // nothing to compare with yet
+    assert(!d.Check(bright, &why));  // ordinary play
+    assert(d.Check(fuchsia, &why) && why.find("#ff00ff") != std::string::npos);
+    assert(!d.Check(fuchsia, &why)); // reported once
+    assert(d.Check(scene, &why));    // and the frame that comes back
+    assert(!d.Check(scene, &why));
+    FlashDetector loading;
+    assert(!loading.Check(black, &why) && !loading.Check(black, &why));
+}
+
 static void TestSwapChain() {
     auto gpu = gpu::GpuDevice::Create();
     if (!gpu) {
@@ -136,6 +153,7 @@ static void TestSwapChain() {
 int main() {
     TestConvert();
     TestConfig();
+    TestFlash();
     TestSwapChain();
     std::printf("present_dump: OK\n");
     return 0;
