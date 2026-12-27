@@ -774,6 +774,7 @@ bool MetalShaderConverterRootLayout(const RootSignatureDesc& desc, RootArgumentL
 }
 
 std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::string& cache_dir) {
+    if (!MetalShaderConverterLinked()) return CreateUnavailableDxilTranslator();
     return std::make_unique<MscTranslator>(cache_dir);
 }
 

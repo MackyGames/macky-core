@@ -1,6 +1,8 @@
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/shader_prep.hpp"
 
+#include <dlfcn.h>
+
 #include <atomic>
 #include <cstdio>
 
@@ -81,7 +83,10 @@ std::unique_ptr<DxilTranslator> CreateUnavailableDxilTranslator() {
 }
 
 #if MACKY_HAS_METAL_IRCONVERTER
-bool MetalShaderConverterLinked() { return true; }
+bool MetalShaderConverterLinked() {
+    static const bool there = ::dlsym(RTLD_DEFAULT, "IRCompilerCreate") != nullptr;  // linked weak: this Mac may not have it
+    return there;
+}
 // CreateMetalShaderConverterTranslator lives in dxil_translator_msc.cpp.
 #else
 bool MetalShaderConverterLinked() { return false; }

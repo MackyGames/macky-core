@@ -1,0 +1,281 @@
+// The preparation of a game as the player sees it: four steps (your copy, Apple's tools, prepare the game, play) over
+// the longer list the helper works through (include/macky/step_list.hpp). A state of the launcher, not another window:
+// the round button does the next step and `PrepareSteps` shows them all. Shared by every game and by MackyStore.
+//
+// Texts are macky-core's (`macky.launcher.*`, locale/*.strings); each launcher hands over its lookup.
+import SwiftUI
+
+/// What the player sees. The helper may have several steps for one of these.
+enum PlayerStep: Int, CaseIterable, Identifiable {
+    case copy, tools, prepare, play
+    var id: Int { rawValue }
+    static func of(_ name: String) -> PlayerStep {
+        switch name {
+        case "copy": .copy
+        case "tools": .tools
+        default: .prepare
+        }
+    }
+}
+
+/// One preparation: starts the helper, follows it and stops it. Everything it knows comes from the helper's lines.
+@MainActor @Observable final class PrepareRun {
+    enum Phase: Equatable {
+        case unknown, needed, running, pausing, paused, ready
+        case failed(code: String, detail: String)
+    }
+    enum RowState { case done, now, waiting, failed }
+
+    private(set) var phase = Phase.unknown
+    private(set) var names: [String] = []      // the helper's steps, in order
+    private(set) var pending: [String] = []
+    private(set) var current = ""
+    private(set) var fraction: Double?         // of the current step, only with a real count
+    private(set) var notice = ""               // done, but something was left out ("failed=3")
+
+    private let helper: URL
+    private let arguments: (_ command: String) -> [String]
+    private var run: HelperRun?
+    @ObservationIgnored private var looking: Task<Void, Never>?
+
+    /// `arguments`: the helper's own for "steps" (only says what is missing), "prepare" and "install_tools".
+    init(helper: URL, arguments: @escaping (_ command: String) -> [String] = { [$0] }) {
+        self.helper = helper
+        self.arguments = arguments
+    }
+
+    var isReady: Bool { phase == .ready }
+    var isWorking: Bool { phase == .running || phase == .pausing }
+    /// Where the player is: the first step with something missing.
+    var player: PlayerStep { isReady ? .play : PlayerStep.of(current.isEmpty ? pending.first ?? "" : current) }
+
+    func state(of step: PlayerStep) -> RowState {
+        if step == .play { return isReady ? .now : .waiting }
+        if step == player { if case .failed = phase { return .failed } else { return .now } }
+        return pending.contains { PlayerStep.of($0) == step } || names.isEmpty ? .waiting : .done
+    }
+    /// "Part 2 of 4": the helper's steps inside the player's one.
+    var part: (Int, Int)? {
+        let inside = names.filter { PlayerStep.of($0) == player }
+        guard inside.count > 1, let i = inside.firstIndex(of: current) else { return nil }
+        return (i + 1, inside.count)
+    }
+
+    /// Asks what is missing without doing anything. On every launch and every time the window comes back.
+    func look() async {
+        guard !isWorking else { return }
+        let before = phase
+        names = []; pending = []
+        var known = false
+        _ = await HelperRun(helper: helper, arguments: arguments("steps")).finish { known = true; self.read($0) }
+        guard !isWorking else { return }
+        current = ""
+        if known, pending.isEmpty { phase = .ready }
+        else if case .failed = before {} else if before != .paused { phase = .needed }
+    }
+
+    func start() {
+        guard run == nil else { return }
+        looking?.cancel()
+        let now = HelperRun(helper: helper, arguments: arguments("prepare"))
+        run = now
+        phase = .running; fraction = nil; notice = ""
+        Task {
+            let end = await now.finish { self.read($0) }
+            run = nil; fraction = nil
+            switch end {
+            case .done: phase = .ready; current = ""
+            case .cancelled: phase = .paused
+            case .failed(let code, let detail): phase = .failed(code: code, detail: detail)
+            }
+            say?(self)
+        }
+    }
+    /// What is finished stays on disk; the helper ends the piece in hand and closes.
+    func pause() {
+        guard phase == .running else { return }
+        phase = .pausing
+        run?.cancel()
+    }
+    /// Apple's own installer asks for the approval. When the tools are there the preparation goes on by itself.
+    func installTools() {
+        looking?.cancel()
+        looking = Task {
+            _ = await HelperRun(helper: helper, arguments: arguments("install_tools")).finish()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                await look()
+                if !pending.contains("tools") { return start() }
+            }
+        }
+    }
+
+    /// VoiceOver hears each step begin and end, never the count.
+    @ObservationIgnored var say: ((PrepareRun) -> Void)?
+
+    private func read(_ line: HelperLine) {
+        if line.text("result") == "steps" { names = line.list("names"); pending = line.list("pending"); return }
+        let step = line.text("step")
+        guard !step.isEmpty else { return }
+        switch line.text("state") {
+        case "running":
+            if step != current { current = step; fraction = nil; say?(self) }
+            fraction = line.fraction
+        case "done":
+            pending.removeAll { $0 == step }
+            if !line.text("detail").isEmpty { notice = line.text("detail") }
+        default: break
+        }
+    }
+}
+
+/// How a launcher looks texts up: key and values for {0}, {1}.
+typealias LauncherText = @MainActor (_ key: String, _ values: [String]) -> String
+
+extension PrepareRun {
+    /// The round button: what it does, its label and its action. nil when the game can be played: that one is the launcher's.
+    func button(_ text: LauncherText) -> (label: String, action: MainAction, perform: () -> Void)? {
+        switch phase {
+        case .ready: nil
+        case .unknown: (text("macky.launcher.checking", []), .working(nil), {})
+        case .needed: (text("macky.launcher.prepare", []), .prepare, { self.start() })
+        case .running: (text("macky.launcher.pause", []), .pause(fraction), { self.pause() })
+        case .pausing: (text("macky.launcher.pausing", []), .working(fraction), {})
+        case .paused: (text("macky.launcher.continue", []), .prepare, { self.start() })
+        case .failed("tools_missing", _): (text("macky.launcher.install_tools", []), .install, { self.installTools() })
+        case .failed("store_closed", _): (text("macky.launcher.open_steam", []), .openStore, { Self.openSteam() })
+        case .failed: (text("macky.launcher.retry", []), .retry, { self.start() })
+        }
+    }
+
+    static func openSteam() {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") else { return }
+        NSWorkspace.shared.openApplication(at: app, configuration: .init())
+    }
+
+    func failure(_ text: LauncherText) -> String? {
+        guard case .failed(let code, let detail) = phase else { return nil }
+        let known = ["copy_missing", "copy_incomplete", "copy_updating", "copy_too_old", "copy_too_new", "copy_unsupported", "no_space",
+                     "tools_missing", "store_closed", "converter_missing"]
+        guard known.contains(code) else { return text("macky.launcher.error_other", []) }
+        let gigabytes = String(max(1, ((Int(detail) ?? 0) + 999) / 1000))  // no_space brings the MB that are missing
+        return text("macky.launcher.error_\(code)", code == "no_space" ? [gigabytes] : [])
+    }
+    /// What the current step is doing, for a person.
+    func explanation(_ text: LauncherText) -> String {
+        switch phase {
+        case .ready: return text("macky.launcher.all_ready", [])
+        case .paused: return text("macky.launcher.paused", [])
+        default: break
+        }
+        switch isWorking ? current : "" {
+        case "copy": return text("macky.launcher.doing_copy", [])
+        case "tools": return text("macky.launcher.doing_tools", [])
+        case "capture": return text("macky.launcher.doing_capture", [])
+        case "graphics": return text("macky.launcher.doing_graphics", [])
+        case "": return text("macky.launcher.needed", [])
+        default: return text("macky.launcher.doing_translate", [])
+        }
+    }
+}
+
+/// Every step: done, in progress and pending. For the home of a launcher that is not ready and for its Installation section.
+struct PrepareSteps: View {
+    let skin: LauncherSkin
+    let run: PrepareRun
+    let text: LauncherText
+    var openLog: (() -> Void)?
+
+    var body: some View {
+        PanelCard(skin: skin) {
+            ForEach(PlayerStep.allCases) { step in
+                if step != .copy { PanelDivider(skin: skin).padding(.vertical, 8) }
+                row(step)
+            }
+        }
+        .onAppear { run.say = { [text] run in Self.announce(run, text) } }
+    }
+
+    private func row(_ step: PlayerStep) -> some View {
+        let state = run.state(of: step), name = text("macky.launcher.step_\(step)", [])
+        return HStack(alignment: .top, spacing: 13) {
+            badge(step, state).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(name).font(skin.heading(15))
+                    Spacer(minLength: 8)
+                    Text(status(state)).font(skin.text(13))
+                }
+                .frame(minHeight: 28)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(text("macky.launcher.step_n", [String(step.rawValue + 1), String(PlayerStep.allCases.count), name]))
+                .accessibilityValue(status(state))
+                if step == run.player, step != .play { current }
+            }
+        }
+        .opacity(state == .waiting ? 0.8 : 1)
+    }
+
+    /// The step in hand: what it does, how far it is, and the ways out.
+    @ViewBuilder private var current: some View {
+        if let failure = run.failure(text) { PanelNote(skin: skin, text: failure) }
+        else { Text(run.explanation(text)).font(skin.text(13)).fixedSize(horizontal: false, vertical: true) }
+        if run.isWorking {
+            // A bar that fills only with a real count; without one it only says that it goes on.
+            if let done = run.fraction {
+                ProgressView(value: done).accessibilityLabel(run.explanation(text))
+            } else {
+                ProgressView().accessibilityLabel(run.explanation(text))
+            }
+        }
+        HStack(spacing: 9) {
+            if run.isWorking { Text(amount).font(skin.text(12)).monospacedDigit().accessibilityHidden(true) }
+            Spacer(minLength: 0)
+            switch run.phase {
+            case .running: Button(text("macky.launcher.pause", [])) { run.pause() }
+            case .pausing: Button(text("macky.launcher.pausing", [])) {}.disabled(true)
+            case .paused: Button(text("macky.launcher.continue", [])) { run.start() }
+            case .failed(let code, _):
+                if let openLog, code != "tools_missing", code != "store_closed" { Button(text("macky.launcher.open_log", [])) { openLog() } }
+                if code == "tools_missing" { Button(text("macky.launcher.install_tools", [])) { run.installTools() } }
+                Button(text("macky.launcher.retry", [])) { run.start() }
+            default: EmptyView()
+            }
+        }
+        .frame(minHeight: 30)
+    }
+    private var amount: String {
+        [run.part.map { text("macky.launcher.part", [String($0.0), String($0.1)]) }, run.fraction?.formatted(.percent.precision(.fractionLength(0)))]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func status(_ state: PrepareRun.RowState) -> String {
+        switch state {
+        case .done: text("macky.launcher.done", [])
+        case .waiting: text("macky.launcher.waiting", [])
+        case .failed: text("macky.launcher.stopped", [])
+        case .now: run.isReady ? "" : text(run.isWorking ? "macky.launcher.now" : "macky.launcher.next", [])
+        }
+    }
+
+    private func badge(_ step: PlayerStep, _ state: PrepareRun.RowState) -> some View {
+        let colors = state == .done ? skin.on : state == .waiting ? skin.button : skin.buttonOn
+        return ZStack {
+            Circle().fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
+            Circle().strokeBorder(skin.outline, lineWidth: 1.5)
+            if state == .now || state == .failed { Circle().inset(by: -1.5).stroke(skin.buttonOnEdge, lineWidth: 2.5) }
+            switch state {
+            case .done: Image(systemName: "checkmark").font(.system(size: 12, weight: .black))
+            case .failed: Image(systemName: "exclamationmark").font(.system(size: 13, weight: .black))
+            default: Text(verbatim: "\(step.rawValue + 1)").font(skin.heading(14))
+            }
+        }
+        .foregroundStyle(skin.onButton)
+        .frame(width: 28, height: 28)
+    }
+
+    private static func announce(_ run: PrepareRun, _ text: LauncherText) {
+        AccessibilityNotification.Announcement(run.failure(text) ?? run.explanation(text)).post()
+    }
+}

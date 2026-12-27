@@ -60,13 +60,18 @@ final class HelperRun: Sendable {
 
     /// Reads to the end. A helper that stops without its last line counts as failed: nothing is taken for done.
     @MainActor func finish(_ each: (HelperLine) -> Void = { _ in }) async -> HelperEnd {
-        var end = HelperEnd.failed(code: "helper_stopped", detail: "")
+        let stopped = HelperEnd.failed(code: "helper_stopped", detail: "")
+        var end = stopped, isList = false  // a list of steps ends with its own line, not with the last step's
         for await line in lines {
             switch line.text("state") {
-            case "done" where !line.text("step").isEmpty: end = .done
+            case "running": end = stopped; each(line)  // a step ended and another began: this one counts now
+            case "done" where !line.text("step").isEmpty: if !isList { end = .done }; each(line)
             case "cancelled": end = .cancelled
             case "failed": end = .failed(code: line.text("error"), detail: line.text("detail"))
-            default: each(line)
+            default:
+                if line.text("result") == "steps" { isList = true }
+                if line.text("result") == "ready" { end = .done }
+                each(line)
             }
         }
         return end

@@ -24,6 +24,8 @@ struct LauncherSkin {
     var cardCorner: CGFloat = 9
     // Text
     var ink: Color
+    var buttonInk: Color?           // on buttons and check marks, when they are light and the panel dark; nil = ink
+    var onButton: Color { buttonInk ?? ink }
     var heading: (CGFloat) -> Font  // titles, buttons, names
     var text: (CGFloat) -> Font     // explanations
     // Controls
@@ -56,7 +58,8 @@ enum MainAction: Equatable {
     case play, install, locate, retry, prepare
     case start  // the first run
     case openStore  // the store has to be open first
-    case working(Double)
+    case working(Double?)  // nil: no real count
+    case pause(Double?)    // working, and it can be stopped
 }
 
 // MARK: Shapes
@@ -315,6 +318,7 @@ struct WizardLayout<Panel: View>: View {
                         if i < current { Image(systemName: "checkmark").font(.system(size: 12, weight: .black)) }
                         else { Text(verbatim: "\(i + 1)").font(skin.heading(i == current ? 17 : 14)) }
                     }
+                    .foregroundStyle(skin.onButton)
                     .frame(width: i == current ? 36 : 28, height: i == current ? 36 : 28)
                     .frame(height: 36)
                     Text(steps[i]).font(i == current ? skin.heading(14) : skin.text(13)).lineLimit(2).multilineTextAlignment(.center)
@@ -423,7 +427,7 @@ private struct OptionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
             configuration.label
-                .foregroundStyle(skin.ink)
+                .foregroundStyle(enabled ? skin.onButton : skin.ink)
                 .padding(.horizontal, 13).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, minHeight: 54)
                 .background {
@@ -452,7 +456,12 @@ private struct MainButton: View {
     }
 
     private var isWorking: Bool { if case .working = action { true } else { false } }
-    private var percent: String { if case .working(let done) = action { done.formatted(.percent.precision(.fractionLength(0))) } else { "" } }
+    private var percent: String {
+        switch action {
+        case .working(let done?), .pause(let done?): done.formatted(.percent.precision(.fractionLength(0)))
+        default: ""
+        }
+    }
 }
 
 /// A glossy button in a dark socket.
@@ -469,6 +478,7 @@ private struct MainButtonStyle: ButtonStyle {
         case .retry: "arrow.clockwise"
         case .prepare: "hammer.fill"
         case .openStore: "arrow.up.forward"
+        case .pause: "pause.fill"
         case .working: ""
         }
     }
@@ -481,15 +491,19 @@ private struct MainButtonStyle: ButtonStyle {
                     Circle().strokeBorder(down([skin.bevelDark, skin.bevelLight]), lineWidth: 1.5)
                     if case .working(let done) = action {
                         Circle().inset(by: 6).fill(skin.strip)
-                        Circle().inset(by: 4.5).trim(from: 0, to: done)
-                            .stroke(down(skin.on), style: .init(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(-90))
-                        Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(20)).foregroundStyle(skin.ink)
+                        if let done {
+                            ring(done)
+                            Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(20)).foregroundStyle(skin.ink)
+                        } else {
+                            Image(systemName: "ellipsis").font(.system(size: 26, weight: .bold)).foregroundStyle(skin.ink)
+                        }
                     } else {
                         Circle().inset(by: 6).fill(RadialGradient(colors: skin.play, center: .init(x: 0.5, y: 0.62), startRadius: 4, endRadius: 52))
                         Circle().inset(by: 6).stroke(skin.outline, lineWidth: 1.5)
                         Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 58, height: 30).offset(y: -22)  // gloss
                         Image(systemName: symbol).font(.system(size: 34, weight: .bold)).foregroundStyle(skin.playGlyph)
                             .offset(x: action == .play ? 3 : 0)
+                        if case .pause(let done?) = action { ring(done) }
                     }
                 }
                 .frame(width: 96, height: 96)
@@ -499,6 +513,12 @@ private struct MainButtonStyle: ButtonStyle {
             }
             .contentShape(Rectangle())
         }
+    }
+}
+
+extension MainButtonStyle {
+    fileprivate func ring(_ done: Double) -> some View {
+        Circle().inset(by: 4.5).trim(from: 0, to: done).stroke(down(skin.on), style: .init(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(-90))
     }
 }
 
@@ -530,7 +550,7 @@ private struct SectionButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
             configuration.label
-                .font(skin.heading(13))
+                .font(skin.heading(13)).foregroundStyle(skin.onButton)
                 .lineLimit(2).multilineTextAlignment(.leading).minimumScaleFactor(0.85)
                 .padding(.horizontal, 9)
                 .frame(maxWidth: .infinity, minHeight: 40)
@@ -551,7 +571,7 @@ struct PanelButtonStyle: ButtonStyle {
             configuration.label
                 .font(skin.heading(isMain ? 15 : 13)).lineLimit(1)
                 .padding(.horizontal, isMain ? 22 : 13).frame(minHeight: isMain ? 36 : 30)
-                .foregroundStyle(configuration.role == .destructive ? skin.danger : skin.ink)
+                .foregroundStyle(configuration.role == .destructive ? skin.danger : enabled ? skin.onButton : skin.ink)
                 .opacity(enabled ? 1 : 0.75)
                 .background {
                     if enabled { ButtonPlate(skin: skin, selected: isMain, focused: focused, corner: skin.cardCorner) }
@@ -597,7 +617,7 @@ private struct FieldStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
             configuration.label
-                .font(skin.heading(13)).foregroundStyle(skin.ink).lineLimit(1)
+                .font(skin.heading(13)).foregroundStyle(skin.onButton).lineLimit(1)
                 .padding(.horizontal, 11).frame(minHeight: 30)
                 .background { Recess(skin: skin, fill: skin.button.first ?? skin.card, corner: skin.cardCorner) }
                 .background { if focused { FocusRing(skin: skin, shape: RoundedRectangle(cornerRadius: skin.cardCorner)) } }
@@ -632,7 +652,7 @@ private struct ChoiceStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
             configuration.label
-                .font(skin.heading(13)).lineLimit(1)
+                .font(skin.heading(13)).lineLimit(1).foregroundStyle(skin.onButton)
                 .padding(.horizontal, 11).frame(minHeight: 30)
                 .background { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner) }
                 .brightness(configuration.isPressed ? -0.08 : 0)
@@ -663,7 +683,7 @@ private struct SwitchStyle: ButtonStyle {
                 .overlay { shape.inset(by: 0.75).stroke(skin.outline, lineWidth: 1.5) }
                 .overlay(alignment: on ? .leading : .trailing) {
                     Image(systemName: on ? "checkmark" : "xmark").font(.system(size: 11, weight: .black))
-                        .foregroundStyle(on ? skin.ink : .white).padding(.horizontal, 9)
+                        .foregroundStyle(on ? skin.onButton : .white).padding(.horizontal, 9)
                 }
                 .overlay(alignment: on ? .trailing : .leading) {
                     Circle().fill(down([.white, skin.button.last ?? .white])).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) }
@@ -706,7 +726,7 @@ struct PanelProgressStyle: ProgressViewStyle {
 struct PanelCheck: View {
     let skin: LauncherSkin
     var body: some View {
-        Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(skin.ink)
+        Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(skin.onButton)
             .frame(width: 18, height: 18)
             .background { Circle().fill(down(skin.on)).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) } }
     }

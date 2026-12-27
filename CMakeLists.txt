@@ -218,6 +218,7 @@ add_library(macky_core STATIC
     src/install/step_lines.cpp
     src/install/step_list.cpp
     src/install/copy_check.cpp
+    src/install/launcher_helper.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -323,7 +324,10 @@ if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
         PROPERTIES COMPILE_DEFINITIONS MACKY_HAS_METAL_IRCONVERTER=1)
     # Install name @rpath/libmetalirconverter.dylib: CMake adds the build-tree rpath for a library
     # linked by full path (a bundled .app must ship the dylib in Frameworks/ with its own rpath).
-    target_link_libraries(macky_core PUBLIC "${MACKY_METAL_IRCONVERTER_LIB}")
+    # Weak: an app opens on a Mac without the converter and says that it is missing (dxil_translator.cpp).
+    target_link_options(macky_core PUBLIC "SHELL:-Xlinker -weak_library -Xlinker ${MACKY_METAL_IRCONVERTER_LIB}")
+    get_filename_component(_irconverter_dir "${MACKY_METAL_IRCONVERTER_LIB}" DIRECTORY)
+    target_link_options(macky_core PUBLIC "SHELL:-Xlinker -rpath -Xlinker ${_irconverter_dir}")
 else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
 endif()
@@ -1488,6 +1492,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_copy_check PRIVATE macky_core)
     target_compile_options(test_copy_check PRIVATE -UNDEBUG)
     add_test(NAME copy_check COMMAND test_copy_check)
+
+    add_executable(test_launcher_helper tests/test_launcher_helper.cpp)
+    target_link_libraries(test_launcher_helper PRIVATE macky_core)
+    target_compile_options(test_launcher_helper PRIVATE -UNDEBUG)
+    add_test(NAME launcher_helper COMMAND test_launcher_helper)
 
     add_executable(test_prepare tests/test_prepare.cpp)
     target_link_libraries(test_prepare PRIVATE macky_core)

@@ -59,6 +59,10 @@ static void TestMatching() {
     CHECK(MatchSupported("he", kSims2).empty());
     CHECK(MatchSupported("iw", V{"en", "he"}) == "he");
     CHECK(MatchSupported("vi-VN", kSims2).empty());
+    // Age of Mythology: Retold has Spain's Spanish and Mexico's.
+    const V two{"en", "es", "es-MX"};
+    CHECK(MatchSupported("es-CO", two) == "es-MX" && MatchSupported("es-419", two) == "es-MX" && MatchSupported("es-MX", two) == "es-MX");
+    CHECK(MatchSupported("es-ES", two) == "es" && MatchSupported("es", two) == "es" && MatchSupported("es-CO", kSims2) == "es");
     CHECK(MatchSupported("", kSims2).empty());
     CHECK(NativeName("es") == "Español" && NativeName("ja") == "日本語" && NativeName("de") == "Deutsch");
     CHECK(NativeName("xx") == "xx");
