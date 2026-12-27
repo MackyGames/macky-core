@@ -104,6 +104,7 @@ struct StoneScreen::Impl {
     float scale = 1;
     std::vector<float> starts;
     stone::Fracture fracture;
+    float quiet_y = 1; // under this line live the bar and its text
     id<MTLTexture> stone_tex, crack_tex, light_tex, light_depth, ray_tex[2], depth_tex, text_tex;
     id<MTLBuffer> vertices, pieces, cracks;
     NSUInteger vertex_count = 0;
@@ -238,6 +239,7 @@ struct StoneScreen::Impl {
         w = nw, h = nh, scale = ns, starts = now;
         if (size) {
             const float quiet = 1 - kQuiet * scale / static_cast<float>(h);
+            quiet_y = quiet;
             fracture = stone::BuildFracture(static_cast<float>(w) / static_cast<float>(h), quiet, options.seed);
             std::vector<Vertex> v;
             for (uint32_t i = 0; i < fracture.shards.size(); ++i) {
@@ -335,7 +337,7 @@ struct StoneScreen::Impl {
                     const float drop = std::max(0.0f, t - 0.12f);
                     q.offset = simd_make_float4(dx / r * 0.03f * t, 0.55f * drop * drop - 0.004f * t, 0.16f * t, 0);
                     q.axis = simd_make_float4(axis, (0.7f + 1.4f * s.random[3]) * t);
-                    if (s.center.y + q.offset.y > 1.4f) q.hidden = 1;
+                    q.fade = 1 - Smooth(quiet_y - 0.16f, quiet_y - 0.05f, s.center.y + q.offset.y); // never over the text
                 }
                 if (q.fade <= 0) q.hidden = 1;
             } else if (opening >= 0) {

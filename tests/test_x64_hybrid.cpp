@@ -5986,7 +5986,7 @@ void TestAomRetoldPrologue() {
             // A launch that builds every pipeline has nothing in common with one that finds them: each kind keeps its times.
             loading.first_time = cache.empty() || !std::filesystem::exists(cache + "/pso_archive_d3d12");
             loading.plan = std::make_unique<macky::progress::Plan>(
-                std::vector<macky::progress::StageDef>{{"start", 5.7}, {"graphics", loading.first_time ? 60.0 : 0.35}, {"first_picture", 12.7}},
+                std::vector<macky::progress::StageDef>{{"start", 5.7}, {"graphics", loading.first_time ? 4.0 : 0.35}, {"first_picture", 12.7}},
                 cache.empty() ? std::string() : cache + (loading.first_time ? "/loading_first.tsv" : "/loading.tsv"));
             // The size the game asks for in the end: the panel's pixels.
             SDL_Rect area{0, 0, 1280, 800};

@@ -5,6 +5,7 @@
 #include "macky/boot_screen_preview.hpp"
 #include "macky/stone_screen.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 
@@ -54,5 +55,22 @@ int main(int argc, char** argv) {
         if (i % 3 == 1) shot(s, false, "open_" + std::to_string(i * 100) + "ms");
         else screen->DrawToPixels(s, w, h, 2, false, &px);
     }
+    // Reduce Motion: nothing travels or falls; the wall fades.
+    screen->Reset();
+    for (int pct : {0, 40, 85}) {
+        State s = PreviewState(p, static_cast<float>(pct) / 100, false, 40, false);
+        s.reduce_motion = true;
+        shot(s, true, "calm_" + std::to_string(pct));
+    }
+    screen->Open();
+    for (int i = 0; i <= 3; ++i) {
+        State s = PreviewState(p, 1, false, 50 + i * 0.3, false);
+        s.reduce_motion = true;
+        shot(s, false, "calm_open_" + std::to_string(i * 300) + "ms");
+    }
+    screen->Reset();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 60; ++i) screen->DrawToPixels(PreviewState(p, .8f, false, 60 + i / 60.0, false), w, h, 2, false, &px);
+    std::printf("one frame at %ux%u: %.1f ms (draw, wait and read back)\n", w, h, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 60);
     return 0;
 }
