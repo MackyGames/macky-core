@@ -45,7 +45,7 @@ Guid Classic(uint8_t nn) {
     return g;
 }
 const Guid k8bppIndexed = Classic(0x04), k8bppGray = Classic(0x08), k24bppBGR = Classic(0x0C), k24bppRGB = Classic(0x0D),
-           k32bppBGRA = Classic(0x0F), k32bppRGBA = G(u"{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}");
+           k32bppBGRA = Classic(0x0F), k32bppPBGRA = Classic(0x10), k32bppRGBA = G(u"{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}");
 
 const Guid kIidUnknown = G(u"{00000000-0000-0000-C000-000000000046}"), kIidFactory = G(u"{EC5EC8A9-C395-4314-9C77-54D7A935FF70}"),
            kIidSequentialStream = G(u"{0C733A30-2A1C-11CE-ADE5-00AA0044773D}"), kIidIStream = G(u"{0000000C-0000-0000-C000-000000000046}"),
@@ -108,7 +108,115 @@ bool IsWicContainer(CFStringRef type) {
     return false;
 }
 
+// DDS, a WIC codec since Windows 8.1 (learn.microsoft.com, "DDS Format Overview" and "Native pixel formats overview"): BC1, BC2
+// and BC3 UNORM, decoded to 32bppBGRA or 32bppPBGRA. One frame per array slice and mip level. Not through ImageIO: which DDS
+// files it reads depends on the macOS version.
+struct Dds {
+    uint32_t w = 0, h = 0, mips = 1, slices = 1, bc = 0; // bc: 1, 2 or 3
+    bool premultiplied = false;
+    size_t data = 0;
+    uint32_t block() const { return bc == 1 ? 8 : 16; }
+};
+
+uint32_t Le32(const uint8_t* p) { return p[0] | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24; }
+bool IsDds(const Bytes& f) { return f.size() >= 4 && Le32(f.data()) == 0x20534444u; }
+
+uint32_t ParseDds(const Bytes& f, Dds& d) {
+    if (f.size() < 128 || Le32(&f[4]) != 124 || Le32(&f[76]) != 32) return kErrBadImage;
+    d.h = Le32(&f[12]);
+    d.w = Le32(&f[16]);
+    d.mips = std::max(1u, Le32(&f[28]));
+    d.data = 128;
+    const uint32_t cc = Le32(&f[80]) & 4 ? Le32(&f[84]) : 0;
+    auto fourcc = [](const char* t) { return Le32(reinterpret_cast<const uint8_t*>(t)); };
+    bool flat = !(Le32(&f[112]) & 0x200200u); // DDSCAPS2_CUBEMAP, DDSCAPS2_VOLUME
+    if (cc == fourcc("DX10")) {
+        if (f.size() < 148) return kErrBadImage;
+        const uint32_t format = Le32(&f[128]);
+        d.bc = format == 71 ? 1 : format == 74 ? 2 : format == 77 ? 3 : 0; // DXGI_FORMAT_BC1/BC2/BC3_UNORM
+        flat = flat && Le32(&f[132]) == 3 && !(Le32(&f[136]) & 4);          // TEXTURE2D, not TEXTURECUBE
+        d.slices = std::max(1u, Le32(&f[140]));
+        // DDS_ALPHA_MODE_PREMULTIPLIED. What Windows reports for DDS_ALPHA_MODE_UNKNOWN is not documented: straight here.
+        d.premultiplied = (Le32(&f[144]) & 7) == 2;
+        d.data = 148;
+    } else {
+        d.bc = cc == fourcc("DXT1") ? 1 : cc == fourcc("DXT2") || cc == fourcc("DXT3") ? 2 : cc == fourcc("DXT4") || cc == fourcc("DXT5") ? 3 : 0;
+        d.premultiplied = cc == fourcc("DXT1") || cc == fourcc("DXT2") || cc == fourcc("DXT4");
+    }
+    if (!d.bc || !flat) {
+        std::fprintf(stderr, "[wic] pending: DDS that is not a 2D BC1, BC2 or BC3 texture\n");
+        return kErrUnsupportedPixelFormat;
+    }
+    // Block-compressed images have sides that are multiples of 4 ("Block compression", learn.microsoft.com).
+    if (!d.w || !d.h || d.w > kMaxSide || d.h > kMaxSide || d.w % 4 || d.h % 4 || d.mips > 16 || d.slices > 2048) return kErrBadImage;
+    return kSOk;
+}
+
+uint32_t DecodeDds(const Bytes& f, uint32_t index, BitmapRef& out) {
+    Dds d;
+    if (const uint32_t hr = ParseDds(f, d)) return hr;
+    if (index >= d.mips * d.slices) return kErrFrameMissing;
+    size_t at = d.data;
+    uint32_t w = d.w, h = d.h;
+    for (uint32_t i = 0; i < index; ++i) {
+        at += size_t{(w + 3) / 4} * ((h + 3) / 4) * d.block();
+        const bool last = (i + 1) % d.mips == 0;
+        w = last ? d.w : std::max(1u, w / 2);
+        h = last ? d.h : std::max(1u, h / 2);
+    }
+    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+    if (at > f.size() || f.size() - at < size_t{bw} * bh * d.block()) return kErrBadImage;
+    auto b = std::make_shared<Bitmap>();
+    b->w = w;
+    b->h = h;
+    b->format = d.premultiplied ? k32bppPBGRA : k32bppBGRA;
+    b->bytes = 4;
+    b->px.resize(size_t{w} * h * 4);
+    const uint8_t* src = f.data() + at;
+    for (uint32_t by = 0; by < bh; ++by)
+        for (uint32_t bx = 0; bx < bw; ++bx, src += d.block()) {
+            const uint8_t* color = src + d.block() - 8;
+            const uint32_t c[2] = {color[0] | uint32_t{color[1]} << 8, color[2] | uint32_t{color[3]} << 8};
+            uint32_t pal[4][4]; // BGRA
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t bl = c[k] & 31, g = c[k] >> 5 & 63, r = c[k] >> 11;
+                pal[k][0] = bl << 3 | bl >> 2;
+                pal[k][1] = g << 2 | g >> 4;
+                pal[k][2] = r << 3 | r >> 2;
+                pal[k][3] = 255;
+            }
+            const bool four = d.bc != 1 || c[0] > c[1];
+            for (int k = 0; k < 4; ++k) {
+                pal[2][k] = four ? (2 * pal[0][k] + pal[1][k]) / 3 : (pal[0][k] + pal[1][k]) / 2;
+                pal[3][k] = four ? (pal[0][k] + 2 * pal[1][k]) / 3 : 0;
+            }
+            uint32_t ramp[8] = {src[0], src[1]}; // BC3 alpha
+            for (uint32_t k = 2; k < 8; ++k)
+                ramp[k] = src[0] > src[1] ? ((8 - k) * src[0] + (k - 1) * src[1]) / 7 : k < 6 ? ((6 - k) * src[0] + (k - 1) * src[1]) / 5 : k == 6 ? 0 : 255;
+            uint64_t alpha = 0;
+            for (int k = 0; k < 8; ++k) alpha |= uint64_t{src[k]} << 8 * k;
+            const uint32_t bits = Le32(color + 4);
+            for (uint32_t t = 0; t < 16; ++t) {
+                const uint32_t x = bx * 4 + t % 4, y = by * 4 + t / 4;
+                if (x >= w || y >= h) continue;
+                const uint32_t* q = pal[bits >> 2 * t & 3];
+                uint8_t* px = b->px.data() + (size_t{y} * w + x) * 4;
+                for (int k = 0; k < 4; ++k) px[k] = static_cast<uint8_t>(q[k]);
+                if (d.bc == 2) px[3] = static_cast<uint8_t>((alpha >> 4 * t & 15) * 17);
+                if (d.bc == 3) px[3] = static_cast<uint8_t>(ramp[alpha >> (16 + 3 * t) & 7]);
+            }
+        }
+    out = std::move(b);
+    return kSOk;
+}
+
 uint32_t OpenContainer(const Bytes& file, uint32_t& frames) {
+    if (IsDds(file)) {
+        Dds d;
+        const uint32_t hr = ParseDds(file, d);
+        frames = d.mips * d.slices;
+        return hr;
+    }
     Cf<CFDataRef> data(CFDataCreate(nullptr, file.data(), static_cast<CFIndex>(file.size())));
     Cf<CGImageSourceRef> src(data.ref ? CGImageSourceCreateWithData(data.ref, nullptr) : nullptr);
     if (!src.ref || !IsWicContainer(CGImageSourceGetType(src.ref))) return kErrComponentNotFound;
@@ -117,6 +225,7 @@ uint32_t OpenContainer(const Bytes& file, uint32_t& frames) {
 }
 
 uint32_t DecodeFrame(const Bytes& file, uint32_t index, BitmapRef& out) {
+    if (IsDds(file)) return DecodeDds(file, index, out);
     Cf<CFDataRef> data(CFDataCreate(nullptr, file.data(), static_cast<CFIndex>(file.size())));
     Cf<CGImageSourceRef> src(data.ref ? CGImageSourceCreateWithData(data.ref, nullptr) : nullptr);
     if (!src.ref) return kErrBadImage;
@@ -185,7 +294,8 @@ BitmapRef Convert(const BitmapRef& in, const Guid& to) {
     const bool dst_bgr = to == k32bppBGRA || to == k24bppBGR, dst_alpha = to == k32bppBGRA || to == k32bppRGBA;
     if (!dst_bgr && !dst_alpha && to != k24bppRGB) return nullptr;
     const bool gray = in->format == k8bppGray, indexed = in->format == k8bppIndexed;
-    const bool src_bgr = in->format == k32bppBGRA || in->format == k24bppBGR;
+    const bool premultiplied = in->format == k32bppPBGRA;
+    const bool src_bgr = in->format == k32bppBGRA || in->format == k24bppBGR || premultiplied;
     if (!gray && !indexed && !src_bgr && in->format != k32bppRGBA && in->format != k24bppRGB) return nullptr;
     auto b = std::make_shared<Bitmap>();
     b->w = in->w;
@@ -205,6 +315,10 @@ BitmapRef Convert(const BitmapRef& in, const Guid& to) {
         } else {
             r = s[src_bgr ? 2 : 0]; g = s[1]; bl = s[src_bgr ? 0 : 2];
             if (in->bytes == 4) a = s[3];
+            if (premultiplied) {
+                auto straight = [a](uint8_t v) { return static_cast<uint8_t>(a ? std::min(255, (v * 255 + a / 2) / a) : 0); };
+                r = straight(r); g = straight(g); bl = straight(bl);
+            }
         }
         uint8_t* d = b->px.data() + i * b->bytes;
         d[0] = dst_bgr ? bl : r; d[1] = g; d[2] = dst_bgr ? r : bl;

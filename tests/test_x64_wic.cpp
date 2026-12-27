@@ -178,6 +178,41 @@ int main() {
     assert(g.M(info, 13, {kOut}) == 0 && g.R32(kOut) == 32);
     assert(g.M(info, Release) == 1 && g.M(info, Release) == 0);
 
+    // DDS, the codec Windows 8.1 added. AoM's loader (0x1410c5e10) compares what follows the header with 0x94, so a DX10 file with
+    // less than 148 bytes of blocks loses its format and reaches WIC: its transparent default portrait is a 4x4 BC3.
+    auto dds = [](uint32_t w, uint32_t h, uint32_t mips, const char* cc, uint32_t dxgi, uint32_t alpha_mode, const V& blocks) {
+        V d(dxgi ? 148 : 128);
+        auto put = [&](size_t at, uint32_t v) { for (int k = 0; k < 4; ++k) d[at + size_t(k)] = uint8_t(v >> 8 * k); };
+        put(0, 0x20534444); put(4, 124); put(8, 0x1007); put(12, h); put(16, w); put(28, mips); put(76, 32); put(80, 4); put(108, 0x1000);
+        for (int k = 0; k < 4; ++k) d[84 + size_t(k)] = uint8_t(cc[k]);
+        if (dxgi) { put(128, dxgi); put(132, 3); put(140, 1); put(144, alpha_mode); }
+        d.insert(d.end(), blocks.begin(), blocks.end());
+        return d;
+    };
+    f = decode(dds(4, 4, 1, "DX10", 77, 0, {0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+    assert(f && g.M(f, GetSize, {kOut, kOut + 4}) == 0 && g.R32(kOut) == 4 && g.R32(kOut + 4) == 4);
+    assert(g.M(f, GetPixelFormat, {kOut}) == 0 && g.Is(kOut, kBGRA));
+    assert(g.M(f, CopyPixels, {0, 16, 64, kPx}) == 0 && g.Px(64) == V(64, 0));
+    // BC3: alpha 255..0 in 8 steps, texels 0..3 use alpha codes 0..3 and colours 0..3 (red, blue, 2/3 red, 1/3 red)
+    f = decode(dds(4, 4, 1, "DXT5", 0, 0, {0xFF, 0x00, 0x88, 0x06, 0, 0, 0, 0, 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0, 0, 0}));
+    assert(f && g.M(f, GetPixelFormat, {kOut}) == 0 && g.Is(kOut, kBGRA) && g.M(f, CopyPixels, {0, 16, 64, kPx}) == 0);
+    assert(g.Px(20) == (V{0, 0, 255, 255, 255, 0, 0, 0, 85, 0, 170, 218, 170, 0, 85, 182, 0, 0, 255, 255}));
+    // BC2: 4-bit alpha; DXT2 is premultiplied and the converter undoes it
+    f = decode(dds(4, 4, 1, "DXT2", 0, 0, {0xF8, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x78, 0x00, 0x78, 0, 0, 0, 0}));
+    assert(f && g.M(f, GetPixelFormat, {kOut}) == 0 && g.Is(kOut, u"{6FDDC324-4E03-4BFE-B185-3D77768DC910}"));
+    assert(g.M(f, CopyPixels, {0, 16, 64, kPx}) == 0 && g.Px(12) == (V{0, 0, 123, 136, 0, 0, 123, 255, 0, 0, 123, 0}));
+    assert(g.M(fac, NewConverter, {kOut}) == 0);
+    c = g.R64(kOut);
+    assert(g.M(c, Initialize, {f, kG1, 8, 0, 0, 0}) == 0 && g.M(c, CopyPixels, {0, 16, 64, kPx}) == 0);
+    assert(g.Px(12) == (V{231, 0, 0, 136, 123, 0, 0, 255, 0, 0, 0, 0}));
+    // BC1 with c0 <= c1: the middle colour and transparent black
+    f = decode(dds(4, 4, 1, "DX10", 71, 1, {0x00, 0x00, 0xFF, 0xFF, 0xE4, 0, 0, 0}));
+    assert(f && g.M(f, CopyPixels, {0, 16, 64, kPx}) == 0);
+    assert(g.Px(16) == (V{0, 0, 0, 255, 255, 255, 255, 255, 127, 127, 127, 255, 0, 0, 0, 0}));
+    uint32_t bad = 0;
+    assert(!decode(dds(4, 4, 1, "DX10", 77, 0, V(15, 0)), &bad) && bad == 0x88982F60); // cut short: WINCODEC_ERR_BADIMAGE
+    assert(!decode(dds(4, 4, 1, "DX10", 98, 0, V(16, 0)), &bad) && bad == 0x88982F80); // BC7: not a format of the codec
+
     // not an image
     uint32_t hr = 0;
     assert(!decode(V(64, 0x41), &hr) && hr == 0x88982F50); // WINCODEC_ERR_COMPONENTNOTFOUND
