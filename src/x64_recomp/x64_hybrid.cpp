@@ -3169,6 +3169,7 @@ bool X64HybridExecutor::InitLoader() {
 }
 
 void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
+    if (concurrent_) StopNative(); // the guest walks these tables by itself (exports by name hash, PEB->Ldr), without the lock
     // Randomness family (x64_random.cpp): a guest may resolve these by name hash without importing them.
     if (const char* const* extra = X64RandomExports(m.name.c_str())) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
@@ -3328,6 +3329,7 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
 }
 
 void X64HybridExecutor::LinkLoaderEntries() {
+    if (concurrent_) StopNative();
     const uint64_t ldr = kModuleBase + kLdrDataOffset;
     // (list offset in the entry, list head in PEB_LDR_DATA, skips the main image)
     const struct { uint64_t off, head; bool skip_main; } lists[] = {{0x00, 0x10, false}, {0x10, 0x20, false}, {0x20, 0x30, true}};
