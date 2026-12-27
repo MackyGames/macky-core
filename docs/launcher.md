@@ -32,6 +32,7 @@ The launcher and the game are two programs, and macOS cannot share a window betw
 
 ## Rules
 
+- The game is installed in `<disk>/Library/Application Support/MackyGames/<Game>/Game` (the player's own Library on this Mac's disk): `GamePlace` in `LauncherHelper.swift`. A launcher never makes up another place. A Steam copy stays in Steam's folder.
 - Offer only what works. A setting that the game does not read is not shown.
 - The original copy is never changed and uninstalling never touches it, nor the saved games. It asks first.
 - Nothing is sent alone. The failure report is a `.zip` on the Desktop, without the user name or paths.

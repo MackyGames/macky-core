@@ -73,6 +73,21 @@ final class HelperRun: Sendable {
     }
 }
 
+/// Where every MackyGames game installs its copy: <disk>/Library/Application Support/MackyGames/<Game>/Game, and in the
+/// player's own Library on this Mac's disk. The game's settings live one level up, so uninstalling never touches them.
+struct GamePlace {
+    let disk: String, game: String  // disk: "/" or "/Volumes/<name>"
+    /// What the player is told.
+    var home: String { (disk == "/" ? NSHomeDirectory() : disk) + "/Library/Application Support/MackyGames/" + game }
+    var folder: String { home + "/Game" }
+
+    /// The folders above the copy. Nothing is created for a disk that is not connected.
+    func prepare() {
+        guard FileManager.default.fileExists(atPath: disk) else { return }
+        try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+    }
+}
+
 /// The game takes the place of the launcher's window, so the player sees one window (macky/window_layer.hpp).
 @MainActor final class GameWindow {
     private let window: NSWindow
