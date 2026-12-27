@@ -28,6 +28,7 @@
 #include "macky/d3d12/d3d12_root_signature.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -175,8 +176,9 @@ std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cac
                                                           size_t* recovered = nullptr);
 
 // Rebuilds every listed pipeline with `threads` workers (0 = hardware concurrency - 1, max 8).
-// The archive store of `device` should be open; flushes it at the end.
+// The archive store of `device` should be open; flushes it at the end. `progress` is called from any worker, in no order.
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
-                                        const DxilSourceStore& sources, unsigned threads = 0);
+                                        const DxilSourceStore& sources, unsigned threads = 0,
+                                        const std::function<void(uint32_t done, uint32_t total)>& progress = {});
 
 } // namespace macky::d3d12

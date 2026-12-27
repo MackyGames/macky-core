@@ -399,7 +399,8 @@ int main(int argc, char** argv) {
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
     auto report = [&](const char* stage, size_t done, size_t total) {
-        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
+        // On a line of its own: the "\r  compiled n/N" counter leaves its line open, and the reader matches from the start.
+        if (progress) std::cout << "\nMACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
     };
     report("analyze", 0, 1);
 

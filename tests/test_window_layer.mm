@@ -11,6 +11,7 @@
 #include "macky/x86_hybrid.hpp"
 
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <SDL2/SDL.h>
@@ -229,6 +230,16 @@ int main() {
     assert(layer);
     assert(macky::FindWindowMetalLayer(w) == layer);
     assert(macky::FindWindowMetalLayer(w) == layer); // idempotent
+    // A loading screen over the game's view (loading_overlay.mm) is never taken for it, even when it is found first.
+    Class cover = NSClassFromString(@"MackyLoadingView");
+    if (!cover) objc_registerClassPair(cover = objc_allocateClassPair([NSView class], "MackyLoadingView", 0));
+    NSView* wall = [[cover alloc] initWithFrame:NSMakeRect(0, 0, 64, 48)];
+    wall.wantsLayer = YES;
+    wall.layer = [CAMetalLayer layer];
+    NSView* content = ((NSView*)((__bridge CAMetalLayer*)layer).delegate).window.contentView;
+    [content addSubview:wall positioned:NSWindowBelow relativeTo:nil];
+    assert(macky::FindWindowMetalLayer(w) == layer);
+    [wall removeFromSuperview];
     // The SDL view is the layer's delegate and reaches the window: the hidden-window detection needs both.
     CAMetalLayer* cl = (__bridge CAMetalLayer*)layer;
     assert([cl.delegate isKindOfClass:[NSView class]]);

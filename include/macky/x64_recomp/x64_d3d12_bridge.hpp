@@ -61,6 +61,10 @@ struct X64D3d12BridgeConfig {
     // Disk cache root for translated shaders: ~/Library/Application Support/MackyGames/<Game>
     // (never inside the .app). Empty: memory cache only.
     std::string shader_cache_dir;
+    // "Preparing the game" inside D3D12CreateDevice: pipelines done of the total. Any thread, in no order.
+    std::function<void(uint32_t done, uint32_t total)> on_prepare;
+    // The first frame the game shows (a Present that worked). Guest thread.
+    std::function<void()> on_first_present;
     // Print every bridged call (diagnostics).
     bool trace = false;
 };
