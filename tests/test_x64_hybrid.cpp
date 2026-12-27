@@ -8,6 +8,7 @@
 #include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_guest_math.hpp"
+#include "macky/x64_recomp/x64_code_capture.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
@@ -5707,6 +5708,7 @@ void TestAomRetoldPrologue() {
         double t0 = 0;
         bool Covers(uint64_t h) const { return overlay && !revealed && h == hwnd; }
     } loading;
+    std::unique_ptr<macky::X64CodeCapture> capture; // MACKY_X64_CAPTURE
     struct SdlWindowHost {
         // scale: the panel's pixels per point. The guest sizes its windows in screen pixels (what the DXGI outputs and
         // GetSystemMetrics report); the SDL window takes points (macky/x64_game_host.hpp).
@@ -5863,7 +5865,10 @@ void TestAomRetoldPrologue() {
                 std::fprintf(stderr, "[x64 window] SDL_Init failed: %s (falling back to headless)\n", SDL_GetError());
             }
         }
-        d3d12_cfg.on_first_present = [&loading] { loading.first_present.store(true); };
+        d3d12_cfg.on_first_present = [&loading, &capture] {
+            loading.first_present.store(true);
+            if (capture) capture->Milestone();
+        };
         d3d12_cfg.on_prepare = [&loading](uint32_t done, uint32_t total) {
             if (!loading.plan) return;
             loading.plan->Begin("graphics");
@@ -5910,6 +5915,17 @@ void TestAomRetoldPrologue() {
     // swallow the end of the summary.
     if (budget_env) std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const uint64_t step_budget = budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000;
+    // MACKY_X64_CAPTURE=<file>: the run ends by itself once the game has drawn and nothing more is decrypted
+    // (x64_code_capture.hpp). The step count plays no part. Outside every repo.
+    if (const char* to = std::getenv("MACKY_X64_CAPTURE"); to && *to) {
+        macky::X64CodeCapture::Options o;
+        o.path = to;
+        o.on_look = [t0 = std::chrono::steady_clock::now()](uint64_t bytes, bool drawn) {
+            std::fprintf(stderr, "[capture] %.0f s: %llu bytes%s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                         static_cast<unsigned long long>(bytes), drawn ? ", drawn" : "");
+        };
+        capture = std::make_unique<macky::X64CodeCapture>(ex, pe, std::move(o));
+    }
     X64RunResult r;
     if (sdl_host.active) {
         // Host input: SDL events -> WM_* through GuestInput, the path every macky game host takes
@@ -6153,6 +6169,11 @@ void TestAomRetoldPrologue() {
         sdl_host.Cleanup();
     } else {
         r = ex.RunFromEntry(step_budget);
+    }
+    if (capture) {
+        std::string why;
+        const bool ok = capture->Finish(&why);
+        std::printf("[capture] %s: %s\n", std::getenv("MACKY_X64_CAPTURE"), ok ? "written" : why.c_str());
     }
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),

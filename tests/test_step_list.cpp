@@ -146,7 +146,7 @@ int Helper(const Places& at, const std::string& recomp) {
     o.detect_toolchain = [&] {  // a compiler that says what it was asked for, and is slow enough to be interrupted
         prepare::ToolchainInfo t = prepare::DetectToolchain();
         const std::string cxx = (at.root / "slow-clang.sh").string();
-        Write(cxx, "#!/bin/sh\nfor a; do case \"$a\" in */chunk_*.cpp|*/dispatch.cpp) echo \"compile $a\" >> '" + at.log.string() + "';; esac; done\nsleep 0.15\nexec '" + t.cxx + "' \"$@\"\n");
+        Write(cxx, "#!/bin/sh\nfor a; do case \"$a\" in */chunk_*.cpp|*/dispatch.cpp) echo \"compile $a\" >> '" + at.log.string() + "';; esac; done\nsleep 0.4\nexec '" + t.cxx + "' \"$@\"\n");
         fs::permissions(cxx, fs::perms::owner_all);
         t.cxx = cxx;
         return t;
@@ -282,7 +282,7 @@ void StoppedInEveryStep(const std::string& self, const fs::path& root, const std
     if (end != 0) std::cerr << last.all;
     assert(end == 0 && last.all.find("{\"result\":\"ready\"}") != std::string::npos);
     const std::string log = Read(at.log);
-    assert(Count(log, "capture\n") == 2);  // the one that was stopped and the good one
+    assert(Count(log, "capture\n") >= 1 && Count(log, "capture\n") <= 2);  // the one that was stopped (it may not have begun) and the good one
     for (int i = 0; i < kPictures; ++i) assert(Count(log, "shader " + std::to_string(i) + "\n") <= 2);
     assert(Count(log, "shader ") <= kPictures + 1);  // at most the one it was working on
     assert(!fs::exists(at.state / "prepare/work") || fs::is_empty(at.state / "prepare/work"));

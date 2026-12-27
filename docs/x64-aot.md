@@ -111,3 +111,4 @@ Compile time. What makes clang expensive is not the size of the code but its sha
 - **At load** the loader compares the hash of the relocated code with the module's; each function is still checked on its first entry (section 4).
 - **Between modules** calls leave through the call hook. `X64State::fn_ok` is set on every entry to a module and restored after it, so the module ABI did not change.
 - AoM's FMOD 2.03.07 on an M-series Mac: `fmod.dll` 98.7 % and `fmodstudio.dll` 99.5 % of the instructions native, 51 s to build both. Mixing one 512-frame block (deadline 10667 us), interpreted to native, p50 / p99: one event 3883/3997 to 1228/1302 us, 16 instances 8281/9322 to 2112/2221 us (`x64_fmod_probe`).
+- A game prepares all its modules with `macky/prepare_x64.hpp` ([launcher.md](launcher.md#the-list-of-steps)): it adds a `.meta` next to each one (translation version, snapshot) and deletes the parts and the module of the older file once the new one is done.

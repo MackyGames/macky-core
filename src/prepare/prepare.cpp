@@ -332,6 +332,7 @@ struct RecompJob::Impl {
     std::atomic<bool> running{false};
 };
 
+RecompJob::RecompJob() = default;
 RecompJob::~RecompJob() { Cancel(); }
 
 bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<void(bool)> on_exit) {

@@ -19,6 +19,32 @@ Every game opens on its own launcher: the first time it installs the player's co
 5. **Mods**: a stop that only the player ends, because mods must be in place before preparing.
 6. **Prepare**, then **Play**. From then on the app opens on the launcher with its menu: home, packs, your copy and settings.
 
+## The list of steps
+
+`macky/step_list.hpp`. A game declares its steps in order; the helper runs the ones that are pending and everybody else only reads lines. A step says three things: `key` (what its result depends on: hashes and versions, never dates), `present` (what it makes is there) and `run`.
+
+```cpp
+macky::steps::StepList list(state + "/prepare");
+list.Add(copy);  list.Add(tools);  list.Add(capture);
+list.Add(macky::prepare::X64TranslateStep(options));
+list.Add(graphics);
+return static_cast<int>(list.Run(out));   // 0 ready, 1 failed, 2 stopped
+```
+
+| Line | Means |
+|---|---|
+| `{"result":"steps","names":[...],"pending":[...]}` | first line of every run |
+| `{"step":...,"state":"running",...}`, `done`, `failed`, `cancelled` | as always, for each pending step |
+| `{"result":"ready"}` | nothing is missing: Play |
+
+- **Continue is just running it again.** Finished steps are in `prepare/steps.cfg`, written after their result reached the disk; a step keeps its own finished parts (copied files, compiled chunks, converted shaders). A capture cannot be cut in the middle: it starts again.
+- **After an update** only the steps whose `key` changed run, and inside the translation only the files that changed.
+- **Two at once** (the game's launcher and MackyStore): one works, the other passes on its lines. Pause in either one stops the work; if the one that works dies, the other goes on.
+- **Translating x64** (`macky/prepare_x64.hpp`): one module per DLL and one for the exe in `<state>/modules`. No coverage.
+- **Memory** (`macky/job_gate.hpp`): a compile job starts only if it fits in what macOS has free. It learns what a job costs from the ones that ended.
+- **Protected code** (`macky/x64_recomp/x64_code_capture.hpp`): the capture is complete when the game reached its first picture and no new code appears. Cut short, it writes nothing.
+- Test: `ctest -R step_list` stops and kills the helper in every step.
+
 ## A launcher for another game
 
 1. A helper, `tools/launcher_helper.*`, that answers with step lines. Reuse the command names of The Sims 2 (`scan`, `check`, `copy`, `remove`, `prepare`, `settings`, `set`, `texts`, `before_play`, `report`) so MackyStore can drive any game the same way.

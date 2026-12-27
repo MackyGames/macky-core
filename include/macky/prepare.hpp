@@ -163,7 +163,7 @@ using ProgressFn = std::function<void(const Progress&)>;  // called from the rea
 
 class RecompJob {
 public:
-    RecompJob() = default;
+    RecompJob();
     ~RecompJob();  // cancels a running build
     RecompJob(const RecompJob&) = delete;
     RecompJob& operator=(const RecompJob&) = delete;

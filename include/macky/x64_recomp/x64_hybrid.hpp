@@ -777,6 +777,8 @@ public:
     // closer than `merge_gap` bytes joined. Works with or without a native module. False if `file` is not the
     // loaded exe. The snapshot belongs on the user's Mac only (never a repo, bundle or upload).
     bool ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot& out, std::string& error, uint32_t merge_gap = 64) const;
+    // How many bytes of code differ from `file` now. Any thread, while the game runs (x64_code_capture.hpp).
+    uint64_t ChangedCodeBytes(const Pe64Image& file) const;
 
 private:
     struct Trampoline {
