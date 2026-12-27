@@ -19,6 +19,10 @@ Every game opens on its own launcher: the first time it installs the player's co
 5. **Mods**: a stop that only the player ends, because mods must be in place before preparing.
 6. **Prepare**, then **Play**. From then on the app opens on the launcher with its menu: home, packs, your copy and settings.
 
+## One window
+
+The launcher and the game are two programs, and macOS cannot share a window between them, so the game takes the launcher's place: its window appears exactly over the launcher's once it has something drawn, the launcher hides, and the window grows to its size or goes to full screen. On closing, the launcher comes back. `GameWindow` in `LauncherHelper.swift` is the launcher's half; `HideUntilTakeOver`, `TakeOverLauncherWindow` and `ReturnToLauncherWindow` in `macky/window_layer.hpp` are the game's.
+
 ## A launcher for another game
 
 1. A helper, `tools/launcher_helper.*`, that answers with step lines. Reuse the command names of The Sims 2 (`scan`, `check`, `copy`, `remove`, `prepare`, `settings`, `set`, `texts`, `before_play`, `report`) so MackyStore can drive any game the same way.

@@ -10,9 +10,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+
+#include <unistd.h>
 
 namespace macky {
 
@@ -133,6 +136,60 @@ bool StartInNativeFullscreenIfWanted(SDL_Window* window, const std::string& stat
     const bool want = ResolveStartFullscreen(std::getenv("MACKY_PANTALLA_COMPLETA"), configured, ReadRememberedFullscreen(state_dir));
     if (want) EnterNativeFullscreen(window);
     return want;
+}
+
+bool ParseLauncherFrame(const char* text, LauncherFrame& out) {
+    LauncherFrame f;
+    char rest = 0;
+    if (!text || std::sscanf(text, "%lf %lf %lf %lf %c", &f.x, &f.y, &f.w, &f.h, &rest) != 4) return false;
+    if (!(std::fabs(f.x) < 1e6 && std::fabs(f.y) < 1e6 && f.w >= 100 && f.w < 1e5 && f.h >= 100 && f.h < 1e5)) return false;
+    out = f;
+    return true;
+}
+
+namespace {
+bool LauncherFrameFromEnv(LauncherFrame& f) { return ParseLauncherFrame(std::getenv("MACKY_LAUNCHER_WINDOW"), f); }
+
+void TellLauncher(NSString* what) {
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:what
+                                                                 object:[NSString stringWithFormat:@"%d", getpid()]
+                                                               userInfo:nil
+                                                     deliverImmediately:YES];
+}
+} // namespace
+
+void HideUntilTakeOver(SDL_Window* window) {
+    @autoreleasepool {
+        LauncherFrame f;
+        NSWindow* w = CocoaWindow(window);
+        if (w && LauncherFrameFromEnv(f)) w.alphaValue = 0;
+        SDL_ShowWindow(window);
+    }
+}
+
+void TakeOverLauncherWindow(SDL_Window* window) {
+    @autoreleasepool {
+        LauncherFrame f;
+        NSWindow* w = CocoaWindow(window);
+        if (!w || !LauncherFrameFromEnv(f)) return;
+        const NSRect own = w.frame, launcher = NSMakeRect(f.x, f.y, f.w, f.h);
+        const bool grows = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+        if (grows) [w setFrame:launcher display:YES];
+        // The picture just presented reaches the screen before the window is seen.
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        w.alphaValue = 1;
+        TellLauncher(@"com.mackygames.game-window-shown");
+        if (grows) [w setFrame:own display:YES animate:YES];
+    }
+}
+
+void ReturnToLauncherWindow(SDL_Window* window) {
+    @autoreleasepool {
+        LauncherFrame f;
+        if (!CocoaWindow(window) || !LauncherFrameFromEnv(f)) return;
+        TellLauncher(@"com.mackygames.game-window-closing");
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]]; // the launcher comes back underneath first
+    }
 }
 
 void* FindWindowMetalLayer(SDL_Window* window) {

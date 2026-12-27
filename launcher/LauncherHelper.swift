@@ -1,5 +1,5 @@
 // Runs a game's helper and reads its lines (include/macky/step_lines.hpp). The same for every game's launcher.
-import Foundation
+import AppKit
 
 /// One line of the helper.
 struct HelperLine: @unchecked Sendable {  // JSON values only: never changed after parsing
@@ -71,4 +71,31 @@ final class HelperRun: Sendable {
         }
         return end
     }
+}
+
+/// The game takes the place of the launcher's window, so the player sees one window (macky/window_layer.hpp).
+@MainActor final class GameWindow {
+    private let window: NSWindow
+    private var observers: [any NSObjectProtocol] = []
+
+    init(over window: NSWindow) { self.window = window }
+
+    /// Goes into the game's environment.
+    var environment: [String: String] {
+        let f = window.frame
+        return ["MACKY_LAUNCHER_WINDOW": "\(f.minX) \(f.minY) \(f.width) \(f.height)"]
+    }
+    /// Call it right after the game starts. The launcher's window stays until the game's is drawn over it.
+    func follow(_ game: Process) {
+        stop()
+        observers = [("shown", false), ("closing", true)].map { name, comesBack in
+            DistributedNotificationCenter.default().addObserver(forName: .init("com.mackygames.game-window-\(name)"), object: String(game.processIdentifier), queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { comesBack ? self?.show() : self?.hide() }
+            }
+        }
+    }
+    func hide() { window.orderOut(nil) }
+    func show() { if !window.isVisible { window.orderFront(nil) } }
+    /// The game ended, however it did.
+    func stop() { observers.forEach(DistributedNotificationCenter.default().removeObserver); observers = [] }
 }
