@@ -133,7 +133,7 @@ bool Install(const Options& options) {
     }
     if (options.endpoint_url.empty()) return true; // no endpoint yet: no prompt, no menu item
     @autoreleasepool {
-        if (ReadConsent(options.state_dir) == Consent::Unknown) {
+        if (options.ask_consent && ReadConsent(options.state_dir) == Consent::Unknown) {
             NSAlert* a = [[NSAlert alloc] init];
             a.messageText = MackyNS(macky::L("macky.cache.consent_title"));
             a.informativeText = MackyNS(macky::L("macky.cache.consent_body", {macky::L("macky.menu.help"), macky::L("macky.cache.menu_item")}));

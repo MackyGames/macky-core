@@ -61,4 +61,19 @@ void RememberFullscreen(SDL_Window* window, const std::string& state_dir);
 // Returns the choice.
 bool StartInNativeFullscreenIfWanted(SDL_Window* window, const std::string& state_dir, int configured);
 
+// One window for the player, though the launcher and the game are two programs (macOS cannot share a window
+// between them). The launcher (launcher/LauncherHelper.swift, GameWindow) starts the game with
+// MACKY_LAUNCHER_WINDOW="x y w h", its frame in AppKit screen points, and stays on screen meanwhile:
+//   1. HideUntilTakeOver, right after SDL_CreateWindow(... SDL_WINDOW_HIDDEN): on screen but transparent, so the
+//      Metal layer draws as usual;
+//   2. TakeOverLauncherWindow, after the first picture is presented: shows it exactly over the launcher, tells the
+//      launcher to hide, and grows to its own frame (at once with Reduce Motion). Full screen comes after this;
+//   3. ReturnToLauncherWindow, before SDL_DestroyWindow: the launcher shows its window again underneath.
+// Main thread. Without the variable, 1 only shows the window and 2 and 3 do nothing.
+struct LauncherFrame { double x = 0, y = 0, w = 0, h = 0; };
+bool ParseLauncherFrame(const char* text, LauncherFrame& out);
+void HideUntilTakeOver(SDL_Window* window);
+void TakeOverLauncherWindow(SDL_Window* window);
+void ReturnToLauncherWindow(SDL_Window* window);
+
 } // namespace macky
