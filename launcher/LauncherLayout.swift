@@ -195,7 +195,7 @@ struct LauncherLayout<Panel: View>: View {
     private var logo: some View { Logo(skin: skin) }
 }
 
-private struct Backdrop: View {
+struct Backdrop: View {
     let skin: LauncherSkin
     var body: some View {
         Color.clear
@@ -583,7 +583,7 @@ struct PanelPicker<Value: Hashable>: View {
         } label: {
             HStack(spacing: 10) {
                 Text(options.first { $0.0 == selection }?.1 ?? "")
-                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 8))
+                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 8)).accessibilityHidden(true)
             }
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(FieldStyle(skin: skin)).fixedSize()
