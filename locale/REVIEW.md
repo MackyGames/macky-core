@@ -30,6 +30,13 @@ Statuses: `to review` · `reviewed` · `reviewed with changes`.
 | `zh-Hans` | 简体中文 | to review | | | 你 |
 | `zh-Hant` | 繁體中文 | to review | | | 你, Taiwan terms |
 | `th` | ไทย | to review | | | ภาษาพูดสุภาพ |
+| `el` | Ελληνικά | to review | | | Εσύ. Translated by Claude from English, no native speaker has read it |
+| `hi` | हिन्दी | to review | | | आप. Translated by Claude from English, no native speaker has read it |
+| `ms` | Bahasa Melayu | to review | | | Anda. Translated by Claude from English, no native speaker has read it |
+| `tr` | Türkçe | to review | | | Sen. Translated by Claude from English, no native speaker has read it |
+| `vi` | Tiếng Việt | to review | | | Bạn. Translated by Claude from English, no native speaker has read it |
+
+`el`, `hi`, `ms`, `tr` and `vi` were added on 2026-12-27 because Age of Mythology: Retold has these languages; The Sims 2 does not.
 
 What to watch closely: technical terms left in English on purpose (shaders, pipelines, draws/frame, RSS, EIP, Metal, PE32, Win32, ARM64), each language's own punctuation (space before `:` in French, «» quotes in Russian, `：` in Chinese) and that no text gets cut off in the dialogs (`de`, `fi`, `hu` are the longest).
 
@@ -48,3 +55,7 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 ## New keys: loading screens (2026-12-26)
 
 9 `macky.loading.*` texts (stage names, counts, first-time note, graphics failure) shared by the loading screens, in the 22 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
+
+## New keys: the launcher every game shares (2026-12-27)
+
+39 `macky.launcher.*` texts (step names and states, main button, explanation and failure lines) shared by every game's launcher, in the 27 languages, translated by Claude from English, **all to review**. Check: that button and step names fit the 212 pt column (`de`, `fi`, `hu`), that "store" reads as the shop the game was bought in and that Pause/Continue/Install match the words macOS uses.
