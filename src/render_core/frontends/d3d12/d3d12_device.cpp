@@ -1716,6 +1716,16 @@ void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t ins
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
     if (!PrepareDraw()) return;
+    if (trace::HistoryOn()) {
+        trace::DrawNote n{this, pso_->label.c_str(), uint32_t(topology_), vertex_count, instance_count, start_vertex, start_instance, 0,
+                          0, {}, {}, {}, false, false};
+        for (int i = 0; i < 4; ++i) {
+            n.vb[i] = vbs_[i].BufferLocation;
+            n.vb_size[i] = vbs_[i].SizeInBytes;
+            n.vb_stride[i] = vbs_[i].StrideInBytes;
+        }
+        trace::NoteDraw(device_, n);
+    }
     if (pso_->EmulationPipeline()) {
         EncodeEmulatedDraw(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
         return;
@@ -1739,6 +1749,16 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         return;
     }
     if (!PrepareDraw()) return;
+    if (trace::HistoryOn()) {
+        trace::DrawNote n{this, pso_->label.c_str(), uint32_t(topology_), index_count, instance_count, start_index, start_instance, base_vertex,
+                          ib_.BufferLocation, {}, {}, {}, true, index32};
+        for (int i = 0; i < 4; ++i) {
+            n.vb[i] = vbs_[i].BufferLocation;
+            n.vb_size[i] = vbs_[i].SizeInBytes;
+            n.vb_stride[i] = vbs_[i].StrideInBytes;
+        }
+        trace::NoteDraw(device_, n);
+    }
     if (pso_->EmulationPipeline()) {
         EncodeEmulatedDraw(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
         return;

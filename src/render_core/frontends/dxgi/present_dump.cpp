@@ -1,6 +1,7 @@
 #include "macky/dxgi/present_dump.hpp"
 
 #include "macky/d3d9_softraster.hpp"
+#include "../d3d12/d3d12_frame_trace.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -247,6 +248,7 @@ bool PresentDumper::Flash(const Pending& p) {
         !flash_.Check(argb, &why))
         return false;
     std::fprintf(stderr, "[dxgi] flash at present #%llu: %s\n", static_cast<unsigned long long>(p.present), why.c_str());
+    if (d3d12::trace::HistoryOn()) d3d12::trace::DumpHistory(device_, p.present);
     return true;
 }
 
