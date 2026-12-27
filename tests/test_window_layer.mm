@@ -294,6 +294,28 @@ int main() {
         unsetenv("MACKY_PANTALLA_COMPLETA");
         assert(!macky::StartInNativeFullscreenIfWanted(w, "", -1)); // nothing asked: stays a window
     }
+    // The game asks for another size: applied in a window, refused in native full screen (the style bit is faked, so
+    // the test never takes over the screen). Applied there, the picture stays in a corner of the screen.
+    {
+        int ww = 0, wh = 0;
+        assert(macky::ResizeWindowForGame(w, 128, 96));
+        SDL_GetWindowSize(w, &ww, &wh);
+        assert(ww == 128 && wh == 96);
+        assert(!macky::ResizeWindowForGame(w, 0, 96) && !macky::ResizeWindowForGame(nullptr, 128, 96));
+        Class real = object_getClass(nsw);
+        Class full = objc_allocateClassPair(real, "MackyTestFullscreenWindow", 0);
+        const SEL sel = @selector(styleMask);
+        const NSUInteger mask = nsw.styleMask | NSWindowStyleMaskFullScreen;
+        class_addMethod(full, sel, imp_implementationWithBlock(^NSUInteger(id) { return mask; }),
+                        method_getTypeEncoding(class_getInstanceMethod(real, sel)));
+        objc_registerClassPair(full);
+        object_setClass(nsw, full);
+        assert(macky::WindowInNativeFullscreen(w));
+        assert(!macky::ResizeWindowForGame(w, 64, 48));
+        object_setClass(nsw, real);
+        SDL_GetWindowSize(w, &ww, &wh);
+        assert(ww == 128 && wh == 96);
+    }
     SDL_Metal_DestroyView(view);
     assert(macky::FindWindowMetalLayer(w) == nullptr);
     SDL_DestroyWindow(w);

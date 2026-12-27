@@ -64,6 +64,12 @@ bool WindowInNativeFullscreen(SDL_Window* window) {
     }
 }
 
+bool ResizeWindowForGame(SDL_Window* window, int pt_w, int pt_h) {
+    if (!window || pt_w <= 0 || pt_h <= 0 || WindowInNativeFullscreen(window)) return false;
+    SDL_SetWindowSize(window, pt_w, pt_h);
+    return true;
+}
+
 void EnterNativeFullscreen(SDL_Window* window) {
     @autoreleasepool {
         NSWindow* w = CocoaWindow(window);
