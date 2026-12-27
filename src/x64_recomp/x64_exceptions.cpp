@@ -162,6 +162,7 @@ struct X64ExceptionState {
         std::string handler;
     };
     bool installed = false;
+    int access_reports = 0;     // access violations written to stderr
     uint64_t ki_va = 0;         // cached ntdll!KiUserExceptionDispatcher
     std::vector<Vectored> veh, vch;
     uint64_t top_filter = 0;    // SetUnhandledExceptionFilter
@@ -1346,6 +1347,23 @@ bool X64HybridExecutor::DeliverException(const X64CpuException& e) {
     ctx.rip = e.context_rip;
     X64CpuState entry;
     if (!BuildDispatchFrame(*this, *st, rec, ctx, entry)) return false;
+    // The game rarely survives one of its own: say where, while the registers are the fault's (the first few; a guest may probe memory).
+    if (e.code == 0xC0000005u && st->access_reports < 8) {
+        ++st->access_reports;
+        const X64CpuState& c = T().cpu;
+        std::fprintf(stderr, "[x64] access violation in thread 0x%x at 0x%llx: %s 0x%llx\n[x64]  ", T().id, (unsigned long long)e.address,
+                     e.params[0] == 1 ? "write" : e.params[0] == 8 ? "execute" : "read", (unsigned long long)e.params[1]);
+        static const char* const kRegs[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %s=%llx", kRegs[i], (unsigned long long)c.gpr[i]);
+        std::fprintf(stderr, "\n[x64]   code addresses on the stack:");
+        int shown = 0;
+        for (uint64_t a = c.gpr[X64CpuState::RSP], n = 0; n < 512 && shown < 24; ++n, a += 8) {
+            uint64_t v = 0;
+            if (!ReadU64(a, v)) break;
+            if ((v >= image_base_ && v < image_base_ + image_size_) || (v >> 40) == 0x7F) { std::fprintf(stderr, " %llx", (unsigned long long)v); ++shown; }
+        }
+        std::fprintf(stderr, "\n");
+    }
     ++st->stats.delivered;
     CountException(*st, e.code);
     uint64_t hook = 0;
