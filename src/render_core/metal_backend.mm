@@ -2,6 +2,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <SDL2/SDL.h>
 
+#include "metal_library.hpp"
 #include "macky/render_core.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
@@ -2416,7 +2417,7 @@ id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_pat
         *file_hash = h;
     }
     NSError* error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    id<MTLLibrary> library = OpenOwnMetalLibrary(device, path, &error);
     if (!library) {
         std::cerr << "[macky-core] Failed to load metallib (" << path.UTF8String << "): "
                   << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";

@@ -28,3 +28,7 @@ The code in this repository is released under the [MIT license](LICENSE), © Lov
 
 - Games, their files and their trademarks belong to their owners and are not included here.
 - MackyGames is a trademark of Lovozeto - Esteban Loboguerrero. The MIT license covers the code, not the name or the mark.
+
+## Building without Xcode
+
+Apple's Command Line Tools are enough (`xcode-select --install`, about 1.3 GB). Only the Metal compiler comes with full Xcode: without it, macky-core's own shaders are compiled by macOS when the game opens, and three tests that need that compiler are not registered. A bundle for other people is built with the compiler, so nothing is compiled when they open it (`MACKY_METAL_COMPILER`).
