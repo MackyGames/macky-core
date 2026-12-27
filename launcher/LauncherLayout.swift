@@ -764,5 +764,6 @@ struct PanelPicture<Content: View>: View {
             .overlay { shape.strokeBorder(skin.outline, lineWidth: 1.5) }
             .overlay { shape.inset(by: 1.5).stroke(LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .center), lineWidth: 4).blur(radius: 2).clipShape(shape) }
             .background { shape.fill(skin.bevelLight).offset(x: 0.5, y: 1.5) }
+            .allowsHitTesting(false)  // clipping hides what a filled image overflows, but it would still take the clicks of its neighbors
     }
 }
