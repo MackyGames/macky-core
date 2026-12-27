@@ -16,7 +16,7 @@
 //    ChainingMode, KeyLengths, KeyLength, AuthTagLength, AlgorithmName.
 //  - Hashing: BCryptCreateHash (HMAC secret, REUSABLE flag), BCryptHashData, BCryptFinishHash, BCryptDuplicateHash,
 //    BCryptDestroyHash, one-shot BCryptHash, BCryptDeriveKeyPBKDF2 (HMAC-SHA1/256/384/512 PRF).
-//  - AES: BCryptGenerateSymmetricKey, BCryptImportKey / BCryptExportKey (KeyDataBlob), BCryptDestroyKey, BCryptEncrypt,
+//  - AES: BCryptGenerateSymmetricKey, BCryptImportKey / BCryptExportKey (KeyDataBlob, OpaqueKeyBlob), BCryptDestroyKey, BCryptEncrypt,
 //    BCryptDecrypt (CBC / ECB, optional BCRYPT_BLOCK_PADDING; GCM through BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
 //    no chained calls). The IV buffer is updated in place for CBC, as on Windows.
 //  - Asymmetric (BCryptGenerateKeyPair, BCryptFinalizeKeyPair, BCryptImportKeyPair, BCryptSignHash,
@@ -52,6 +52,7 @@ inline constexpr uint32_t kAlgHandleHmacFlag = 0x8;
 inline constexpr uint32_t kHashReusableFlag = 0x20;
 inline constexpr uint32_t kBlockPadding = 0x1;
 inline constexpr uint32_t kKeyDataBlobMagic = 0x4d42444b; // 'KDBM'
+inline constexpr uint32_t kOpaqueKeyBlobMagic = 0x424f4b4d; // 'MKOB', ours: CNG leaves this blob's layout undocumented
 inline constexpr uint32_t kAuthModeChainCalls = 0x1;
 
 } // namespace bcrypt

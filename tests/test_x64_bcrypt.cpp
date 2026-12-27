@@ -272,6 +272,37 @@ void TestAesCbcEcb() {
     const uint64_t ki = g.U64(kH);
     assert(g.C("BCryptEncrypt", {ki, kIn, 16, 0, 0, 0, kOut + 0x100, 16, kCb, 0}) == kStatusSuccess);
     assert(Hex(g.R(kOut + 0x100, 16)) == "3ad77bb40d7a3660a89ecaf32466ef97");
+    // OpaqueKeyBlob: size query, export, destroy, import back. Age of Mythology: Retold keeps the key of its DLC maps this way.
+    {
+        const uint64_t cbc = g.Open(u"AES");
+        assert(g.C("BCryptGenerateSymmetricKey", {cbc, kH, 0, 0, kK, 16, 0}) == kStatusSuccess);
+        const uint64_t kc = g.U64(kH);
+        const std::vector<uint8_t> iv(16, 7), text(20, 'x');
+        g.W(kIn, text);
+        g.W(kIv, iv);
+        assert(g.C("BCryptEncrypt", {kc, kIn, 20, 0, kIv, 16, kOut, 32, kCb, kBlockPadding}) == kStatusSuccess && g.U32(kCb) == 32);
+        const std::vector<uint8_t> ct = g.R(kOut, 32);
+        g.Str(kName, u"OpaqueKeyBlob");
+        assert(g.C("BCryptExportKey", {kc, 0, kName, 0, 0, kCb, 0}) == kStatusSuccess);
+        const uint32_t n = g.U32(kCb);
+        assert(n > 16);
+        assert(g.C("BCryptExportKey", {kc, 0, kName, kBlob, n - 1, kCb, 0}) == kStatusBufferTooSmall);
+        assert(g.C("BCryptExportKey", {kc, 0, kName, kBlob, n, kCb, 0}) == kStatusSuccess);
+        assert(g.C("BCryptDestroyKey", {kc}) == kStatusSuccess);
+        assert(g.C("BCryptImportKey", {cbc, 0, kName, kH, 0, 0, kBlob, n - 1, 0}) == kStatusInvalidParameter);
+        // The chaining mode travels with the key: the ECB provider gives back a CBC key.
+        for (uint64_t alg : {cbc, aes}) {
+            assert(g.C("BCryptImportKey", {alg, 0, kName, kH, 0, 0, kBlob, n, 0}) == kStatusSuccess);
+            const uint64_t kb = g.U64(kH);
+            g.W(kIn, ct);
+            g.W(kIv, iv);
+            assert(g.C("BCryptDecrypt", {kb, kIn, 32, 0, kIv, 16, kOut, 32, kCb, kBlockPadding}) == kStatusSuccess && g.U32(kCb) == 20);
+            assert(g.R(kOut, 20) == text);
+            assert(g.C("BCryptDestroyKey", {kb}) == kStatusSuccess);
+        }
+        g.Str(kName, u"KeyDataBlob");
+        assert(g.C("BCryptImportKey", {cbc, 0, kName, kH, 0, 0, kBlob, n, 0}) == kStatusInvalidParameter);
+    }
     // key sizes
     g.W(kK, std::vector<uint8_t>(15, 1));
     assert(g.C("BCryptGenerateSymmetricKey", {aes, kH, 0, 0, kK, 15, 0}) == kStatusInvalidParameter);

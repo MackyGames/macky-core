@@ -706,7 +706,8 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
     });
 
     // ---- symmetric keys ----
-    auto make_key = [st](E& e, uint64_t ha, const std::vector<uint8_t>& secret, uint64_t out, uint64_t& handle_out) -> uint32_t {
+    auto make_key = [st](E& e, uint64_t ha, const std::vector<uint8_t>& secret, uint64_t out, uint64_t& handle_out,
+                         const Mode* mode = nullptr) -> uint32_t {
         AlgObj a;
         {
             std::lock_guard<std::mutex> lk(st->mu);
@@ -717,7 +718,7 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
         if (a.alg != Alg::Aes) return kStatusNotSupported;
         if (secret.size() != 16 && secret.size() != 24 && secret.size() != 32) return kStatusInvalidParameter;
         auto k = std::make_shared<KeyObj>();
-        k->mode = a.mode;
+        k->mode = mode ? *mode : a.mode;
         k->key = secret;
         uint64_t handle;
         {
@@ -747,7 +748,8 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
         if (e.Arg(2) == 0 || e.Arg(3) == 0 || e.Arg(6) == 0 || u32(e, 8) != 0) BC_STATUS(kStatusInvalidParameter);
         std::string type;
         if (!ReadWide(e, e.Arg(2), type)) return false;
-        if (type != "KeyDataBlob" || e.Arg(1) != 0) BC_STATUS(kStatusNotSupported);
+        const bool opaque = type == "OpaqueKeyBlob";
+        if ((type != "KeyDataBlob" && !opaque) || e.Arg(1) != 0) BC_STATUS(kStatusNotSupported);
         const uint64_t cb = e.Arg(7) & 0xFFFFFFFFull;
         std::vector<uint8_t> blob;
         if (cb < 12 || !ReadBytes(e, e.Arg(6), cb, blob)) BC_STATUS(kStatusInvalidParameter);
@@ -755,10 +757,20 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
         std::memcpy(&magic, &blob[0], 4);
         std::memcpy(&version, &blob[4], 4);
         std::memcpy(&len, &blob[8], 4);
-        if (magic != kKeyDataBlobMagic || version != 1 || len > cb - 12) BC_STATUS(kStatusInvalidParameter);
-        std::vector<uint8_t> secret(blob.begin() + 12, blob.begin() + 12 + len);
+        if (magic != (opaque ? kOpaqueKeyBlobMagic : kKeyDataBlobMagic) || version != 1) BC_STATUS(kStatusInvalidParameter);
+        const uint64_t header = opaque ? 16 : 12;
+        if (cb < header || len > cb - header) BC_STATUS(kStatusInvalidParameter);
+        Mode mode{};
+        if (opaque) {
+            uint32_t m;
+            std::memcpy(&m, &blob[12], 4);
+            mode = static_cast<Mode>(m);
+            if (mode != Mode::Cbc && mode != Mode::Ecb && mode != Mode::Gcm) BC_STATUS(kStatusInvalidParameter);
+        }
+        const auto first = blob.begin() + static_cast<std::ptrdiff_t>(header);
+        std::vector<uint8_t> secret(first, first + len);
         uint64_t handle = 0;
-        const uint32_t s = make_key(e, e.Arg(0), secret, e.Arg(3), handle);
+        const uint32_t s = make_key(e, e.Arg(0), secret, e.Arg(3), handle, opaque ? &mode : nullptr);
         if (s == 0xFFFFFFFFu) return false;
         BC_STATUS(s);
     });
@@ -803,11 +815,16 @@ void RegisterX64BcryptShims(X64HybridExecutor& ex, X64RandomFill fill) {
             std::memcpy(blob.data() + 8, ptr + 1, (want_priv ? 3 : 2) * coord);
             CFRelease(ext);
         } else {
-            if (type != "KeyDataBlob") BC_STATUS(kStatusNotSupported);
-            blob.resize(12 + k->key.size());
-            const uint32_t hdr[3] = {kKeyDataBlobMagic, 1, static_cast<uint32_t>(k->key.size())};
-            std::memcpy(blob.data(), hdr, 12);
-            std::memcpy(blob.data() + 12, k->key.data(), k->key.size());
+            // An opaque blob holds the whole key object, chaining mode included. CNG does not document its layout and only the
+            // provider that wrote it can read it back, so ours carries what KeyObj needs.
+            const bool opaque = type == "OpaqueKeyBlob";
+            if (type != "KeyDataBlob" && !opaque) BC_STATUS(kStatusNotSupported);
+            const size_t header = opaque ? 16 : 12;
+            blob.resize(header + k->key.size());
+            const uint32_t hdr[4] = {opaque ? kOpaqueKeyBlobMagic : kKeyDataBlobMagic, 1, static_cast<uint32_t>(k->key.size()),
+                                     static_cast<uint32_t>(k->mode)};
+            std::memcpy(blob.data(), hdr, header);
+            std::memcpy(blob.data() + header, k->key.data(), k->key.size());
         }
         if (!e.WriteU32(e.Arg(5), static_cast<uint32_t>(blob.size()))) return false;
         if (e.Arg(3) == 0) BC_STATUS(kStatusSuccess);
