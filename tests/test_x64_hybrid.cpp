@@ -5702,7 +5702,7 @@ void TestAomRetoldPrologue() {
         uint64_t hwnd = 0;            // the game's window under the wall
         int want_w = 0, want_h = 0;   // points: the size the game asked for meanwhile
         std::atomic<bool> first_present{false};
-        std::atomic<bool> preparing{false};
+        std::atomic<bool> graphics_failed{false};
         bool revealed = false, first_time = false;
         double t0 = 0;
         bool Covers(uint64_t h) const { return overlay && !revealed && h == hwnd; }
@@ -5866,10 +5866,14 @@ void TestAomRetoldPrologue() {
         d3d12_cfg.on_first_present = [&loading] { loading.first_present.store(true); };
         d3d12_cfg.on_prepare = [&loading](uint32_t done, uint32_t total) {
             if (!loading.plan) return;
-            loading.preparing.store(done < total);
             loading.plan->Begin("graphics");
             loading.plan->Count(done, total);
-            if (done >= total) loading.plan->Begin("first_picture");
+        };
+        d3d12_cfg.on_prepared = [&loading](uint32_t failed) {
+            if (!loading.plan) return;
+            if (failed) loading.plan->Fail(); // the game goes on without them; the screen says so
+            loading.graphics_failed.store(failed > 0);
+            loading.plan->Begin("first_picture");
         };
         d3d12_bridge = macky::RegisterX64D3d12Bridge(ex, d3d12_cfg);
     } else {
@@ -6034,6 +6038,8 @@ void TestAomRetoldPrologue() {
                         state.detail = loading.first_time ? macky::L("macky.loading.first_time") : std::string();
                         state.status = macky::L(!v || v->id == "start" ? "macky.loading.starting" : v->id == "graphics" ? "macky.loading.graphics" : "macky.loading.first_picture");
                         if (v && v->id == "graphics" && v->counted) state.detail = macky::L("macky.loading.graphics_n", {v->done, v->total});
+                        state.detail_is_notice = loading.graphics_failed.load();
+                        if (state.detail_is_notice) state.detail = macky::L("macky.loading.graphics_failed");
                     },
                     &error);
             if (!loading.overlay) {

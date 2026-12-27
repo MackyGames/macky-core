@@ -3845,7 +3845,10 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
         }
         comp.SetCompileGuard(guard_);
         comp.OpenArchiveStore(cfg_.shader_cache_dir + "/pso_archive_d3d12", "d3d12 1 | " + translator_->Identity());
-        if (translator_->Available() && pso_list_.Size()) PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_, 0, cfg_.on_prepare);
+        if (translator_->Available() && pso_list_.Size()) {
+            const D3D12PrepareStats st = PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_, 0, cfg_.on_prepare);
+            if (cfg_.on_prepared) cfg_.on_prepared(st.Failed());
+        }
     }
     return hr;
 }

@@ -34,7 +34,8 @@ void DescribeLoading(SDL_Window* window, const State& state) {
         NSView* v = CocoaWindow(window).contentView;
         if (!v) return;
         const auto percent = static_cast<int>(std::floor(state.progress * 100));
-        NSString* status = @(state.status.c_str());
+        const std::string spoken = state.detail_is_notice ? state.status + ". " + state.detail : state.status;
+        NSString* status = @(spoken.c_str());
         const bool new_status = ![v.accessibilityLabel isEqualToString:status ? status : @""];
         if (!new_status && [v.accessibilityValue isEqual:@(percent)]) return;
         v.accessibilityElement = YES;

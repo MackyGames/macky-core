@@ -27,6 +27,7 @@
 
 #include "macky/d3d12/d3d12_root_signature.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <cstring>
@@ -163,6 +164,8 @@ struct D3D12PrepareStats {
     uint32_t not_buildable = 0;   // translated, but the gpu core cannot build it (tessellation, geometry ...)
     uint32_t remembered = 0;  // skipped by a verdict of an earlier run (crash, timeout, refusal), any stage
     double seconds = 0.0;
+    // Pipelines that did not get ready now. A remembered verdict is not news: the run that got it reported it.
+    uint32_t Failed() const { return listed - std::min(listed, built + remembered); }
 };
 
 // Opens <cache_dir>/d3d12_guard/ (next to pso_archive_d3d12): one CompileGuard + NegativeCache

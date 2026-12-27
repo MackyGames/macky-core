@@ -312,7 +312,7 @@ void TestComputePrepare() {
         assert(comp.OpenArchiveStore(cache + "/pso_archive_d3d12", "d3d12 1 | " + tr->Identity()));
         const D3D12PrepareStats st = PrepareD3D12Pipelines(*dev, *tr, list, sources, 1);
         assert(st.listed == 1 && st.translated == 1 && st.not_buildable == 0 && st.built == 1);
-        assert(st.from_archive == static_cast<uint32_t>(pass));
+        assert(st.from_archive == static_cast<uint32_t>(pass) && st.Failed() == 0);
         assert(comp.ArchiveSegmentCount() == 1);
         // The game's own CreateComputePipelineState then finds it ready (same library hash and size).
         RootSignatureDesc rs = ComputeRoot();
@@ -323,6 +323,18 @@ void TestComputePrepare() {
         md.cs = &t;
         md.root_signature = &rs;
         assert(dev->CreatePipelineStateFromMetallib(md)->Usable());
+    }
+    // A pipeline whose shader is gone counts as failed; the others are still prepared.
+    if (auto dev = D3D12Device::Create()) {
+        D3D12PsoKey gone = k;
+        gone.shaders[0] ^= 1;
+        assert(list.Add(gone));
+        auto tr = CreateMetalShaderConverterTranslator(cache);
+        const D3D12PrepareStats st = PrepareD3D12Pipelines(*dev, *tr, list, sources, 1);
+        assert(st.listed == 2 && st.built == 1 && st.missing_source == 1 && st.Failed() == 1);
+        D3D12PrepareStats known;
+        known.listed = 3, known.built = 2, known.remembered = 1;
+        assert(known.Failed() == 0);
     }
     std::filesystem::remove_all(cache);
     std::printf("[test_prep_dxil] compute PSO: prepared, archived with its .keys, served from the archive\n");
