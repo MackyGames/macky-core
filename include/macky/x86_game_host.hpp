@@ -52,6 +52,7 @@ struct ServicesOptions {
     bool dev_console = false;      // launch.cfg dev_console=1 (MACKY_DEV_CONSOLE=1 also turns it on)
     double frame_budget_ms = 0.0;  // the game's own present pace (0 = display refresh)
     std::string cache_url;         // "" = shared cache off
+    bool ask_consent = true;       // false: the launcher asks about the shared cache, not the game
     std::string semilla_url;       // "" = <cache_url>/v1/seed/{game_id}/{exe_sha256}/
     std::string seed_public_key_hex;
 };

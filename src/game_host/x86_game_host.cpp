@@ -118,6 +118,7 @@ void InstallX86Services(const ServicesOptions& o, const std::atomic<X86HybridExe
         t.shader_cache_dir = o.shader_cache_dir;
         t.coverage_dir = coverage;
         t.endpoint_url = o.cache_url;
+        t.ask_consent = o.ask_consent;
         t.seed_public_key_hex = o.seed_public_key_hex;
         // {game_id} and {exe_sha256} are filled in by Install once the exe hash is known.
         t.seed_base_url = !o.semilla_url.empty() ? o.semilla_url

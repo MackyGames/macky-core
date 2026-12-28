@@ -39,8 +39,20 @@ std::string BundleContentsDir() {
 
 namespace {
 
-// False with a reason in `summary`: nothing can be prepared on this launch.
-bool MakeOptions(const ScreenParams& params, Options& o, std::string& summary) {
+// The plan is the game's; without one the screen shows the build's own fraction.
+void Report(progress::Plan* plan, const std::string& stage, const Progress& p, boot_screen::State& ui) {
+    if (!plan) {
+        ui.progress = p.fraction;
+        return;
+    }
+    plan->Begin(stage);
+    if (p.stage == Stage::Compiling && p.total) plan->Count(p.done, p.total);
+    boot_screen::ApplySnapshot(plan->Take(), ui);
+}
+
+} // namespace
+
+bool PrepareOptions(const ScreenParams& params, Options& o, std::string& summary) {
     const char* off = std::getenv("MACKY_PREPARE");
     if (off && std::string(off) == "0") {
         summary = "prepare: off (MACKY_PREPARE=0)";
@@ -78,29 +90,16 @@ bool MakeOptions(const ScreenParams& params, Options& o, std::string& summary) {
     return true;
 }
 
-// The plan is the game's; without one the screen shows the build's own fraction.
-void Report(progress::Plan* plan, const std::string& stage, const Progress& p, boot_screen::State& ui) {
-    if (!plan) {
-        ui.progress = p.fraction;
-        return;
-    }
-    plan->Begin(stage);
-    if (p.stage == Stage::Compiling && p.total) plan->Count(p.done, p.total);
-    boot_screen::ApplySnapshot(plan->Take(), ui);
-}
-
-} // namespace
-
 bool PrepareWillWait(const ScreenParams& params) {
     Options o;
     std::string why;
-    return MakeOptions(params, o, why) && Preparer(o).Evaluate().must_wait;
+    return PrepareOptions(params, o, why) && Preparer(o).Evaluate().must_wait;
 }
 
 ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
     ScreenOutcome out;
     Options o;
-    if (!MakeOptions(params, o, out.summary)) return out;
+    if (!PrepareOptions(params, o, out.summary)) return out;
 
     auto prep_owner = std::make_unique<Preparer>(o);
     Preparer& prep = *prep_owner;

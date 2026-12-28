@@ -10,6 +10,7 @@
 //   - ISteamUserStats changes are an overlay over the real values, kept in <isolation_dir>/stats.txt by StoreStats;
 //   - other writes (Workshop, leaderboards, inventory, screenshots, favorites, DLC installs...) return the SDK's failure
 //     value and log one line.
+// A person who plays with isolation on may still invite friends to a lobby: SteamApiOptions::isolation_invites.
 // License and login stay real: Init, BIsSubscribedApp, BLoggedOn and the auth tickets are forwarded, never answered here.
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
@@ -26,7 +27,7 @@ namespace macky {
 
 class SteamIsolation {
 public:
-    explicit SteamIsolation(std::string dir);
+    explicit SteamIsolation(std::string dir, bool invites = false);
 
     struct Result {
         bool forward = false;       // the caller forwards the call to the native client
@@ -60,6 +61,7 @@ private:
     bool SaveStats() const;
 
     std::string root_, files_;
+    const bool invites_; // SteamApiOptions::isolation_invites
     std::mutex mu_;
     std::set<std::string> logged_, names_, forgotten_;
     std::map<std::string, uint32_t> platforms_;

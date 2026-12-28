@@ -5648,6 +5648,8 @@ void TestAomRetoldPrologue() {
     // The run signs in with the developer's own Steam account: whatever the game writes to it (Steam Cloud saves, stats,
     // achievements, Workshop) stays in this folder. Always on here, no switch; login and license are still the real ones.
     cfg.steam_isolation_dir = profile.dir + "/steam_isolated";
+    // The player's app only: the invitations sent from a lobby reach the friend.
+    if (const char* v = std::getenv("MACKY_STEAM_INVITES")) cfg.steam_isolation_invites = *v == '1';
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
     // The player's app only: "TestWebClient.exe=/host/program;..." answers the game's sign-in window, and the session it gets is
@@ -5965,7 +5967,7 @@ void TestAomRetoldPrologue() {
         macky::guion::Hooks guion_hooks = macky::game::X64GuionHooks(
             [&]() -> X64HybridExecutor* { return guest_started.load() ? &ex : nullptr; }, to_host, [&ex]() { ex.RequestStop(); });
         // Operator step for long runs: `orden <file>` waits until <file> exists, then runs the one line in it
-        // ("clic X Y", "clic_derecho X Y", "arrastre X1 Y1 X2 Y2 [SECONDS]", "tecla NAME", "cerrar" or "nada") through the same hooks and deletes the file, so
+        // ("clic X Y", "clic_derecho X Y", "doble_clic X Y", "arrastre X1 Y1 X2 Y2 [SECONDS]", "tecla NAME", "cerrar" or "nada") through the same hooks and deletes the file, so
         // whoever watches the frame dumps decides each input after seeing the screen, without restarting the game.
         guion_hooks.commands["orden"] = [click = guion_hooks.click, key = guion_hooks.key, to_host, drag_t0 = 0u](
                                             const std::vector<std::string>& args, double) mutable -> macky::guion::CommandResult {
@@ -5977,9 +5979,10 @@ void TestAomRetoldPrologue() {
             in >> op;
             bool ok = false;
             std::string detail = op;
-            if (op == "clic" || op == "clic_derecho") {
+            if (op == "clic" || op == "clic_derecho" || op == "doble_clic") {
                 in >> x >> y;
-                ok = click && click(x, y, op == "clic" ? 0 : 1);
+                ok = click && click(x, y, op == "clic_derecho" ? 1 : 0);
+                if (ok && op == "doble_clic") ok = click(x, y, 0);
                 detail += " " + std::to_string(x) + " " + std::to_string(y);
             } else if (op == "arrastre") { // left button held from one point to the other, one step per tick
                 int x2 = 0, y2 = 0;

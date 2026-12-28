@@ -1445,7 +1445,7 @@ bool X86HybridExecutor::DispatchWrappedImport(TrampSlot& slot, HybridCpuState& c
 }
 
 void X86HybridExecutor::OnDecryptedCodeReached() {
-    decrypted_reached_ = true;
+    __atomic_store_n(&decrypted_reached_, true, __ATOMIC_RELEASE);
     const PeSection* text = pe_ ? pe_->FindSectionByName(".text") : nullptr;
     if (!text || text->raw_size == 0) return;
     std::vector<uint8_t> live(text->raw_size);
