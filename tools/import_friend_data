@@ -117,7 +117,7 @@ def parse_exe_line(line):
     """One line of data/exe_sha256.txt -> {"sha", "edition", "exe"} or None.
 
     Format: `<sha256> [<edition> [<exe name>]]  # comment`. Edition and exe name are optional so the
-    old one-column lines still parse; they hold no spaces (e.g. `rld-s2mg Sims2EP9.exe`)."""
+    old one-column lines still parse; they hold no spaces (e.g. `dev-copy Sims2EP9.exe`)."""
     tok = line.split("#", 1)[0].split()
     if not tok or not SHA_RE.match(tok[0].lower()):
         return None

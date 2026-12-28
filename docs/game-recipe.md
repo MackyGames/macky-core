@@ -39,7 +39,7 @@ A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecu
 
 ## How the work was done
 
-- **DRM last.** First the game runs from an unprotected copy (for Sims 2, `rld-s2mg`); SecuROM and Steam came later, with their own snapshot of the decrypted code.
+- **DRM last.** First the game runs from an unprotected copy (for Sims 2, the one these docs call `dev-copy`); SecuROM and Steam came later, with their own snapshot of the decrypted code.
 - **Fixes by family, with a test.** A symptom is fixed for its whole family of calls (all of `Reg*`, the whole window message) and lands with its `ctest`. The row goes to `docs/sintomas.md`.
 - **Disassemble before changing.** No assumption about the exe without reading the function (`tools/macky`, `analyze_pe`); the address is quoted in the comment (e.g. 0x696235).
 - **Coverage, then recompile.** The game records coverage while playing; `data: coverage…` commits bring it to `data/` (metadata only) and `macky_recomp` builds the module on the player's Mac. Never a `.dylib` in git or in the bundle.

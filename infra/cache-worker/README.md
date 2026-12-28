@@ -128,7 +128,7 @@ The same script runs every day in macky-core's Actions, on ubuntu, for every gam
 
 Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MACKY_SEED_KEY`, `MACKY_BOT_PRIVATE_KEY`, and the variable `MACKY_BOT_APP_ID` (GitHub App `mackygames-bot`; its token opens and merges the PRs and publishes the releases). The app keeps downloading seeds from the Worker while the repos are private.
 
-`data/exe_sha256.txt` takes one exe per line: `<sha256> [<edition> [<exe name>]]  # comment` (for example `94ca…cb0 rld-s2mg Sims2EP9.exe`). Edition and exe name are optional, without spaces; the old one-column lines still parse. `GAMES` only carries the hashes; `scripts/sync_games.py --list <repo>` shows the three columns.
+`data/exe_sha256.txt` takes one exe per line: `<sha256> [<edition> [<exe name>]]  # comment` (for example `94ca…cb0 dev-copy Sims2EP9.exe`). Edition and exe name are optional, without spaces; the old one-column lines still parse. `GAMES` only carries the hashes; `scripts/sync_games.py --list <repo>` shows the three columns.
 
 ## Signed seeds
 

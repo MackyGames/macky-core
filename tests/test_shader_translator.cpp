@@ -1,7 +1,9 @@
 #include "macky/d3d9.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/d3d9_softraster.hpp"
+#include "macky/game_launch.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/prepare.hpp"
 #include "macky/render_core.hpp"
 #include "macky/shader_prep.hpp"
 
@@ -1913,12 +1915,16 @@ void TestGpuGenericVaryings(MetalBackend& gpu) {
 
 // SH-09. Sims2EP9.exe carries two shaders of its own, as D3DX assembly text: the code at VA 0x681844
 // (vs_1_1) and 0xb31911 (ps_1_1 with tex t0..t3) starts with `push <address of the text>`. The text
-// is read from the executable at run time (MACKY_SIMS2_EXE, else ~/Downloads/rld-s2mg/Sims2EP9.exe)
-// and never copied into the repository; no exe, no test.
+// is read from the executable at run time (MACKY_SIMS2_EXE, else the exe= of the game's launch.cfg when
+// it is the build those addresses belong to) and never copied into the repository; no exe, no test.
 void TestSims2EmbeddedShaders() {
     std::string path;
     if (const char* e = std::getenv("MACKY_SIMS2_EXE")) path = e;
-    else if (const char* h = std::getenv("HOME")) path = std::string(h) + "/Downloads/rld-s2mg/Sims2EP9.exe";
+    else {
+        const std::string home = macky::game::HomeDir();
+        path = macky::game::ReadLaunchConfig(macky::game::StateDir(home, "TheSims2") + "/launch.cfg", home).exe;
+        if (macky::prepare::Sha256FileHex(path) != "94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0") path.clear();
+    }
     macky::PeImage pe;
     if (path.empty() || !fs::exists(path) || !pe.LoadFromFile(path)) {
         std::cout << "[sims2] Sims2EP9.exe not found (MACKY_SIMS2_EXE): embedded shader test skipped\n";
