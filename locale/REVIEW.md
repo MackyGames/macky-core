@@ -50,7 +50,7 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 
 ## New keys: developer console, frame time, counters, pending items and log filter (2026-12-06)
 
-28 `macky.devconsole.*` texts (RIP, guest threads, frame time, late and frozen frames, budget, counters, pending items, log filter and their empty states) in the 22 languages, translated by Claude from English, **all to review**. `value.ram` goes from MB to MiB (that is what is measured). Check: that "late frames" and "frozen" use the usual performance term in each language (frame / image / 影格 / フレーム), that `value.hitches` works with the order of `{0}` and `{1}` (in `hu`, `ja`, `ko`, `zh-*` they are reversed) and that the log bar does not overflow in `de`, `fi`, `hu`.
+28 `macky.devconsole.*` texts (RIP, guest threads, frame time, late and frozen frames, budget, counters, pending items, log filter and their empty states) in the 27 languages, translated by Claude from English, **all to review**. `value.ram` goes from MB to MiB (that is what is measured). Check: that "late frames" and "frozen" use the usual performance term in each language (frame / image / 影格 / フレーム), that `value.hitches` works with the order of `{0}` and `{1}` (in `hu`, `ja`, `ko`, `zh-*` they are reversed) and that the log bar does not overflow in `de`, `fi`, `hu`.
 
 ## New keys: loading screens (2026-12-26)
 

@@ -138,7 +138,9 @@ void FlushFile(const fs::path& p) {
 
 // With --progress somebody waits for this build. If they die (killed, crash) it ends too, compilers included: left
 // alone, it would work next to the one that continues it. RecompJob gives it a process group of its own.
+bool g_somebody_waits = false;
 void EndWithParent() {
+    g_somebody_waits = true;
     const pid_t parent = getppid();
     std::thread([parent] {
         const int kq = kqueue();
@@ -151,11 +153,12 @@ void EndWithParent() {
     }).detach();
 }
 
-// One build per work folder. A build that is ending (its parent was killed) is given a moment to let go.
+// One build per work folder. A build that is ending (its parent was killed) is given a moment to let go. With --progress
+// it waits for the other one: the game opened from Steam while its launcher or MackyStore prepares it.
 bool LockWorkDir(const fs::path& dir) {
     const int fd = open((dir / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 100 || g_somebody_waits; ++i) {
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;  // held until this process ends
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
