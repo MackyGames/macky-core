@@ -67,6 +67,27 @@ public:
 
 namespace {
 
+// --- callback structs whose layout is not the same in Windows and in the macOS client -------------------------------
+// Steam packs its callback structs to 8 bytes on Windows and to 4 on macOS, so a 64-bit field after a 32-bit one sits
+// at another offset (LobbyCreated_t: the lobby id at 8 in Windows, at 4 here). A struct missing from the table is the
+// same in both.
+struct SteamCallbackMove { int win, mac, bytes; };
+struct SteamCallbackLayout { int32_t id, win_size, mac_size; SteamCallbackMove moves[4]; };
+#include "x64_steam_callback_layouts.inc"
+
+const SteamCallbackLayout* CallbackLayout(int32_t id, int32_t win_size) {  // the guest's size tells the SDK version
+    for (const SteamCallbackLayout& l : kSteamCallbackLayouts)
+        if (l.id == id && l.win_size == win_size) return &l;
+    return nullptr;
+}
+
+std::vector<uint8_t> ToWindowsLayout(const SteamCallbackLayout& l, const void* mac) {
+    std::vector<uint8_t> out(static_cast<size_t>(l.win_size), 0);
+    for (const SteamCallbackMove& m : l.moves)
+        std::memcpy(out.data() + m.win, static_cast<const uint8_t*>(mac) + m.mac, static_cast<size_t>(m.bytes));
+    return out;
+}
+
 // --- host callbacks the bridge invokes (vtable of the guest CCallbackBase) ---------------------------------------
 
 int32_t GuestGetSize(void* key) {  // vtable[2]
@@ -91,7 +112,14 @@ struct GuestParam {
     ~GuestParam() { if (va) ex.HeapFree(va); }
 };
 
-void GuestRun(void* key, void* param) {  // vtable[1]: Run(param)
+// What the bridge must read from the client for this object: the client's own size, not the guest's.
+int32_t NativeGetSize(void* key) {
+    const int32_t size = GuestGetSize(key);
+    const SteamCallbackLayout* l = CallbackLayout(static_cast<GuestCallback*>(key)->target.callback_id, size);
+    return l ? l->mac_size : size;
+}
+
+void GuestRun(void* key, void* param) {  // vtable[1]: Run(param), already in the Windows layout
     auto* c = static_cast<GuestCallback*>(key);
     SteamApiAdapter& a = *c->adapter;
     const uint64_t fn = a.GuestVtableFn(c->guest, 1);
@@ -109,6 +137,21 @@ void GuestRunResult(void* key, void* param, bool io_failure, sb::SteamAPICall_t 
     GuestParam p(*a.ex, param, GuestGetSize(key));
     a.ex->CallGuest(fn, {c->guest, p.va, io_failure ? 1u : 0u, call});
     if (a.ex->GuestCallFailed()) a.failed = true;
+}
+
+// The same two, for a message that comes from the macOS client.
+void NativeRun(void* key, void* param) {
+    const SteamCallbackLayout* l = param ? CallbackLayout(static_cast<GuestCallback*>(key)->target.callback_id, GuestGetSize(key)) : nullptr;
+    if (!l) return GuestRun(key, param);
+    std::vector<uint8_t> win = ToWindowsLayout(*l, param);
+    GuestRun(key, win.data());
+}
+
+void NativeRunResult(void* key, void* param, bool io_failure, sb::SteamAPICall_t call) {
+    const SteamCallbackLayout* l = param ? CallbackLayout(static_cast<GuestCallback*>(key)->target.callback_id, GuestGetSize(key)) : nullptr;
+    if (!l) return GuestRunResult(key, param, io_failure, call);
+    std::vector<uint8_t> win = ToWindowsLayout(*l, param);
+    GuestRunResult(key, win.data(), io_failure, call);
 }
 
 void ContextInitHost(void* ctx) {
@@ -130,9 +173,9 @@ GuestCallback* SteamApiAdapter::Callback(uint64_t guest) {
         slot->adapter = this;
         slot->guest = guest;
         slot->target.key = slot.get();
-        slot->target.run = GuestRun;
-        slot->target.run_result = GuestRunResult;
-        slot->target.get_size = GuestGetSize;
+        slot->target.run = NativeRun;
+        slot->target.run_result = NativeRunResult;
+        slot->target.get_size = NativeGetSize;
     }
     return slot.get();
 }
@@ -324,6 +367,25 @@ bool CallTyped(SteamApiAdapter& a, X64CpuState& cpu, X64HybridExecutor& e, void*
         case 'Y': e.WriteU64(sret, r16.lo); e.WriteU64(sret + 8, r16.hi); cpu.gpr[X64CpuState::RAX] = sret; break;
         default: break;
     }
+    return true;
+}
+
+// ISteamUtils::GetAPICallResult(call, out, size, id, failed), for a guest that polls instead of registering a
+// CCallResult: the client fills its own layout and the guest gets the Windows one. False: nothing to convert.
+bool CallResultConverted(X64CpuState& cpu, X64HybridExecutor& e, void* native, const SteamMethodSig& m) {
+    if (std::strcmp(m.name, "GetAPICallResult") != 0) return false;
+    const SteamCallbackLayout* l = CallbackLayout(static_cast<int32_t>(e.Arg(4)), static_cast<int32_t>(e.Arg(3)));
+    if (!l || !e.Arg(2)) return false;
+    std::vector<uint8_t> mac(static_cast<size_t>(l->mac_size), 0);
+    bool failed = false;
+    using Fn = bool (*)(void*, uint64_t, void*, int32_t, int32_t, bool*);
+    const bool done = reinterpret_cast<Fn>((*reinterpret_cast<void***>(native))[m.native])(native, e.Arg(1), mac.data(), l->mac_size, l->id, &failed);
+    if (done) {
+        const std::vector<uint8_t> win = ToWindowsLayout(*l, mac.data());
+        e.WriteMem(e.Arg(2), win.data(), win.size());
+    }
+    if (const uint8_t f = failed; e.Arg(5)) e.WriteMem(e.Arg(5), &f, 1);
+    cpu.gpr[X64CpuState::RAX] = done;
     return true;
 }
 
@@ -612,6 +674,7 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
                 }
                 const SteamMethodSig& m = t->methods[slot];
                 if (AnswerIsolated(*A, cpu, e, native, version, &m)) return finish(true);
+                if (CallResultConverted(cpu, e, native, m)) return finish(true);
                 const bool done = CallTyped(*A, cpu, e, native, m);
                 if (A->isolation && std::strcmp(m.name, "GetQuota") == 0) A->isolation->FixQuota(e);
                 return finish(done);
