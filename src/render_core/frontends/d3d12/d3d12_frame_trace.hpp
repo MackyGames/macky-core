@@ -33,6 +33,20 @@ void SaveTexture(gpu::GpuDevice& dev, gpu::GpuCommandList* list, uint32_t seq, c
 bool Watched(gpu::GpuDevice& dev, const gpu::GpuTexture* tex);
 void WatchLine(gpu::GpuDevice& dev, const gpu::GpuTexture* tex, const std::string& what, const uint8_t* cpu = nullptr,
                size_t row_bytes = 0, size_t rows = 0, size_t pitch = 0);
+// Draw history (MACKY_DUMP_PRESENT_FLASH with MACKY_DUMP_PRESENT_DIR): the draws of the last presents are kept, and
+// DumpHistory writes the ones around a present the flash detector picked (<dir>/draws_<present>.txt).
+bool HistoryOn();
+struct DrawNote {
+    const void* list;
+    const char* label;
+    uint32_t topology, count, instances, start, start_instance;
+    int32_t base_vertex;
+    uint64_t ib, vb[4];
+    uint32_t vb_size[4], vb_stride[4];
+    bool indexed, index32;
+};
+void NoteDraw(gpu::GpuDevice& dev, const DrawNote& n);
+void DumpHistory(gpu::GpuDevice& dev, uint64_t present);
 bool SaveOutputs();
 bool SaveInputsOf(const std::string& label);
 

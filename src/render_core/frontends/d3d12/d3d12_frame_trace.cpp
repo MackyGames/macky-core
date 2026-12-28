@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -260,7 +261,83 @@ void SaveUavs(GpuDevice& dev, GpuCommandList* list, uint32_t seq, const D3D12Roo
     });
 }
 
+namespace {
+struct HistoryDraw {
+    DrawNote n;
+    std::string label;
+    uint64_t frame = 0;
+    uint32_t bytes = 0;
+    uint8_t data[96];
+};
+std::mutex g_history_mu;
+std::deque<HistoryDraw> g_history;
+uint64_t g_frame = 0;
+// Bytes of stream 0 at the first vertex the draw reads.
+uint32_t FirstVertex(GpuDevice& dev, const DrawNote& n, uint8_t* out) {
+    int64_t v = n.start;
+    void* cpu = nullptr;
+    if (n.indexed) {
+        const uint64_t at = n.ib + uint64_t(n.start) * (n.index32 ? 4 : 2);
+        if (dev.AddressableBytes(at, &cpu) < 4 || !cpu) return 0;
+        uint32_t i = 0;
+        std::memcpy(&i, cpu, n.index32 ? 4 : 2);
+        v = int64_t(i) + n.base_vertex;
+    }
+    cpu = nullptr;
+    if (!n.vb[0]) return 0;
+    const size_t have = dev.AddressableBytes(n.vb[0] + uint64_t(v * n.vb_stride[0]), &cpu);
+    if (!cpu) return 0;
+    const uint32_t b = uint32_t(std::min<size_t>(have, 96));
+    std::memcpy(out, cpu, b);
+    return b;
+}
+} // namespace
+
+bool HistoryOn() {
+    static const bool on = std::getenv("MACKY_DUMP_PRESENT_FLASH") && std::getenv("MACKY_DUMP_PRESENT_DIR");
+    return on;
+}
+
+void NoteDraw(GpuDevice& dev, const DrawNote& n) {
+    HistoryDraw d;
+    d.n = n;
+    d.label = n.label;
+    d.bytes = FirstVertex(dev, n, d.data);
+    std::lock_guard<std::mutex> l(g_history_mu);
+    d.frame = g_frame;
+    g_history.push_back(std::move(d));
+    while (!g_history.empty() && g_history.front().frame + 9 < g_frame) g_history.pop_front();
+}
+
+void DumpHistory(GpuDevice& dev, uint64_t present) {
+    const std::string file = Fmt("%s/draws_%06llu.txt", std::getenv("MACKY_DUMP_PRESENT_DIR"), static_cast<unsigned long long>(present));
+    FILE* f = std::fopen(file.c_str(), "w");
+    if (!f) return;
+    std::lock_guard<std::mutex> l(g_history_mu);
+    for (const HistoryDraw& d : g_history) {
+        const DrawNote& n = d.n;
+        uint8_t now[96];
+        const uint32_t b = FirstVertex(dev, n, now);
+        std::fprintf(f, "f%lld list%p %s topo%u n%u i%u s%u bv%d si%u ib%llx", static_cast<long long>(d.frame + 1) - static_cast<long long>(present), n.list,
+                     d.label.c_str(), n.topology, n.count, n.instances, n.start, n.base_vertex, n.start_instance, static_cast<unsigned long long>(n.ib));
+        for (int i = 0; i < 4; ++i)
+            if (n.vb[i]) std::fprintf(f, " vb%d %llx/%u/%u", i, static_cast<unsigned long long>(n.vb[i]), n.vb_size[i], n.vb_stride[i]);
+        std::fprintf(f, " %s |", b == d.bytes && !std::memcmp(now, d.data, b) ? "same" : "CHANGED");
+        for (uint32_t i = 0; i + 4 <= std::min(d.bytes, 64u); i += 4) {
+            float x;
+            std::memcpy(&x, d.data + i, 4);
+            std::fprintf(f, " %.4g", x);
+        }
+        std::fprintf(f, "\n");
+    }
+    std::fclose(f);
+}
+
 void OnPresent(GpuDevice& dev) {
+    if (HistoryOn()) {
+        std::lock_guard<std::mutex> l(g_history_mu);
+        ++g_frame;
+    }
     if (!Enabled()) return;
     State& s = S();
     std::lock_guard<std::recursive_mutex> l(s.mu);
