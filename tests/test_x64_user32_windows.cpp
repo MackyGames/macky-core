@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -116,9 +117,10 @@ struct Guest {
     // The calling guest thread is TEB.ClientId.UniqueThread (what GetCurrentThreadId reports).
     void AsThread(uint32_t tid) { assert(ex.WriteU64(X64HybridExecutor::kTebVa + 0x48, tid)); }
 
-    uint64_t RegisterClass(const std::u16string& name) {
+    uint64_t RegisterClass(const std::u16string& name, uint32_t style = 0) {
         const uint64_t wc = Alloc(80);
         ex.WriteU32(wc, 80);
+        ex.WriteU32(wc + 4, style);
         ex.WriteU64(wc + 8, kWndProc);
         ex.WriteU32(wc + 20, 16); // cbWndExtra
         ex.WriteU64(wc + 40, U("LoadCursorW", {0, 0x7F00})); // IDC_ARROW
@@ -403,6 +405,39 @@ void TestInput() {
     assert(g.Peek(msg) && g.R32(msg + 8) == WM_KEYDOWN && g.R64(msg + 16) == 'B');
     assert(g.Peek(msg) && g.R32(msg + 8) == WM_KEYUP);
     std::puts("[test_x64_user32_windows] host keys and mouse, cursor position, capture, TrackMouseEvent OK");
+}
+
+// The second press of a double click is WM_xBUTTONDBLCLK, only for a class with CS_DBLCLKS (Age of Mythology: Retold
+// selects every unit of a type with it).
+void TestDoubleClick() {
+    using namespace macky::win32kbd;
+    for (const bool dbl : {true, false}) {
+        Guest g;
+        g.RegisterClass(u"Dbl", dbl ? w32::CS_DBLCLKS : 0);
+        g.Create(u"Dbl", u"dbl", WS_POPUP | WS_VISIBLE, 200, 100, 640, 480);
+        const uint64_t msg = g.Alloc(48);
+        while (g.Peek(msg)) g.U("DispatchMessageW", {msg});
+        auto click = [&](int x, int y, uint32_t down) { // the message the press arrives as
+            g.win->input.Post(down, 1, w32::WindowManager::SizeLParam(x, y));
+            g.win->input.Post(down + 1, 0, w32::WindowManager::SizeLParam(x, y));
+            assert(g.Peek(msg));
+            const uint32_t got = g.R32(msg + 8);
+            assert((g.U("GetKeyState", {static_cast<uint64_t>(down == w32::WM_LBUTTONDOWN ? VK_LBUTTON : VK_RBUTTON)}) & 0x8000) != 0);
+            assert(g.Peek(msg) && g.R32(msg + 8) == down + 1);
+            return got;
+        };
+        const uint32_t second = dbl ? w32::WM_LBUTTONDBLCLK : w32::WM_LBUTTONDOWN;
+        assert(click(50, 50, w32::WM_LBUTTONDOWN) == w32::WM_LBUTTONDOWN);
+        assert(click(53, 48, w32::WM_LBUTTONDOWN) == second);
+        assert(click(53, 48, w32::WM_LBUTTONDOWN) == w32::WM_LBUTTONDOWN);  // third press: a new pair starts
+        assert(click(90, 48, w32::WM_LBUTTONDOWN) == w32::WM_LBUTTONDOWN);  // too far
+        assert(click(90, 48, w32::WM_RBUTTONDOWN) == w32::WM_RBUTTONDOWN);  // another button
+        assert(click(90, 48, w32::WM_RBUTTONDOWN) == (dbl ? w32::WM_RBUTTONDBLCLK : w32::WM_RBUTTONDOWN));
+        assert(click(90, 48, w32::WM_LBUTTONDOWN) == w32::WM_LBUTTONDOWN);
+        std::this_thread::sleep_for(std::chrono::milliseconds(w32::kDoubleClickMs + 50));
+        assert(click(90, 48, w32::WM_LBUTTONDOWN) == w32::WM_LBUTTONDOWN);  // too late
+    }
+    std::puts("[test_x64_user32_windows] double click OK");
 }
 
 // ---- cursor shapes ---------------------------------------------------------------------------------
@@ -1332,6 +1367,7 @@ int main() {
     TestWindowLifecycle();
     TestThreadQueues();
     TestInput();
+    TestDoubleClick();
     TestCursor();
     TestLoadIconFromResources();
     TestClipboard();
