@@ -251,6 +251,42 @@ void RegisterTimeShims(X86HybridExecutor& exec) {
         cpu.regs[0] = 1;
         return true;
     });
+    // SystemTimeToTzSpecificLocalTime / TzSpecificLocalTimeToSystemTime(tz, in, out): with the daylight saving of
+    // the date converted. tz NULL = the Mac's zone (what the UCRT's stat passes); another zone is not supported.
+    for (bool to_local : {true, false}) {
+        exec.RegisterImportHandler(to_local ? "SystemTimeToTzSpecificLocalTime" : "TzSpecificLocalTimeToSystemTime",
+                                   [to_local](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t tz = 0, in_va = 0, out_va = 0;
+            if (!e.Pop32(cpu, tz) || !e.Pop32(cpu, in_va) || !e.Pop32(cpu, out_va)) return false;
+            SystemTime st;
+            uint64_t ft = 0;
+            cpu.regs[0] = 0;
+            if (tz || !in_va || !out_va || !e.ReadGuestBytes(in_va, &st, sizeof(st)) || !SystemTimeToFileTime(st, ft)) {
+                SetLastError(kErrorInvalidParameter);
+                return true;
+            }
+            const uint64_t ms = ft % kTicksPerSecond;
+            const auto secs = static_cast<time_t>(static_cast<int64_t>(ft / kTicksPerSecond) - 11644473600ll);
+            time_t shifted = secs;
+            tm parts{};
+            if (to_local) {
+                localtime_r(&secs, &parts);
+                shifted = secs + parts.tm_gmtoff;
+            } else {
+                gmtime_r(&secs, &parts); // the wall clock's fields
+                parts.tm_isdst = -1;
+                shifted = mktime(&parts);
+            }
+            ft = static_cast<uint64_t>(static_cast<int64_t>(shifted) + 11644473600ll) * kTicksPerSecond + ms;
+            if (!FileTimeToSystemTime(ft, st)) {
+                SetLastError(kErrorInvalidParameter);
+                return true;
+            }
+            e.WriteGuestBytes(out_va, &st, sizeof(st));
+            cpu.regs[0] = 1;
+            return true;
+        });
+    }
     // FileTimeToLocalFileTime / LocalFileTimeToFileTime: shift by the offset in force NOW, daylight saving
     // included, whatever the date converted (documented behaviour of both calls).
     for (bool to_local : {true, false}) {

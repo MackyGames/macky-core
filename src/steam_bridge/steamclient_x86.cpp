@@ -200,6 +200,9 @@ Table ClientTable(bool v021) {
         // The hook is a guest function: the native client cannot call it. Warnings stay in the client's log.
         t[22] = {"SetWarningMessageHook", [](Call& k) { (void)k.u32(); return std::string("ignored (guest callback)"); }};
         t[23] = {"BShutdownIfAllPipesClosed", [](Call& k) { const bool r = NativeCall<bool>(k.native, 23); k.ret_bool(r); return std::to_string(r); }};
+        // Set_SteamAPI_CCheckCallbackRegisteredInProcess (steam_api.dll 0x3b409023: one argument, a guest function
+        // the client may ask whether a callback is registered). Same as the hook: the client then delivers all.
+        t[32] = {"Set_SteamAPI_CCheckCallbackRegisteredInProcess", [](Call& k) { (void)k.u32(); return std::string("ignored (guest callback)"); }};
         for (int i : {24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38}) t[i] = {"GetISteam*", GetUserPipeIface(i)};
     }
     return t;
@@ -306,6 +309,8 @@ Table UtilsTable() { // SteamUtils010
         k.ret_bool(r);
         return std::to_string(r);
     }};
+    // SteamAPI_RunCallbacks calls the three RunFrame every frame (steam_api.dll 0x3b40946f, 0x3b4094d0, 0x3b4094e1).
+    t[14] = {"RunFrame", [](Call& k) { NativeCall<void>(k.native, 14); return std::string(); }};
     t[16] = {"SetWarningMessageHook", [](Call& k) { (void)k.u32(); return std::string("ignored (guest callback)"); }};
     for (int i : {17, 18, 24, 26, 28, 30, 34}) {
         t[i] = {"bool()", [i](Call& k) { const bool r = NativeCall<bool>(k.native, i); k.ret_bool(r); return std::to_string(r); }};
@@ -394,6 +399,18 @@ Table AppTicketTable() {
     return t;
 }
 
+// The game only pumps these two (SteamAPI_RunCallbacks); it asks them for nothing else so far.
+Table ControllerTable() { // SteamController008
+    Table t;
+    t[2] = {"RunFrame", [](Call& k) { NativeCall<void>(k.native, 2); return std::string(); }};
+    return t;
+}
+Table InputTable() { // SteamInput006
+    Table t;
+    t[3] = {"RunFrame", [](Call& k) { const bool reserved = k.b(); NativeCall<void>(k.native, 3, reserved); return std::string(); }};
+    return t;
+}
+
 const Table* TableFor(const std::string& version) {
     static const Table client021 = ClientTable(true);
     static const Table client017 = ClientTable(false);
@@ -416,6 +433,10 @@ const Table* TableFor(const std::string& version) {
     static const Table utils007 = UpTo(UtilsTable(), 18);
     if (version == "SteamUtils007") return &utils007;
     if (version == "STEAMAPPS_INTERFACE_VERSION008") return &apps008;
+    static const Table controller008 = ControllerTable();
+    if (version == "SteamController008") return &controller008;
+    static const Table input006 = InputTable();
+    if (version == "SteamInput006") return &input006;
     return nullptr;
 }
 
@@ -447,8 +468,8 @@ uint32_t State::VTableFor(const std::string& version) {
             const std::string result = m->second.second(k);
             if (!k.ok) return false;
             const std::string line = version + "#" + std::to_string(i) + " " + m->second.first + " -> " + result;
-            Log().calls.push_back(line);
-            if (TraceSteam()) std::fprintf(stderr, "[steamclient] %s\n", line.c_str());
+            if (Log().calls.size() < 4096u) Log().calls.push_back(line); // RunFrame comes every frame
+            if (TraceSteam() && std::strcmp(m->second.first, "RunFrame") != 0) std::fprintf(stderr, "[steamclient] %s\n", line.c_str());
             return true;
         });
         exec->WriteGuestU32(vt + 4u * i, tramp);

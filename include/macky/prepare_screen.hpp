@@ -27,7 +27,8 @@ struct ScreenParams {
     std::string module_path;             // "" = <state_dir>/<game_id>_native.dylib
     std::vector<std::string> recomp_args; // e.g. {"--lift-section", ".securom"}
     // Decrypted-code snapshot of a protected exe (image_snapshot.hpp): the module is lifted from it and its image
-    // hash is the decrypted one; recomp_args is replaced by --image-snapshot. "" = the exe's own bytes.
+    // hash is the decrypted one; recomp_args is replaced by --image-snapshot --static (nobody has coverage of
+    // code that only exists on this Mac: the whole program is lifted). "" = the exe's own bytes.
     std::string image_snapshot;
     std::function<void(const boot_screen::State&)> draw; // draws one frame of the boot screen
     // The game's single bar: this screen is its stage `plan_stage`. Null = the bar shows only this build.

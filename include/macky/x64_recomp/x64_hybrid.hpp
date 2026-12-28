@@ -956,6 +956,7 @@ private:
     bool RunInlineImport(X64Thread& t, uint64_t target, uint64_t return_rip, uint64_t frame_rsp, uint64_t epoch, int& code);
     friend struct X64InlineCall;
     bool OnlyWaitersLeft();
+    bool Deadlocked(X64Thread& t);       // the same once every wait has been looked at again, t's own too: it may end it
     bool host_event_ = false;        // HostEvent: whoever leaves its wait next looks at the others too
     std::map<const void*, size_t> host_events_pending_;
     void NoteImportHold(const Trampoline& t, uint64_t ns); // MACKY_X64_LOCK_TRACE=<s>: imports by calls and by time

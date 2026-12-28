@@ -1492,7 +1492,8 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             }
         }
         // D3D9 fills in defaults and writes them back to the caller's struct.
-        if (init.pp[0] == 0) init.pp[0] = 800u;               // BackBufferWidth (windowed: client area)
+        FillWindowedBackBufferSize(e, init.pp, hwnd);         // windowed 0x0: the window's client area
+        if (init.pp[0] == 0) init.pp[0] = 800u;               // BackBufferWidth without a window to ask
         if (init.pp[1] == 0) init.pp[1] = 600u;               // BackBufferHeight
         if (init.pp[2] == 0) init.pp[2] = D3DFMT_X8R8G8B8;    // BackBufferFormat UNKNOWN
         if (init.pp[3] == 0) init.pp[3] = 1u;                 // BackBufferCount
@@ -1585,6 +1586,31 @@ void X86HybridExecutor::RegisterDirectXShims() {
             std::printf("[x86 DirectSoundCreate #%u] -> guest=0x%08x\n", state->ds_create_count, obj_va);
         }
         cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    });
+
+    // BOOL EnumDisplaySettingsA(device, iModeNum, DEVMODEA*): the modes EnumAdapterModes lists, plus the desktop for
+    // ENUM_CURRENT_SETTINGS (-1) / ENUM_REGISTRY_SETTINGS (-2). FALSE past the last mode ends the caller's walk.
+    RegisterImportHandler("EnumDisplaySettingsA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t device = 0, mode = 0, out = 0;
+        if (!exec.Pop32(cpu, device) || !exec.Pop32(cpu, mode) || !exec.Pop32(cpu, out)) return false;
+        const std::vector<DisplayModeEntry> modes = SupportedDisplayModes();
+        const bool current = mode >= 0xFFFFFFFEu;
+        cpu.regs[0] = 0u;
+        if (!out || (!current && mode >= modes.size())) return true;
+        const DisplayModeEntry& m = modes[current ? 0u : mode];
+        uint8_t dm[156]{}; // DEVMODEA
+        auto put16 = [&](size_t o, uint16_t v) { std::memcpy(dm + o, &v, 2); };
+        auto put32 = [&](size_t o, uint32_t v) { std::memcpy(dm + o, &v, 4); };
+        std::memcpy(dm, "\\\\.\\DISPLAY1", 12);
+        put16(32, 0x0401);             // dmSpecVersion
+        put16(36, sizeof(dm));         // dmSize
+        put32(40, 0x005C0000u);        // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+        put32(104, 32u);
+        put32(108, m.width);
+        put32(112, m.height);
+        put32(120, m.refresh);
+        cpu.regs[0] = exec.WriteGuestBytes(out, dm, sizeof(dm)) ? 1u : 0u;
         return true;
     });
 

@@ -204,6 +204,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_ui_system.cpp
     src/x86_recomp/x86_guest_modules.cpp
     src/x86_recomp/image_snapshot.cpp
+    src/x86_recomp/x86_memory_module.cpp
     src/steam_bridge/steam_bridge.cpp
     src/steam_bridge/steamclient_x86.cpp
     src/win32_shims/win32_cred.cpp
@@ -708,7 +709,7 @@ if(MACKY_BUILD_TESTS)
 
     add_executable(test_x86_guest_modules tests/test_x86_guest_modules.cpp)
     target_link_libraries(test_x86_guest_modules PRIVATE macky_core)
-    add_test(NAME x86_guest_modules COMMAND test_x86_guest_modules)
+    add_test(NAME x86_guest_modules COMMAND test_x86_guest_modules $<TARGET_FILE:macky_recomp>)
 
     add_executable(test_x86_hybrid
         tests/test_x86_hybrid.cpp
