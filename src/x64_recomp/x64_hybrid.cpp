@@ -5101,7 +5101,7 @@ void X64HybridExecutor::FinishThread(X64Thread& t) {
     if (concurrent_) {
         UpdateQuantum();
         WakeReady(t);
-        if (OnlyWaitersLeft()) ReportDeadlock(t);
+        if (Deadlocked(t)) ReportDeadlock(t);
         return;
     }
     X64Thread* next = PickNext(t, false);

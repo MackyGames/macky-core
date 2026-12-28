@@ -1220,6 +1220,39 @@ void Sockets(const Image& im, const Config& c) {
     CHECK(g.ex.GetLockStats().late_wakes <= 1); // one may find it on its own just before it is told
 }
 
+// The last pending host event completes while a thread looks at its own wait, and it is another thread's: not a deadlock.
+void LastHostEvent(const Image& im, const Config& c) {
+    if (c.mode == X64ThreadMode::Serial) return;
+    Guest g(im, c.module, c.mode);
+    const uint64_t create = g.ex.AddImportTrampoline("kernel32.dll", "CreateEventW"), wait = g.ex.AddImportTrampoline("kernel32.dll", "WaitForSingleObject");
+    const uint64_t got = g.ex.CallGuest(create, {0, 0, 0, 0}), done = g.ex.CallGuest(create, {0, 0, 0, 0});
+    uint64_t armed = 0; // the poller runs with the executor lock held
+    uint32_t main = 0;
+    int fired = 0;
+    CHECK(macky::X64AddWaitPoller(g.ex, [&](X64HybridExecutor& ex) {
+        // Past the looks a wait begins with: the main thread's own check, 100 ms later, with everybody blocked.
+        if (!armed || ex.CurrentThreadId() != main || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - armed < 30000000) return;
+        armed = 0;
+        ++fired;
+        ex.SetHostEventsPending(&fired, 0);
+        macky::X64SetEventHandleState(ex, got, true);
+    }));
+    g.Set(0x1400, Guest::kShared);
+    g.Set(0x1408, got);
+    g.Set(0x1410, done);
+    g.Set(0x1418, 1);
+    g.Run([&](Guest& s) {
+        X64Thread& t = s.Start(Ping, Guest::kShared + 0x1400);
+        s.Pause(20000);
+        main = s.ex.CurrentThreadId();
+        s.ex.SetHostEventsPending(&fired, 1);
+        armed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CHECK(s.ex.CallGuest(wait, {done, 0xFFFFFFFF}) == 0);
+        s.Join({&t});
+    });
+    CHECK(fired == 1);
+}
+
 // Mappings come and go while the others run translated code with windows onto them.
 void MemoryChurn(const Image& im, const Config& c) {
     Guest g(im, c.module, c.mode);
@@ -1393,7 +1426,7 @@ int main(int argc, char** argv) {
                               {"concurrent, interpreted", "", X64ThreadMode::Concurrent, 20},
                               {"serial, translated", module, X64ThreadMode::Serial, 1}};
     struct { const char* name; void (*run)(const Image&, const Config&); } const tests[] = {
-        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"wide answers", WideAnswers}, {"direct3d", Direct3D}, {"fence events", FenceEvents}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
+        {"counters", Counters}, {"crowd", Crowd}, {"time critical", TimeCritical}, {"inline locks", InlineLocks}, {"one clock", OneClock}, {"inline answers", InlineAnswers}, {"wide answers", WideAnswers}, {"direct3d", Direct3D}, {"fence events", FenceEvents}, {"messages", Messages}, {"events", Events}, {"sockets", Sockets}, {"last host event", LastHostEvent}, {"memory", MemoryChurn}, {"rewritten code", RewrittenCode},
         {"suspend and terminate", SuspendAndTerminate}, {"shutdown", Shutdown}, {"deadlock", Deadlock}, {"first stop", FirstStop},
         {"split function", SplitFunction}, {"store buffering", StoreBuffering}, {"replaced imports", ReplacedImports}};
     const char* const only = std::getenv("ONLY"); // one test by name
