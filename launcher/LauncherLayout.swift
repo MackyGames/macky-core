@@ -193,7 +193,7 @@ struct LauncherLayout<Panel: View>: View {
     private var sidebar: some View {
         VStack(spacing: 9) {
             logo.frame(height: 112).padding(.top, 14 + band)
-            MainButton(skin: skin, action: action, label: actionLabel, perform: perform).padding(.top, 2).padding(.bottom, 8)
+            MainButton(skin: skin, action: action, label: actionLabel, perform: perform).padding(.top, 2).padding(.bottom, 14)
             ForEach(LauncherSection.allCases.filter { labels[$0] != nil }) { s in
                 Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { section = s } } label: {
                     HStack(spacing: 8) {
@@ -205,7 +205,7 @@ struct LauncherLayout<Panel: View>: View {
                 .accessibilityAddTraits(s == section ? .isSelected : [])
             }
             Spacer(minLength: 0)
-            Text(version).font(skin.text(11)).multilineTextAlignment(.center).padding(.bottom, 12 + band)
+            Text(version).font(skin.text(11)).multilineTextAlignment(.center).padding(.bottom, band > 0 ? band + 22 : 12)
         }
         .padding(.horizontal, 14 + skin.bulge)
         .frame(maxHeight: .infinity)
@@ -304,9 +304,9 @@ struct WizardLayout<Panel: View>: View {
     @ViewBuilder var panel: () -> Panel
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: skin.stone == nil ? 8 : 12) {  // a slab casts a shadow on the next one
             HStack(spacing: 18) {
-                Logo(skin: skin, textSize: skin.stone == nil ? 28 : 21).frame(width: 142, height: 76)
+                Logo(skin: skin, textSize: skin.stone == nil ? 28 : 21).frame(width: skin.stone != nil && skin.logo == nil ? 172 : 142, height: 76)
                 stepper
             }
             .padding(.horizontal, 20 + skin.bulge).padding(.vertical, 5 + skin.bulge)
@@ -463,7 +463,7 @@ private struct OptionStyle: ButtonStyle {
             configuration.label
                 .foregroundStyle(enabled ? skin.onButton : skin.ink)
                 .padding(.horizontal, 13).padding(.vertical, 8)
-                .frame(maxWidth: .infinity, minHeight: 54)
+                .frame(maxWidth: .infinity, minHeight: 50)
                 .background {
                     if enabled { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner) }
                     else if skin.stone != nil { Carved(.flat) }
@@ -518,13 +518,13 @@ private struct MainButtonStyle: ButtonStyle {
     }
 
     @ViewBuilder private var glyph: some View {
-        if let stone = skin.stone { CutThrough(stone: stone) { Image(systemName: symbol).font(.system(size: 21, weight: .bold)) } }
-        else { Image(systemName: symbol).font(.system(size: 26, weight: .bold)).foregroundStyle(skin.playGlyph) }
+        if let stone = skin.stone { CutThrough(stone: stone) { Image(systemName: symbol).font(.system(size: 22, weight: .bold)) } }
+        else { Image(systemName: symbol).font(.system(size: 24, weight: .bold)).foregroundStyle(skin.playGlyph) }
     }
 
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 ZStack {
                     if skin.stone != nil { Carved(.medallion) } else {
                         Circle().fill(down([skin.outline, skin.frame.last ?? skin.outline]))                 // socket
@@ -545,14 +545,14 @@ private struct MainButtonStyle: ButtonStyle {
                             Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 43, height: 22).offset(y: -16)  // gloss
                         }
                         glyph
-                            .offset(x: action == .play ? 1 : 0)  // its weight, not its box, in the center
+                            .offset(x: action == .play ? 1.2 : 0)  // its weight, not its box, in the center
                         if case .pause(let done?) = action { ring(done) }
                     }
                 }
                 .frame(width: 72, height: 72)
                 .background { if focused { FocusRing(skin: skin, shape: Circle()) } }
                 .brightness(configuration.isPressed ? -0.08 : 0)
-                configuration.label.font(skin.heading(17)).foregroundStyle(skin.titleStyle)
+                configuration.label.font(skin.heading(16)).foregroundStyle(skin.titleStyle)
             }
             .contentShape(Rectangle())
         }

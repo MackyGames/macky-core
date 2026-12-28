@@ -250,14 +250,30 @@ struct FittingScroll<Content: View>: View {
     }
 }
 
+/// A picture that fills its place. `without`: how much of its top is left out (its title, when it has one), from 0 to 1.
+private struct Filling: View {
+    let image: NSImage
+    let without: Double
+    var body: some View {
+        GeometryReader { g in
+            let shown = image.size.height * (1 - without)
+            let scale = max(g.size.width / image.size.width, g.size.height / shown)
+            let w = image.size.width * scale, h = image.size.height * scale
+            Image(nsImage: image).resizable().interpolation(.high).frame(width: w, height: h)
+                .offset(x: (g.size.width - w) / 2, y: without > 0 ? -h * without : (g.size.height - h) / 2)
+        }
+    }
+}
+
 /// The game's picture, darkened, with one symbol: for games without characters of their own to explain a state.
 struct SymbolPicture: View {
     let skin: LauncherSkin
     let picture: NSImage?
     let symbol: String
+    var without = 0.0
     var body: some View {
         PanelPicture(skin: skin) {
-            Color.black.overlay { if let picture { Image(nsImage: picture).resizable().interpolation(.high).scaledToFill().opacity(0.35) } }
+            Color.black.overlay { if let picture { Filling(image: picture, without: without).opacity(0.35) } }
                 .overlay {
                     Image(systemName: symbol).font(.system(size: 64, weight: .semibold)).foregroundStyle(skin.accent)
                         .shadow(color: .black, radius: 6, y: 2)
@@ -273,6 +289,7 @@ struct GamePicture: View {
     let art: GameArt
     let name: String
     var done = 1.0
+    var without = 0.0
     var body: some View {
         PanelPicture(skin: skin) {
             Color.black.overlay { layer(done < 1 ? 0 : 1) }
@@ -286,6 +303,6 @@ struct GamePicture: View {
         .accessibilityHidden(true)
     }
     @ViewBuilder private func layer(_ saturation: Double) -> some View {
-        if let image = art(name, saturation: saturation) { Image(nsImage: image).resizable().interpolation(.high).scaledToFill() }
+        if let image = art(name, saturation: saturation) { Filling(image: image, without: without) }
     }
 }

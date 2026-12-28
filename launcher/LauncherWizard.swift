@@ -261,7 +261,7 @@ struct LauncherWizard: View {
     // MARK: Where the copy is
 
     private var sources: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {  // the keyboard ring of one does not reach the next
             ForEach(game.sources, id: \.source) { source($0.source, ready: $0.ready) }
         }
         .disabled(step == .searching)
