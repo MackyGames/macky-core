@@ -84,6 +84,14 @@ static void TestD3D12Upload(const fs::path& root) {
     odd.state.fill_mode = 0x12345678;   // a good checksum, a value no pipeline has
     Put(fs::path(o.shader_cache_dir) / "pso_user_d3d12.tsv", std::string("# header\n") + kD3D12Graphics + "\n" + kD3D12Compute + "\nD1\tg\t/Users/x\n" +
                                                                  macky::d3d12::FormatPsoKey(odd) + "\n");
+    // Targets that blend differently: NormalizePsoState would turn it into another pipeline, so it does not travel at all.
+    macky::d3d12::D3D12PsoKey blends;
+    macky::d3d12::ParsePsoKey(kD3D12Graphics, &blends);
+    blends.shaders[1] = 0xb1e4d;
+    blends.state.num_render_targets = 2;
+    blends.state.blend[0].write_mask = 0xF;
+    blends.state.blend[1].write_mask = 0x3;
+    std::ofstream(fs::path(o.shader_cache_dir) / "pso_user_d3d12.tsv", std::ios::app) << macky::d3d12::FormatPsoKey(blends) << "\n";
     o.known_pso_list = (root / "carried.tsv").string();
     Put(o.known_pso_list, std::string(kD3D12Compute) + "\n");
     std::string body;
@@ -92,7 +100,7 @@ static void TestD3D12Upload(const fs::path& root) {
     RunStats st = RunUpload(o, sha, capture);
     assert(st.chunks_built == 1 && st.pso_lines == 1 && st.sent == 1);
     assert(Count(body, "D1\\t") == 1 && body.find("3e7351d949fb8d9c") != std::string::npos);
-    assert(body.find("/Users") == std::string::npos && body.find("12345678") == std::string::npos && body.find("\"cov\"") == std::string::npos);
+    assert(body.find("/Users") == std::string::npos && body.find("12345678") == std::string::npos && body.find("b1e4d") == std::string::npos && body.find("\"cov\"") == std::string::npos);
     assert(RunUpload(o, sha, capture).chunks_built == 0 && sends == 1);
     // A launcher that has not asked yet, or a "no": nothing leaves.
     WriteConsent(o.state_dir, false);

@@ -182,11 +182,10 @@ const std::array<PsoFormat, 2>& PsoFormats() {
          "# macky D3D12 pipeline list v1: DXIL content hashes + normalized state, append-only (no shader bytes)\n",
          "# macky D3D12 pipeline list v1: DXIL content hashes + normalized state, append-only (no shader bytes)\n",
          [](const std::string& line, std::string* out) {
+             // As the game wrote it or not at all: NormalizePsoState on a line whose targets blend differently would make another pipeline.
              d3d12::D3D12PsoKey k;
-             if (!d3d12::ParsePsoKey(line, &k)) return false;
-             d3d12::NormalizePsoState(&k.state);
-             if (!d3d12::IsShareablePsoKey(k)) return false;
-             *out = d3d12::FormatPsoKey(k);
+             if (!d3d12::ParseShareablePsoLine(line, &k)) return false;
+             *out = line;
              return true;
          }},
     }};

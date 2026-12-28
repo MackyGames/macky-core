@@ -4,8 +4,8 @@
 // (macky/pipeline_key.hpp), never game bytes; the output is checked for that before writing.
 //
 //   macky_pso_seed --out data/pso_manifest.tsv "$HOME/Library/Application Support/MackyGames/The Sims 2/shader_cache/pso_user.tsv" [more.tsv ...]
-// With --d3d12 the lists are Direct3D 12 ones (pso_user_d3d12.tsv, macky/d3d12/d3d12_pso_key.hpp): same rules, and a line whose
-// fields are out of range counts as corrupt.
+// With --d3d12 the lists are Direct3D 12 ones (pso_user_d3d12.tsv, macky/d3d12/d3d12_pso_key.hpp): no duplicates, and
+// a line that is not exactly a shareable one counts as corrupt.
 #include "macky/d3d12/d3d12_pso_key.hpp"
 #include "macky/pipeline_key.hpp"
 
@@ -26,12 +26,9 @@ static std::string ExportD3D12Seed(const std::vector<std::string>& paths, macky:
             if (l.empty() || l[0] == '#') continue;
             ++st->lines;
             D3D12PsoKey k;
-            const bool ok = ParsePsoKey(l, &k);
-            if (ok) NormalizePsoState(&k.state);
-            if (!ok || !IsShareablePsoKey(k)) { ++st->corrupt; continue; }
-            const std::string line = FormatPsoKey(k);
-            if (!seen.insert(line).second) { ++st->duplicates; continue; }
-            out += line + "\n";
+            if (!ParseShareablePsoLine(l, &k)) { ++st->corrupt; continue; }   // never rewritten: see src/shared_cache/state.cpp
+            if (!seen.insert(l).second) { ++st->duplicates; continue; }
+            out += l + "\n";
         }
     }
     return out;

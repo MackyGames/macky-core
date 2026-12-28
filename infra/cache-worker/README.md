@@ -2,7 +2,7 @@
 
 MackyGames' **single, multi-game** Cloudflare Worker: it receives the **opt-in** **shared cache** (the pipelines your Mac already compiled and the coverage of the code that runs natively), stores it in R2 and serves the signed seed back. It serves every game in the org: the only things that change per game are the allow list (`GAMES` in `wrangler.toml`) and the data in its repo.
 
-**Status: nothing deployed.** Neither the bucket nor the Worker exists in the account. Everything here runs locally (miniflare) until the commands in [Deploy](#deploy) are authorized.
+**Status: deployed** at `https://macky-cache.mackygames.workers.dev` (`/v1/health` answered on 2026-12-28). A change here, a new game in `GAMES` included, reaches players only after another `wrangler deploy`, which Esteban authorizes; until then everything runs locally (miniflare). **Deploy before the app that needs it goes out:** an upload the Worker rejects with 400 or 403 is not sent again.
 
 ## What is sent (and what is not)
 
@@ -66,7 +66,7 @@ Versions pinned in `package.json` (`package-lock.json` included). There are no s
 
 ## Deploy
 
-None of this has been run. Each command needs explicit permission from the account owner (with `npx wrangler login` already done):
+The bucket and the Worker exist already: an update is steps 0, 2 and 3. Each command needs explicit permission from the account owner (with `npx wrangler login` already done):
 
 ```bash
 cd macky-core/infra/cache-worker

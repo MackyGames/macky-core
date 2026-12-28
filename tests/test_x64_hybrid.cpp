@@ -6232,7 +6232,8 @@ void TestAomRetoldPrologue() {
         close_flow.CloseDialog();
         sdl_host.Drain();
         guest_thread.join();
-        // The player closed it or the game ended by itself: what it learned may be sent (with a yes). A crash sends nothing.
+        // The player closed it or the game ended by itself: what it learned may be sent (with a yes). A game that stops with an
+        // error while it is played sends nothing.
         if (close_flow.UserQuit() || r.reason == X64StopReason::HostStop || (r.reason == X64StopReason::ExitRequested && r.exit_code == 0))
             macky::shared_cache::MarkCleanExit();
         loading.overlay.reset();

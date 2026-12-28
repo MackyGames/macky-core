@@ -3,6 +3,9 @@
 #include "macky/ed25519.hpp"
 #include "state.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -198,10 +201,11 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
             std::error_code ec;
             fs::create_directories(cfg.shader_cache_dir, ec);
             const bool torn = !existing.empty() && existing.back() != '\n';
-            std::ofstream f(p, std::ios::app | std::ios::binary);
-            if (existing.empty()) f << format->user_header;
-            if (torn) f << '\n';
-            f << add;
+            add = (existing.empty() ? format->user_header : torn ? "\n" : "") + add;
+            // One write: the game may be adding its own lines to this file (D3D12PsoList::Add does the same).
+            const int fd = ::open(p.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+            if (fd < 0 || ::write(fd, add.data(), add.size()) != static_cast<ssize_t>(add.size())) res.pso_added = 0;
+            if (fd >= 0) ::close(fd);
         }
         AppendSentPso(cfg.state_dir, hashes);
     }
