@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -340,7 +341,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     impl_ = std::make_unique<Impl>();
     Impl* im = impl_.get();
     std::vector<std::string> args = {s.helper, s.exe, "--out", s.out, "--work-dir", s.work_dir, "--progress"};
-    if (!s.coverage_dir.empty()) args.insert(args.end(), {"--coverage", s.coverage_dir});
+    if (!s.coverage_dir.empty()) args.insert(args.end(), {"--coverage", s.coverage_dir}); // without it: static
     const unsigned jobs = s.jobs ? s.jobs : std::max(1u, std::thread::hardware_concurrency());
     args.push_back("--jobs");
     args.push_back(std::to_string(jobs));
@@ -457,6 +458,61 @@ void RecompJob::Cancel() {
     if (impl_->fd >= 0) { ::close(impl_->fd); impl_->fd = -1; }
 }
 
+// ---- a module the guest maps in memory ----
+std::string TranslateMemoryModule(const MemoryModuleBuild& b, const std::vector<uint8_t>& pe_file, uint32_t code_hash) {
+    char key[32];
+    std::snprintf(key, sizeof(key), "mem-%08x-%08x", code_hash, X86StaticLifter::ModuleAbiVersion());
+    const fs::path dir = fs::path(b.state_dir) / "decrypted";
+    const fs::path out = dir / (std::string(key) + ".dylib");
+    std::error_code ec;
+    if (fs::exists(out, ec)) {
+        const ModuleProbe probe = ProbeModule(out.string());
+        if (probe.ok && probe.image_hash == code_hash && probe.abi == X86StaticLifter::ModuleAbiVersion()) return out.string();
+        fs::remove(out, ec);
+    }
+    auto fail = [&](const std::string& why) {
+        std::fprintf(stderr, "[prepare] protection module not translated, it runs in the interpreter: %s\n", why.c_str());
+        return std::string();
+    };
+    if (b.helper_path.empty() || !fs::exists(b.helper_path, ec)) return fail("no macky_recomp");
+    const ToolchainInfo tools = b.detect_toolchain ? b.detect_toolchain() : DetectToolchain();
+    if (!tools.available) return fail(tools.why_not.empty() ? "no Command Line Tools" : tools.why_not);
+    fs::create_directories(dir, ec);
+    ::chmod(dir.c_str(), 0700);
+    // The decrypted code and the C++ made from it live only while the build runs.
+    const fs::path work = dir / (std::string(key) + "." + std::to_string(::getpid()) + ".work");
+    struct Cleaner {
+        fs::path p;
+        ~Cleaner() { std::error_code e; fs::remove_all(p, e); }
+    } cleaner{work};
+    fs::create_directories(work, ec);
+    ::chmod(work.c_str(), 0700);
+    const fs::path pe = work / "module.bin", built = work / "module.dylib";
+    {
+        std::ofstream f(pe, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(pe_file.data()), static_cast<std::streamsize>(pe_file.size()));
+        if (!f) return fail("cannot write " + pe.string());
+    }
+    JobSpec js;
+    js.helper = b.helper_path;
+    js.exe = pe.string();
+    js.out = built.string();
+    js.work_dir = (work / "obj").string();
+    js.nice = 0; // the game waits for it
+    js.cxx = tools.cxx;
+    js.sdkroot = tools.sdkroot;
+    RecompJob job;
+    if (!job.Start(js)) return fail("cannot start macky_recomp");
+    job.Wait();
+    const Progress p = job.Poll();
+    if (!p.success) return fail(p.error);
+    fs::rename(built, out, ec);
+    if (ec) return fail("cannot move the module: " + ec.message());
+    ::chmod(out.c_str(), 0700);
+    std::fprintf(stderr, "[prepare] protection module translated in %.1f s (this Mac only)\n", p.elapsed_s);
+    return out.string();
+}
+
 // ---- orchestration ----
 Preparer::Preparer(Options options) : o_(std::move(options)) {}
 Preparer::~Preparer() { job_.Cancel(); }
@@ -493,7 +549,7 @@ Plan Preparer::Evaluate() {
     DecisionInput in;
     in.exe_sha256 = plan.exe_sha256;
     in.bundle_coverage = bundle_cov_fp_;
-    in.has_coverage = !bundle_dir.empty() || (!o_.local_coverage_dir.empty() && fs::exists(fs::path(o_.local_coverage_dir) / "exec.bin", ec));
+    in.has_coverage = o_.whole_program || !bundle_dir.empty() || (!o_.local_coverage_dir.empty() && fs::exists(fs::path(o_.local_coverage_dir) / "exec.bin", ec));
     in.abi = abi_;
     in.seed_flag = o_.seed_flag ? o_.seed_flag() : seed::RecompileFlagSet(o_.state_dir);
     in.module_exists = !o_.module_path.empty() && fs::exists(o_.module_path, ec);
@@ -525,14 +581,14 @@ bool Preparer::Start(ProgressFn on_progress) {
     const fs::path prep = fs::path(o_.state_dir) / "prepare";
     const std::string bundle_dir = BundleCoverageDir(o_.bundle_coverage_root, plan_.exe_sha256);
     merged_ = MergeCoverage({bundle_dir, o_.local_coverage_dir}, (prep / "coverage").string());
-    if (!merged_.ok) return false;
+    if (!merged_.ok && !o_.whole_program) return false;
     foreground_ = plan_.must_wait;
     JobSpec js;
     js.helper = o_.helper_path;
     js.exe = o_.exe_path;
-    js.coverage_dir = merged_.dir;
+    if (merged_.ok) js.coverage_dir = merged_.dir;
     js.out = o_.module_path + ".pending";
-    js.work_dir = (prep / "work").string();
+    js.work_dir = (prep / (o_.whole_program ? "work-" + plan_.exe_sha256.substr(0, 12) : std::string("work"))).string();
     js.extra_args = o_.recomp_args;
     js.jobs = o_.jobs;
     js.nice = o_.nice;
@@ -547,10 +603,20 @@ bool Preparer::Start(ProgressFn on_progress) {
     std::error_code ec;
     fs::remove(pending, ec);
     fs::remove(meta_path, ec);
-    return job_.Start(js, std::move(on_progress), [meta, meta_path, pending](bool ok) {
+    std::string drop_work; // set: private while building, deleted after a good build
+    if (o_.whole_program) {
+        drop_work = js.work_dir;
+        fs::create_directories(drop_work, ec);
+        ::chmod(drop_work.c_str(), 0700);
+    }
+    return job_.Start(js, std::move(on_progress), [meta, meta_path, pending, drop_work](bool ok) {
         // Reader thread, before `finished` shows: the meta exists only for a complete module.
         std::error_code e;
         if (!ok || !fs::exists(pending, e)) return;
+        if (!drop_work.empty()) {
+            fs::remove_all(drop_work, e);
+            ::chmod(pending.c_str(), 0700);
+        }
         ModuleMeta m = meta;
         m.built_unix = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         WriteMeta(meta_path, m);

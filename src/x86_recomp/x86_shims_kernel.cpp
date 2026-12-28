@@ -498,6 +498,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         // MEM_RELEASE of a VirtualAlloc reservation in the main window goes back to the free list;
         // one committed at an explicit address outside it is gone. Either way its pages read as
         // zero if allocated again.
+        if ((type & 0x8000u) != 0) exec.DropMemoryModules(addr);
         if ((type & 0x8000u) != 0 && !exec.VirtualReleaseRegion(addr)) {
             bool found = false;
             for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {

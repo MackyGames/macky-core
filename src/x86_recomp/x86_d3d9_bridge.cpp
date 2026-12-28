@@ -1984,7 +1984,8 @@ bool PresentParamsValid(const uint32_t* pp) {
 // The defaults d3d9 writes back into the caller's struct (Wine tests/device.c:1366-1385): a
 // BackBufferCount of 0 becomes 1, an unset hDeviceWindow becomes the focus window. `cur` holds
 // the values of the chain being replaced (Reset) or the implicit chain's (an additional chain),
-// used for what the host cannot tell us (the window's client size, the desktop format).
+// used for the desktop format and, when the window is not one of ours, its client size (the windows
+// of the guest go through FillWindowedBackBufferSize first).
 void NormalizePresentParams(uint32_t* pp, uint32_t focus_hwnd, const uint32_t* cur) {
     if (pp[3] == 0) pp[3] = 1u;
     if (pp[7] == 0) pp[7] = focus_hwnd;
@@ -4882,10 +4883,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         e.ReadGuestBytes(a[1], pp, sizeof(pp));
         if (!pp[8] || !b->dev.init.pp[8]) return kInvalidCall;
         if (!PresentParamsValid(pp)) return kInvalidCall;
-        // The window size is the implicit chain's (the host reports no client area). hDeviceWindow 0
+        // Size 0 is the window's client area, else the implicit chain's size. hDeviceWindow 0
         // becomes the focus window in the chain (GetPresentParameters, Wine tests/device.c:1378-1388)
         // but the caller's struct gets it back as 0 (tests/device.c:1373).
         const uint32_t hwnd_in = pp[7];
+        FillWindowedBackBufferSize(e, pp, b->dev.init.focus_hwnd);
         NormalizePresentParams(pp, b->dev.init.focus_hwnd, b->dev.init.pp);
         LogPresentParams("CreateAdditionalSwapChain", pp, b->dev.init.behavior_flags);
         Bridge::AddChain chain;
@@ -4937,9 +4939,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         // stale slot must not release a reused id later.
         UnbindAll(*b);
         uint32_t* cur = b->dev.init.pp;
-        // Width / Height / BackBufferFormat 0 (windowed: window size / desktop format) keep the
-        // current value, BackBufferCount 0 is 1, hDeviceWindow 0 is the focus window; everything
+        // Width / Height 0 (windowed) take the window's client area as it is now; without a window
+        // they keep the current value, like BackBufferFormat 0. BackBufferCount 0 is 1, hDeviceWindow 0 is the focus window; everything
         // else is taken as given. The defaults go back into the caller's struct, as in CreateDevice.
+        FillWindowedBackBufferSize(e, pp, b->dev.init.focus_hwnd);
         NormalizePresentParams(pp, b->dev.init.focus_hwnd, cur);
         std::memcpy(cur, pp, sizeof(pp));
         e.WriteGuestBytes(a[1], pp, sizeof(pp));
@@ -5899,6 +5902,22 @@ uint32_t D3d9SampleCount(uint32_t d3dfmt, uint32_t type, uint32_t quality, uint3
     if (type > 16u || !supported(type)) return 0; // 3, 5, 6 ... samples: no Metal count
     if (quality_levels) *quality_levels = 1;
     return quality == 0u ? type : 0u;
+}
+
+void FillWindowedBackBufferSize(X86HybridExecutor& exec, uint32_t* pp, uint32_t focus_hwnd) {
+    if (!pp[8] || (pp[0] && pp[1])) return;
+    const uint32_t hwnd = pp[7] ? pp[7] : focus_hwnd;
+    uint32_t w = 0, h = 0;
+    if (hwnd == 0x00010004u) { // GetDesktopWindow (kDesktopHwnd, x86_shims_win32_wnd.cpp)
+        GetHostPrimaryDisplaySize(w, h);
+    } else {
+        win32wnd::Window win;
+        if (!exec.Windows().Snapshot(hwnd, &win)) return;
+        w = static_cast<uint32_t>(std::max(win.ClientW(), 0));
+        h = static_cast<uint32_t>(std::max(win.ClientH(), 0));
+    }
+    if (pp[0] == 0) pp[0] = w ? w : 8u;
+    if (pp[1] == 0) pp[1] = h ? h : 8u;
 }
 
 uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceInit& init) {

@@ -31,6 +31,13 @@ struct GuestD3d9DeviceInit {
 uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceInit& init);
 
 /**
+ * Windowed D3DPRESENT_PARAMETERS with BackBufferWidth / BackBufferHeight 0 mean "the client area of
+ * hDeviceWindow" (the focus window when that is 0; 8 px when the client area is empty, as
+ * wined3d_swapchain_state_init does). Fills only the zero fields, and only when the window exists.
+ */
+void FillWindowedBackBufferSize(X86HybridExecutor& exec, uint32_t* pp, uint32_t focus_hwnd);
+
+/**
  * FMT-01: Metal sample count of a surface of D3DFORMAT `d3dfmt` (0 = the implicit back buffer,
  * X8R8G8B8) with D3DMULTISAMPLE_TYPE `type` and quality `quality`; 0 = not supported. NONE is 1.
  * Types 2 / 4 / 8 are that many samples with one quality level; NONMASKABLE (1) offers one quality

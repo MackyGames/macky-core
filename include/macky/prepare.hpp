@@ -178,6 +178,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// ---- a module the guest maps in memory (X86HybridExecutor::SetMemoryModuleTranslator) ----
+struct MemoryModuleBuild {
+    std::string state_dir;     // the result goes to <state_dir>/decrypted/mem-<code hash>-<ABI>.dylib
+    std::string helper_path;   // macky_recomp
+    std::function<ToolchainInfo()> detect_toolchain;  // tests; empty = DetectToolchain
+};
+// The module for that code: the one built before, or a new one (about 2 s for SteamStub's 112 KB; blocks). ""
+// with the reason in the log when it cannot be built: the interpreter runs it. Everything stays on this Mac, in
+// the folder of the decrypted snapshots; the PE file and the C++ made from it are deleted when the build ends.
+std::string TranslateMemoryModule(const MemoryModuleBuild& build, const std::vector<uint8_t>& pe_file, uint32_t code_hash);
+
 // ---- orchestration ----
 struct Options {
     std::string game_id;                // log lines
@@ -188,6 +199,10 @@ struct Options {
     std::string local_coverage_dir;     // the folder the recorder writes (and the seed merges into)
     std::string module_path;            // where the module lives (state_dir/<name>.dylib)
     std::vector<std::string> recomp_args;
+    // The build finds the code by itself (recomp_args has --static), so it needs no coverage; when there is some it
+    // is added. For an exe nobody has coverage of, such as one whose code only exists decrypted on this Mac. Its
+    // objects (hundreds of MB, made from that code) are deleted once the module is built.
+    bool whole_program = false;
     unsigned jobs = 0;
     int nice = 10;
     // Hooks for tests; empty = the real thing.

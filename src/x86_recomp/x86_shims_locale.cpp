@@ -1238,26 +1238,30 @@ void DateTimeFormatImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, bo
 } // namespace
 
 void RegisterLocaleShims(X86HybridExecutor& exec) {
-    // EnumSystemLocalesA(LOCALE_ENUMPROCA, dwFlags): calls the guest procedure with "%08x" of each
+    // EnumSystemLocalesA / W(LOCALE_ENUMPROC, dwFlags): calls the guest procedure with "%08x" of each
     // supported LCID until it returns FALSE. The CRT's setlocale uses it to find a language.
-    exec.RegisterImportHandler("EnumSystemLocalesA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-        uint32_t a[2]{};
-        if (!PopN(cpu, e, a, 2)) return false;
-        if (!a[0]) return Fail(cpu, 87u);
-        if (a[1] == 0u || (a[1] & ~7u)) return Fail(cpu, 1004u); // LCID_INSTALLED | LCID_SUPPORTED | LCID_ALTERNATE_SORTS
-        const std::vector<uint32_t> lcids = nls::SupportedLcids();
-        const uint32_t buf = e.HeapAllocBlock(16u, true);
-        if (!buf) return Fail(cpu, 8u); // ERROR_NOT_ENOUGH_MEMORY
-        cpu.regs[0] = com::GuestEnum(
-            e, a[0], lcids.size(),
-            [lcids, buf](X86HybridExecutor& ex, size_t i) {
-                const std::string s = Fmt8(lcids[i]);
-                ex.WriteGuestBytes(buf, s.c_str(), s.size() + 1u);
-                return std::vector<uint32_t>{buf};
-            },
-            [buf](X86HybridExecutor& ex) { ex.HeapFreeBlock(buf); }, 1u);
-        return true;
-    });
+    for (const bool wide : {false, true}) {
+        exec.RegisterImportHandler(wide ? "EnumSystemLocalesW" : "EnumSystemLocalesA", [wide](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[2]{};
+            if (!PopN(cpu, e, a, 2)) return false;
+            if (!a[0]) return Fail(cpu, 87u);
+            if (a[1] == 0u || (a[1] & ~7u)) return Fail(cpu, 1004u); // LCID_INSTALLED | LCID_SUPPORTED | LCID_ALTERNATE_SORTS
+            const std::vector<uint32_t> lcids = nls::SupportedLcids();
+            const uint32_t buf = e.HeapAllocBlock(32u, true);
+            if (!buf) return Fail(cpu, 8u); // ERROR_NOT_ENOUGH_MEMORY
+            cpu.regs[0] = com::GuestEnum(
+                e, a[0], lcids.size(),
+                [lcids, buf, wide](X86HybridExecutor& ex, size_t i) {
+                    const std::string s = Fmt8(lcids[i]);
+                    const std::u16string w(s.begin(), s.end());
+                    if (wide) ex.WriteGuestBytes(buf, w.c_str(), (w.size() + 1u) * 2u);
+                    else ex.WriteGuestBytes(buf, s.c_str(), s.size() + 1u);
+                    return std::vector<uint32_t>{buf};
+                },
+                [buf](X86HybridExecutor& ex) { ex.HeapFreeBlock(buf); }, 1u);
+            return true;
+        });
+    }
 
     exec.RegisterImportHandler("GetLocaleInfoA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{}; // Locale, LCType, lpLCData, cchData

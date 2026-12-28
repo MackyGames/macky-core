@@ -347,6 +347,15 @@ bool X64HybridExecutor::OnlyWaitersLeft() {
     return true;
 }
 
+// A wait poller may complete the last pending host event while one thread's wait is being looked at, and signal what a thread
+// already looked at (or the one that looks) waits for: they still count as blocked, and nothing is pending any more.
+bool X64HybridExecutor::Deadlocked(X64Thread& t) {
+    if (!OnlyWaitersLeft()) return false;
+    WakeReady(t);
+    Eligible(t);
+    return OnlyWaitersLeft();
+}
+
 void X64HybridExecutor::ReportDeadlock(X64Thread& t) {
     if (run_stop_pending_) { // the first stop is the one reported, and often why the others wait
         Unpark(*threads_[0]);
@@ -405,10 +414,11 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockConcurrent(X64Thread& t, c
         Eligible(t);
     }
     while (t.state == X64Thread::State::Blocked) {
-        if (infinite && OnlyWaitersLeft()) {
+        if (infinite && Deadlocked(t)) {
             if (t.index == 0) return WaitResult::Deadlock; // the caller reports it
             ReportDeadlock(t);
         }
+        if (t.state != X64Thread::State::Blocked) break;
         if (t.index == 0 && StopRequested()) { // nobody else may ever look
             if (!run_stop_pending_) {
                 run_stop_ = X64RunResult{};
