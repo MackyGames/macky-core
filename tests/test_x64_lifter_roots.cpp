@@ -7,6 +7,7 @@
 //  - `macky_recomp --explain` on a PE32+ (64-bit VAs, no compile), when the test gets its path as argv[1].
 
 #include "macky/image_snapshot.hpp"
+#include "macky/x64_recomp/x64_code_capture.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
@@ -732,8 +733,53 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
 }
 } // namespace
 
+// The capture ends by itself only after the milestone and once nothing new appears; cut short it leaves no file.
+void TestCodeCapture() {
+    using namespace std::chrono_literals;
+    const auto t0 = std::chrono::steady_clock::time_point{} + 1h;
+    macky::CaptureProgress rule({10s, 0.01, 100});
+    assert(!rule.Look(t0, 5000, false) && !rule.Look(t0 + 60s, 5000, false));   // quiet, but the game is not there yet
+    assert(!rule.Look(t0 + 61s, 5000, true) && !rule.Look(t0 + 70s, 5000, true));
+    assert(!rule.Look(t0 + 72s, 9000, true));                                    // more code: it counts again
+    assert(!rule.Look(t0 + 80s, 9050, true) && rule.Look(t0 + 82s, 9010, true)); // small changes are its normal life
+    macky::CaptureProgress nothing({10s, 0.01, 100});
+    assert(!nothing.Look(t0, 3, true) && !nothing.Look(t0 + 60s, 3, true));      // nothing was decrypted
+
+    std::vector<uint8_t> bytes = BuildPe();
+    bytes[TextOff(kEntry)] = 0xEB, bytes[TextOff(kEntry) + 1] = 0xFE;  // jmp self: a game that never ends
+    macky::Pe64Image file;
+    assert(file.LoadFromBytes(bytes));
+    const std::string path = (std::filesystem::temp_directory_path() / ("x64_capture_" + std::to_string(getpid()) + ".snap")).string();
+    const auto run = [&](bool milestone, bool stop, uint64_t steps, std::string* why) {
+        macky::X64HybridExecutor ex;
+        assert(ex.LoadPe(file));
+        assert(ex.WriteMem(kBase + kEncrypted, kDecrypted, sizeof kDecrypted));
+        assert(ex.ChangedCodeBytes(file) == sizeof kDecrypted);
+        std::atomic<int> looks{0};
+        macky::X64CodeCapture::Options o;
+        o.path = path;
+        o.rule = {100ms, 0.0, 1};
+        o.every = 20ms;
+        o.on_look = [&](uint64_t n, bool) { looks += n == sizeof kDecrypted; };
+        o.stop = [&] { return stop && looks > 2; };
+        macky::X64CodeCapture capture(ex, file, o);
+        if (milestone) capture.Milestone();
+        ex.RunFromEntry(steps);
+        return capture.Finish(why);
+    };
+    std::string why;
+    assert(!run(false, true, UINT64_MAX / 2, &why) && why == "stopped" && !std::filesystem::exists(path));
+    assert(!run(true, false, 1000, &why) && why == "incomplete" && !std::filesystem::exists(path));  // the game ended first
+    assert(run(true, false, UINT64_MAX / 2, &why));
+    macky::ImageSnapshot snap;
+    assert(macky::ReadImageSnapshot(path, &snap) && snap.ranges.size() == 1 && snap.ranges[0].bytes.size() == sizeof kDecrypted);
+    std::filesystem::remove(path);
+    std::cout << "[x64_lifter_roots] code capture OK" << std::endl;
+}
+
 int main(int argc, char** argv) {
     TestRelocRoots();
+    TestCodeCapture();
     TestCodeImage();
     TestSnapshotFile();
     TestChangedCodeSnapshot();

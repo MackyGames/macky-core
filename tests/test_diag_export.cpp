@@ -67,6 +67,11 @@ int main() {
         assert(out.find("Users/") == std::string::npos);
     }
 
+    {   // An address keeps its place and loses what may be a sign-in.
+        const std::string out = SanitizeLog("open https://login.example.com/auth?code=SECRET&state=1 now\nsee https://a.b/c#token=SECRET\nplain https://a.b/c ok\n", "/Users/x", "xyz", 10);
+        assert(out == "open https://login.example.com/auth?<removed> now\nsee https://a.b/c?<removed>\nplain https://a.b/c ok\n");
+    }
+
     // Content of the zip.
     {
         const macky::PsoListStats unused{};

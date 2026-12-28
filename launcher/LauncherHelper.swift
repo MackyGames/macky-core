@@ -44,11 +44,15 @@ final class HelperRun: Sendable {
             Thread.detachNewThread {
                 var rest = Data()
                 while case let chunk = pipe.fileHandleForReading.availableData, !chunk.isEmpty {
-                    rest.append(chunk)
-                    while let end = rest.firstIndex(of: 0x0A) {
-                        if let line = HelperLine(rest[rest.startIndex..<end]) { continuation.yield(line) }
-                        rest = Data(rest[rest.index(after: end)...])
+                    // Only what just came is searched: a picture is a line of several megabytes.
+                    var from = chunk.startIndex
+                    while let end = chunk[from...].firstIndex(of: 0x0A) {
+                        rest.append(chunk[from..<end])
+                        if let line = HelperLine(rest) { continuation.yield(line) }
+                        rest = Data()
+                        from = chunk.index(after: end)
                     }
+                    rest.append(chunk[from...])
                 }
                 process.waitUntilExit()
                 continuation.finish()
@@ -57,16 +61,23 @@ final class HelperRun: Sendable {
     }
 
     func cancel() { if process.isRunning { process.terminate() } }
+    /// Ends a run that only watches another one, which goes on: `cancel()` would stop that one too.
+    func leave() { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
     /// Reads to the end. A helper that stops without its last line counts as failed: nothing is taken for done.
     @MainActor func finish(_ each: (HelperLine) -> Void = { _ in }) async -> HelperEnd {
-        var end = HelperEnd.failed(code: "helper_stopped", detail: "")
+        let stopped = HelperEnd.failed(code: "helper_stopped", detail: "")
+        var end = stopped, isList = false  // a list of steps ends with its own line, not with the last step's
         for await line in lines {
             switch line.text("state") {
-            case "done" where !line.text("step").isEmpty: end = .done
+            case "running": end = stopped; each(line)  // a step ended and another began: this one counts now
+            case "done" where !line.text("step").isEmpty: if !isList { end = .done }; each(line)
             case "cancelled": end = .cancelled
             case "failed": end = .failed(code: line.text("error"), detail: line.text("detail"))
-            default: each(line)
+            default:
+                if line.text("result") == "steps" { isList = true }
+                if line.text("result") == "ready" { end = .done }
+                each(line)
             }
         }
         return end

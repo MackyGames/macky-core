@@ -37,6 +37,7 @@
 
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/job_gate.hpp"
 #include "macky/prepare.hpp"
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
@@ -44,8 +45,14 @@
 #include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/event.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -92,11 +99,13 @@ bool ReadFile(const fs::path& p, std::string& out) {
     return true;
 }
 
-// Writes only when the content changed, so make-like reuse of the .o keeps working.
-bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed) {
+// Writes only when the content changed, so make-like reuse of the .o keeps working. The objects made from the old
+// content go first: killed between the two, the next run must not take them for objects of the new one.
+bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed, const std::function<void()>& drop_objects) {
     std::string old;
     changed = !ReadFile(p, old) || old != content;
     if (!changed) return true;
+    drop_objects();
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     f << content;
     return static_cast<bool>(f);
@@ -106,15 +115,55 @@ extern "C" char** environ;
 
 // `sh -c cmd`, waited for. Not std::system: Apple's libc serializes it behind a global mutex, so
 // the --jobs workers compiled one chunk at a time (Sims2EP9 --static: 28 min at 99 % CPU).
-int RunShell(const std::string& cmd) {
+int RunShell(const std::string& cmd, uint64_t* peak_memory = nullptr) {
     const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
     pid_t pid = 0;
     if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) return -1;
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
+    struct rusage used {};
+    while (wait4(pid, &status, 0, &used) < 0) {
         if (errno != EINTR) return -1;
     }
+    if (peak_memory) *peak_memory = static_cast<uint64_t>(used.ru_maxrss);  // the biggest of the shell and its compiler
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// A file is whole on disk before it gets its final name: after a power cut the name alone must be enough to trust it.
+void FlushFile(const fs::path& p) {
+    const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    fsync(fd);
+    close(fd);
+}
+
+// With --progress somebody waits for this build. If they die (killed, crash) it ends too, compilers included: left
+// alone, it would work next to the one that continues it. RecompJob gives it a process group of its own.
+bool g_somebody_waits = false;
+void EndWithParent() {
+    g_somebody_waits = true;
+    const pid_t parent = getppid();
+    std::thread([parent] {
+        const int kq = kqueue();
+        struct kevent watch, event;
+        EV_SET(&watch, static_cast<uintptr_t>(parent), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
+        const bool gone = parent == 1 || kq < 0 || kevent(kq, &watch, 1, nullptr, 0, nullptr) != 0;
+        while (!gone && kevent(kq, nullptr, 0, &event, 1, nullptr) < 0 && errno == EINTR) {}
+        if (getpgrp() == getpid()) killpg(getpid(), SIGTERM);
+        else raise(SIGTERM);
+    }).detach();
+}
+
+// One build per work folder. A build that is ending (its parent was killed) is given a moment to let go. With --progress
+// it waits for the other one: the game opened from Steam while its launcher or MackyStore prepares it.
+bool LockWorkDir(const fs::path& dir) {
+    const int fd = open((dir / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    for (int i = 0; i < 100 || g_somebody_waits; ++i) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;  // held until this process ends
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    close(fd);
+    return false;
 }
 
 double Seconds(std::chrono::steady_clock::time_point since) {
@@ -154,9 +203,25 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
         return 1;
     }
     const fs::path wd(work_dir);
+    if (!LockWorkDir(wd)) {
+        std::cerr << "[macky_recomp] another build is using " << work_dir << "\n";
+        return 75;
+    }
+    // -mno-outline: at -O2 clang moves repeated sequences to OUTLINED_FUNCTION_n (its size saving for arm64). Translated code
+    // is nothing but repeated sequences, and in a module past the 128 MB reach of a branch each of those calls goes through a
+    // chain of linker islands: 75 % of the time of AoM Retold's render thread (docs/hilos-invitados-estudio.md 12.2e).
+    const std::string flags = "-std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64";
+    const auto drop_all = [&] {
+        std::error_code e;
+        for (const auto& entry : fs::directory_iterator(wd, e))
+            if (entry.path().extension() == ".o") fs::remove(entry.path(), e);
+    };
     bool header_changed = false, changed = false;
-    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed)) {
-        std::cerr << "[macky_recomp] cannot write module_common.hpp\n";
+    // Objects from before flags.txt existed were made with these flags: only a different file throws them away.
+    const bool had_flags = fs::exists(wd / "flags.txt", ec);
+    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed, drop_all) ||
+        !WriteIfChanged(wd / "flags.txt", flags, changed, [&] { if (had_flags) drop_all(); })) {
+        std::cerr << "[macky_recomp] cannot write to " << work_dir << "\n";
         return 1;
     }
     struct Unit {
@@ -168,8 +233,8 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     auto add_unit = [&](const std::string& name, const std::string& content) {
         Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
         u.bytes = content.size();
-        if (!WriteIfChanged(u.src, content, changed)) return false;
-        u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
+        if (!WriteIfChanged(u.src, content, changed, [&] { std::error_code e; fs::remove(u.obj, e); })) return false;
+        u.dirty = !fs::exists(u.obj, ec);
         units.push_back(u);
         return true;
     };
@@ -190,10 +255,7 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 
     const char* cxx_env = std::getenv("CXX");
     const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
-    // -mno-outline: at -O2 clang moves repeated sequences to OUTLINED_FUNCTION_n (its size saving for arm64). Translated code
-    // is nothing but repeated sequences, and in a module past the 128 MB reach of a branch each of those calls goes through a
-    // chain of linker islands: 75 % of the time of AoM Retold's render thread (docs/hilos-invitados-estudio.md 12.2e).
-    const std::string cflags = "-std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+    const std::string cflags = flags + " -I" + Quote(work_dir);
 
     size_t dirty = 0;
     for (const auto& u : units) dirty += u.dirty;
@@ -211,6 +273,11 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     std::atomic<size_t> next{0}, done{0};
     std::atomic<bool> failed{false};
     std::mutex log_mu;
+    const size_t reused = units.size() - dirty;
+    report("compile", reused, units.size());  // what an earlier run finished counts: the bar goes on from there
+    macky::JobGate::Options gate_options;
+    gate_options.max_jobs = workers;
+    macky::JobGate gate(gate_options);
     std::vector<std::thread> pool;
     for (unsigned w = 0; w < workers; ++w) {
         pool.emplace_back([&]() {
@@ -221,8 +288,12 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
                 const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
                 const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
                                         Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
-                if (RunShell(cmd) != 0) {
-                    failed = true;
+                uint64_t peak = 0;
+                const uint64_t reserved = gate.Enter(u.bytes);
+                const int code = failed.load() ? -1 : RunShell(cmd, &peak);
+                gate.Leave(reserved, u.bytes, peak);
+                if (code != 0) {
+                    if (failed.exchange(true)) continue;
                     std::string text;
                     ReadFile(log, text);
                     std::lock_guard<std::mutex> lock(log_mu);
@@ -230,18 +301,20 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
                     continue;
                 }
                 std::error_code e;
+                FlushFile(tmp_obj);
                 fs::rename(tmp_obj, u.obj, e);
                 fs::remove(log, e);
                 const size_t n = done.fetch_add(1) + 1;
                 std::lock_guard<std::mutex> lock(log_mu);
                 std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
-                report("compile", n, dirty);
+                report("compile", reused + n, units.size());
             }
         });
     }
     for (auto& t : pool) t.join();
     if (dirty) std::cout << "\n";
     if (failed) return 1;
+    if (gate.Waits()) std::cout << "  " << gate.Waits() << " jobs waited for memory, " << gate.Peak() << " at once at most\n";
     const double cc_s = Seconds(t_cc);
 
     // Link to a temporary name and rename: a half-written module is never loadable.
@@ -257,6 +330,7 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
         std::cerr << "[macky_recomp] link failed\n";
         return 1;
     }
+    FlushFile(tmp_out);
     fs::rename(tmp_out, out, ec);
     if (ec) {
         std::cerr << "[macky_recomp] cannot move module to " << out << ": " << ec.message() << "\n";
@@ -402,6 +476,7 @@ int main(int argc, char** argv) {
         // On a line of its own: the "\r  compiled n/N" counter leaves its line open, and the reader matches from the start.
         if (progress) std::cout << "\nMACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
     };
+    if (progress) EndWithParent();
     report("analyze", 0, 1);
 
     {

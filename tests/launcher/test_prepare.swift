@@ -1,0 +1,106 @@
+// The shared wizard's logic against a pretend helper (a shell script that writes the lines of step_lines.hpp):
+//   swiftc -swift-version 6 -parse-as-library launcher/*.swift tests/launcher/test_prepare.swift -o t && ./t
+import SwiftUI
+
+private let script = """
+#!/bin/sh
+d="$(dirname "$0")"
+list() { p=""; for s in copy tools capture translate graphics; do [ -e "$d/$s" ] || p="$p,\\"$s\\""; done
+  r=""; [ -e "$d/run" ] && r=',"run":"'"$(cat "$d/run")"'"'
+  echo '{"result":"steps","names":["copy","tools","capture","translate","graphics"],"pending":['"${p#,}"']'"$r"'}'; [ -z "$p" ]; }
+case "$1" in
+steps) list; exit 0;;
+install_tools) touch "$d/tools"; echo '{"step":"install_tools","state":"done"}'; exit 0;;
+esac
+trap 'echo "{\\"step\\":\\"$s\\",\\"state\\":\\"cancelled\\"}"; exit 2' TERM
+list
+for s in copy tools capture translate graphics; do
+  [ -e "$d/$s" ] && continue
+  echo '{"step":"'$s'","state":"running"}'
+  if [ $s = tools ]; then echo '{"step":"tools","state":"failed","error":"tools_missing"}'; exit 1; fi
+  if [ $s = translate ]; then [ -e "$d/die" ] && { rm "$d/die"; kill -9 $$; }
+    echo '{"step":"translate","state":"running","done":1,"total":4}'; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done; fi
+  touch "$d/$s"
+  [ $s = graphics ] && echo '{"step":"graphics","state":"done","detail":"failed=3"}' || echo '{"step":"'$s'","state":"done"}'
+done
+echo '{"result":"ready"}'
+"""
+
+@MainActor private var last: PrepareRun?
+
+@main @MainActor struct Test {
+    static func check(_ ok: Bool, _ what: String) {
+        guard ok else { print("FAILED: \(what)"); exit(1) }
+    }
+    static func until(_ what: String, _ ok: () -> Bool) async {
+        for _ in 0..<400 { if ok() { return }; try? await Task.sleep(for: .milliseconds(25)) }
+        check(false, "\(what) [\(last?.phase as Any) \(last?.current as Any) \(last?.pending as Any)]")
+    }
+    static func main() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "macky-wizard-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let helper = folder.appending(path: "helper")
+        try script.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let text: LauncherText = { key, values in ([key] + values).joined(separator: " ") }
+
+        let run = PrepareRun(helper: helper)
+        last = run
+        var said: [String] = []
+        run.say = { said.append($0.failure(text) ?? $0.explanation(text)) }
+        await run.look()
+        check(run.phase == .needed && run.player == .copy, "first look: everything is missing")
+        check(run.button(text)?.action == .prepare, "the button prepares")
+
+        run.start()
+        await until("Apple's tools are missing") { run.phase == .failed(code: "tools_missing", detail: "") }
+        check(run.state(of: .copy) == .done && run.state(of: .tools) == .failed && run.state(of: .prepare) == .waiting, "rows after a failure")
+        check(run.button(text)?.action == .install, "the button installs the tools")
+
+        // Approved in Apple's window: it goes on by itself.
+        run.installTools()
+        await until("goes on to translate by itself") { run.current == "translate" && run.fraction == 0.25 }
+        check(run.part.map { $0.0 == 2 && $0.1 == 3 } == true, "part 2 of 3")
+        check(run.button(text)?.action == .pause(0.25), "the button pauses")
+        run.pause()
+        check(run.phase == .pausing, "pausing")
+        await until("paused") { run.phase == .paused }
+        check(run.state(of: .prepare) == .now && run.state(of: .tools) == .done, "rows while paused")
+        await run.look()
+        check(run.phase == .paused, "looking again keeps the pause")
+
+        // Killed in the middle: never taken for done, though a step before it was.
+        FileManager.default.createFile(atPath: folder.appending(path: "die").path, contents: nil)
+        try FileManager.default.removeItem(at: folder.appending(path: "capture"))
+        run.start()
+        await until("killed") { run.phase == .failed(code: "helper_stopped", detail: "") }
+        check(run.button(text)?.action == .retry, "the button tries again")
+        run.start()
+        await until("ready") { run.isReady }
+        check(run.notice == "failed=3" && run.button(text) == nil && run.player == .play, "ready to play")
+        check(PlayerStep.allCases.dropLast().allSatisfy { run.state(of: $0) == .done }, "every row done")
+        check(said.contains("macky.launcher.doing_translate") && said.contains("macky.launcher.paused") && said.last == "macky.launcher.all_ready", "VoiceOver")
+
+        // Another launch: nothing is missing, nothing is shown.
+        let next = PrepareRun(helper: helper)
+        await next.look()
+        check(next.isReady, "ready from the first look")
+
+        // Paused in another launcher: this one offers to go on. Working in another one: it is shown, and quitting leaves it.
+        try FileManager.default.removeItem(at: folder.appending(path: "translate"))
+        try "stopped".write(to: folder.appending(path: "run"), atomically: true, encoding: .utf8)
+        let other = PrepareRun(helper: helper)
+        last = other
+        await other.look()
+        check(other.phase == .paused, "paused elsewhere")
+        try "working".write(to: folder.appending(path: "run"), atomically: true, encoding: .utf8)
+        let third = PrepareRun(helper: helper)
+        last = third
+        await third.look()
+        await until("shows the work of another") { third.phase == .running && third.fraction == 0.25 }
+        third.quit()
+        await until("left") { !third.isWorking }
+        print("launcher wizard: ok")
+    }
+}

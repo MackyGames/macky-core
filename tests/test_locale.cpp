@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
+#include <set>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -59,6 +61,10 @@ static void TestMatching() {
     CHECK(MatchSupported("he", kSims2).empty());
     CHECK(MatchSupported("iw", V{"en", "he"}) == "he");
     CHECK(MatchSupported("vi-VN", kSims2).empty());
+    // Age of Mythology: Retold has Spain's Spanish and Mexico's.
+    const V two{"en", "es", "es-MX"};
+    CHECK(MatchSupported("es-CO", two) == "es-MX" && MatchSupported("es-419", two) == "es-MX" && MatchSupported("es-MX", two) == "es-MX");
+    CHECK(MatchSupported("es-ES", two) == "es" && MatchSupported("es", two) == "es" && MatchSupported("es-CO", kSims2) == "es");
     CHECK(MatchSupported("", kSims2).empty());
     CHECK(NativeName("es") == "Español" && NativeName("ja") == "日本語" && NativeName("de") == "Deutsch");
     CHECK(NativeName("xx") == "xx");
@@ -190,8 +196,11 @@ int main() {
     const V problems = ValidateTables((root / "locale").string(), "macky", &codes);
     for (const auto& p : problems) std::fprintf(stderr, "locale: %s\n", p.c_str());
     CHECK(problems.empty());
-    CHECK(codes.size() == kSims2.size());  // macky-core ships a table for every Sims 2 language
-    for (const std::string& c : kSims2) {
+    // macky-core ships a table for every language of The Sims 2 and of Age of Mythology: Retold (es-MX reads "es").
+    V wanted = kSims2;
+    wanted.insert(wanted.end(), {"el", "hi", "ms", "tr", "vi"});
+    CHECK(codes.size() == wanted.size());
+    for (const std::string& c : wanted) {
         bool found = false;
         for (const auto& x : codes) found = found || x == c;
         CHECK(found);
@@ -200,6 +209,28 @@ int main() {
     const V missing = MissingUsedKeys((root / "src").string(), (root / "locale").string(), "macky", &used);
     for (const auto& k : missing) std::fprintf(stderr, "key used in the code but missing in en.strings: %s\n", k.c_str());
     CHECK(missing.empty() && used > 20);
+    // The shared launcher asks by the end of the key: t("back"), act("start"), say("welcome") for its title and its text.
+    // What only a game can say is in the game's table, under its own prefix.
+    {
+        const std::set<std::string> of_the_game = {"name", "packs", "pack_count", "see_packs", "pc_detail", "mods_row_detail", "mods_row_later"};
+        std::ifstream table(root / "locale/en.strings");
+        const auto english = macky::locale::ParseStrings(std::string(std::istreambuf_iterator<char>(table), {}));
+        const std::regex call("\\b(t|act|to|say)\\(\"([a-z0-9_]+)\"");
+        size_t asked = 0;
+        for (const auto& file : fs::directory_iterator(root / "launcher")) {
+            std::ifstream in(file.path());
+            const std::string code(std::istreambuf_iterator<char>(in), {});
+            for (std::sregex_iterator m(code.begin(), code.end(), call), end; m != end; ++m)
+                for (const char* tail : (*m)[1] == "say" ? std::vector<const char*>{"_title", "_text"} : std::vector<const char*>{""}) {
+                    const std::string key = (*m)[2].str() + tail;
+                    if (of_the_game.count(key) || key.back() == '_') continue;
+                    ++asked;
+                    if (!english.count("macky.launcher." + key)) std::fprintf(stderr, "text of the launcher that is not in en.strings: %s (%s)\n", key.c_str(), file.path().filename().c_str());
+                    CHECK(english.count("macky.launcher." + key));
+                }
+        }
+        CHECK(asked > 150);
+    }
 
     // The validator itself catches broken tables.
     {

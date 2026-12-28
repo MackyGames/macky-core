@@ -64,27 +64,37 @@ Object& Object::List(const std::string& key, const std::vector<std::string>& val
     return Raw(key, json + "]");
 }
 
-void Writer::Line(const Object& object) {
-    const std::string line = object.Json() + "\n";
-    std::lock_guard<std::mutex> hold(mutex_);
-    std::fwrite(line.data(), 1, line.size(), out_);
-    std::fflush(out_);
-}
-void Writer::Running(const std::string& step, uint64_t done, uint64_t total, const std::string& detail) {
+Object RunningLine(const std::string& step, uint64_t done, uint64_t total, const std::string& detail) {
     Object o;
     o.Text("step", step).Text("state", "running");
     if (total) o.Number("done", done).Number("total", total);
     if (!detail.empty()) o.Text("detail", detail);
-    Line(o);
+    return o;
 }
-void Writer::Done(const std::string& step) { Line(Object().Text("step", step).Text("state", "done")); }
-void Writer::Cancelled(const std::string& step) { Line(Object().Text("step", step).Text("state", "cancelled")); }
-void Writer::Failed(const std::string& step, const std::string& error, const std::string& detail) {
+Object DoneLine(const std::string& step, const std::string& detail) {
+    Object o;
+    o.Text("step", step).Text("state", "done");
+    if (!detail.empty()) o.Text("detail", detail);
+    return o;
+}
+Object CancelledLine(const std::string& step) { return Object().Text("step", step).Text("state", "cancelled"); }
+Object FailedLine(const std::string& step, const std::string& error, const std::string& detail) {
     Object o;
     o.Text("step", step).Text("state", "failed").Text("error", error);
     if (!detail.empty()) o.Text("detail", detail);
-    Line(o);
+    return o;
 }
+
+void Writer::Raw(const std::string& json) {
+    const std::string line = json + "\n";
+    std::lock_guard<std::mutex> hold(mutex_);
+    std::fwrite(line.data(), 1, line.size(), out_);
+    std::fflush(out_);
+}
+void Writer::Running(const std::string& step, uint64_t done, uint64_t total, const std::string& detail) { Line(RunningLine(step, done, total, detail)); }
+void Writer::Done(const std::string& step) { Line(DoneLine(step)); }
+void Writer::Cancelled(const std::string& step) { Line(CancelledLine(step)); }
+void Writer::Failed(const std::string& step, const std::string& error, const std::string& detail) { Line(FailedLine(step, error, detail)); }
 
 Lock::Lock(const std::string& path) {
     fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -92,6 +102,18 @@ Lock::Lock(const std::string& path) {
         ::close(fd_);
         fd_ = -1;
     }
+    if (fd_ >= 0) {
+        const std::string pid = std::to_string(::getpid()) + "\n";
+        if (::ftruncate(fd_, 0) == 0) (void)!::pwrite(fd_, pid.data(), pid.size(), 0);
+    }
+}
+int Lock::Holder(const std::string& path) {
+    int pid = 0;
+    if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+        if (std::fscanf(f, "%d", &pid) != 1) pid = 0;
+        std::fclose(f);
+    }
+    return pid;
 }
 Lock::~Lock() {
     if (fd_ >= 0) ::close(fd_);  // the file stays: deleting it would let two holders lock different files

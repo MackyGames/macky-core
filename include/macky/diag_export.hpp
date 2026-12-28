@@ -56,7 +56,7 @@ BundleResult BuildBundle(const Options& options, const std::string& dir);
 BundleResult BuildZip(const Options& options, const std::string& zip_path);
 
 // Removes what identifies the person from log text: /Users/<name> -> ~, the home folder and the
-// user name, /Volumes/<name> -> /Volumes/<volume>, e-mail addresses. Keeps the last `max_lines`.
+// user name, /Volumes/<name> -> /Volumes/<volume>, e-mail addresses, and the query of every address. Keeps the last `max_lines`.
 std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name,
                         size_t max_lines);
 

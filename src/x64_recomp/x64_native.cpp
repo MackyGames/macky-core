@@ -494,6 +494,21 @@ bool X64HybridExecutor::ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot
     return true;
 }
 
+uint64_t X64HybridExecutor::ChangedCodeBytes(const Pe64Image& file) const {
+    uint64_t changed = 0;
+    if (image_base_ == 0 || file.ImageBase() != image_base_) return 0;
+    const std::vector<uint8_t>& raw = file.RawBytes();
+    for (const Pe64Section& s : file.Sections()) {
+        if ((!s.IsExecutable() && !s.ContainsCode()) || s.raw_size == 0 || s.raw_offset >= raw.size()) continue;
+        uint64_t n = std::min<uint64_t>(s.raw_size, raw.size() - s.raw_offset);
+        if (s.virtual_size) n = std::min<uint64_t>(n, s.virtual_size);
+        const uint8_t* live = mem_.Translate(image_base_ + s.virtual_address, static_cast<size_t>(n));
+        if (!live) continue;
+        for (uint64_t i = 0; i < n; ++i) changed += live[i] != raw[s.raw_offset + i];
+    }
+    return changed;
+}
+
 void X64HybridExecutor::InvalidateNativeCode(uint64_t first, uint64_t last) {
     if (!native_ || last <= first) return;
     if (concurrent_) StopNative();

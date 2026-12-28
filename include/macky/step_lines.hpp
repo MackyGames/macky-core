@@ -33,6 +33,12 @@ private:
     std::string body_;
 };
 
+// The four lines of a step, for whoever has to keep or repeat them.
+Object RunningLine(const std::string& step, uint64_t done = 0, uint64_t total = 0, const std::string& detail = "");
+Object DoneLine(const std::string& step, const std::string& detail = "");  // detail: done, but something was left out
+Object CancelledLine(const std::string& step);
+Object FailedLine(const std::string& step, const std::string& error, const std::string& detail = "");
+
 class Writer {
 public:
     explicit Writer(std::FILE* out = stdout) : out_(out) {}
@@ -40,7 +46,8 @@ public:
     void Done(const std::string& step);
     void Cancelled(const std::string& step);
     void Failed(const std::string& step, const std::string& error, const std::string& detail = "");
-    void Line(const Object& object);  // whole line and flushed; any thread
+    void Line(const Object& object) { Raw(object.Json()); }
+    void Raw(const std::string& json);  // whole line and flushed; any thread
 private:
     std::FILE* out_;
     std::mutex mutex_;
@@ -54,6 +61,7 @@ public:
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
     bool Held() const { return fd_ >= 0; }
+    static int Holder(const std::string& path);  // process that took it last (0 = unknown); only true while it is held
 private:
     int fd_ = -1;
 };

@@ -30,21 +30,36 @@ Statuses: `to review` · `reviewed` · `reviewed with changes`.
 | `zh-Hans` | 简体中文 | to review | | | 你 |
 | `zh-Hant` | 繁體中文 | to review | | | 你, Taiwan terms |
 | `th` | ไทย | to review | | | ภาษาพูดสุภาพ |
+| `el` | Ελληνικά | to review | | | Εσύ. Translated by Claude from English, no native speaker has read it |
+| `hi` | हिन्दी | to review | | | आप. Translated by Claude from English, no native speaker has read it |
+| `ms` | Bahasa Melayu | to review | | | Anda. Translated by Claude from English, no native speaker has read it |
+| `tr` | Türkçe | to review | | | Sen. Translated by Claude from English, no native speaker has read it |
+| `vi` | Tiếng Việt | to review | | | Bạn. Translated by Claude from English, no native speaker has read it |
+
+`el`, `hi`, `ms`, `tr` and `vi` were added on 2026-12-27 because Age of Mythology: Retold has these languages; The Sims 2 does not.
 
 What to watch closely: technical terms left in English on purpose (shaders, pipelines, draws/frame, RSS, EIP, Metal, PE32, Win32, ARM64), each language's own punctuation (space before `:` in French, «» quotes in Russian, `：` in Chinese) and that no text gets cut off in the dialogs (`de`, `fi`, `hu` are the longest).
 
 ## New keys: "Preparing the game" (2026-12-01)
 
-`macky.prepare.*` in the 22 languages, translated by Claude from English, **all to review**. Check: that "Command Line Tools" and the **I** / Space key are understood, and that the waiting text does not get cut off in `de`, `fi`, `hu`.
+`macky.prepare.*` in the 27 languages, translated by Claude from English, **all to review**. Check: that "Command Line Tools" and the **I** / Space key are understood, and that the waiting text does not get cut off in `de`, `fi`, `hu`.
 
 ## New keys: closing without losing the saved game (2026-12-02)
 
-`macky.close.*` (4 texts: title with the game's name, explanation, "Keep waiting", "Quit without saving") in the 22 languages, translated by Claude from English, **all to review**. Check: that the destructive button says clearly that unsaved progress is lost, that the title works with `{0}` = game name (in `hu` it is "A(z) {0}…"; in `ko` "은(는)") and that it does not get cut off in `de`, `fi`, `hu`.
+`macky.close.*` (4 texts: title with the game's name, explanation, "Keep waiting", "Quit without saving") in the 27 languages, translated by Claude from English, **all to review**. Check: that the destructive button says clearly that unsaved progress is lost, that the title works with `{0}` = game name (in `hu` it is "A(z) {0}…"; in `ko` "은(는)") and that it does not get cut off in `de`, `fi`, `hu`.
 
 ## New keys: developer console, frame time, counters, pending items and log filter (2026-12-06)
 
-28 `macky.devconsole.*` texts (RIP, guest threads, frame time, late and frozen frames, budget, counters, pending items, log filter and their empty states) in the 22 languages, translated by Claude from English, **all to review**. `value.ram` goes from MB to MiB (that is what is measured). Check: that "late frames" and "frozen" use the usual performance term in each language (frame / image / 影格 / フレーム), that `value.hitches` works with the order of `{0}` and `{1}` (in `hu`, `ja`, `ko`, `zh-*` they are reversed) and that the log bar does not overflow in `de`, `fi`, `hu`.
+28 `macky.devconsole.*` texts (RIP, guest threads, frame time, late and frozen frames, budget, counters, pending items, log filter and their empty states) in the 27 languages, translated by Claude from English, **all to review**. `value.ram` goes from MB to MiB (that is what is measured). Check: that "late frames" and "frozen" use the usual performance term in each language (frame / image / 影格 / フレーム), that `value.hitches` works with the order of `{0}` and `{1}` (in `hu`, `ja`, `ko`, `zh-*` they are reversed) and that the log bar does not overflow in `de`, `fi`, `hu`.
 
 ## New keys: loading screens (2026-12-26)
 
-10 `macky.loading.*` texts (stage names, `steam` while the protection of a Steam copy unlocks the exe, counts, first-time note, graphics failure) shared by the loading screens, in the 22 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
+10 `macky.loading.*` texts (stage names, `steam` while the protection of a Steam copy unlocks the exe, counts, first-time note, graphics failure) shared by the loading screens, in the 27 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
+
+## New keys: the launcher every game shares (2026-12-27)
+
+70 `macky.launcher.*` texts (step names and states, main button, explanation and failure lines, home, settings and app menus) shared by every game's launcher, in the 27 languages, translated by Claude from English, **all to review**. Check: that button and step names fit the 212 pt column (`de`, `fi`, `hu`), that "store" reads as the shop the game was bought in and that Pause/Continue/Install match the words macOS uses. 16 of them come from The Sims 2's launcher tables, already to review there (in `el`, `hi`, `ms`, `tr` and `vi` they were translated here from English).
+
+## New keys: the first run and the settings of the shared launcher (2026-12-27)
+
+174 more `macky.launcher.*` texts. In the 22 languages of The Sims 2 they are the ones its launcher already had (`sims2.launcher.*`, moved); eight that no longer name the game, and everything in `el`, `hi`, `ms`, `tr` and `vi` were written by Claude. **None has been read by a native speaker.**
