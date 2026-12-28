@@ -118,6 +118,9 @@ static void TestRetinaMapping() {
     assert(p.inside && p.x == 0 && p.y == 0);
     p = WindowToClient(1511.9f, 981.9f, 1512, 982, 3024, 1964);
     assert(p.inside && p.x == 3023 && p.y == 1963);
+    // Full screen on a scaled desktop, with the game drawing at the panel's 3024 x 1964: fitted to 1800 x 1130 points.
+    p = WindowToClient(900.0f, 565.0f, 1800, 1130, 3024, 1964);
+    assert(p.inside && p.x == 1512 && p.y == 982);
     // Outside (title bar drag, past the edge): clamped, not inside.
     p = WindowToClient(-3.0f, 2000.0f, 1512, 982, 3024, 1964);
     assert(!p.inside && p.x == 0 && p.y == 1963);
