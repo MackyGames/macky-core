@@ -57,6 +57,8 @@ final class HelperRun: Sendable {
     }
 
     func cancel() { if process.isRunning { process.terminate() } }
+    /// Ends a run that only watches another one, which goes on: `cancel()` would stop that one too.
+    func leave() { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
     /// Reads to the end. A helper that stops without its last line counts as failed: nothing is taken for done.
     @MainActor func finish(_ each: (HelperLine) -> Void = { _ in }) async -> HelperEnd {

@@ -6,7 +6,8 @@ private let script = """
 #!/bin/sh
 d="$(dirname "$0")"
 list() { p=""; for s in copy tools capture translate graphics; do [ -e "$d/$s" ] || p="$p,\\"$s\\""; done
-  echo '{"result":"steps","names":["copy","tools","capture","translate","graphics"],"pending":['"${p#,}"']}'; [ -z "$p" ]; }
+  r=""; [ -e "$d/run" ] && r=',"run":"'"$(cat "$d/run")"'"'
+  echo '{"result":"steps","names":["copy","tools","capture","translate","graphics"],"pending":['"${p#,}"']'"$r"'}'; [ -z "$p" ]; }
 case "$1" in
 steps) list; exit 0;;
 install_tools) touch "$d/tools"; echo '{"step":"install_tools","state":"done"}'; exit 0;;
@@ -85,6 +86,21 @@ echo '{"result":"ready"}'
         let next = PrepareRun(helper: helper)
         await next.look()
         check(next.isReady, "ready from the first look")
+
+        // Paused in another launcher: this one offers to go on. Working in another one: it is shown, and quitting leaves it.
+        try FileManager.default.removeItem(at: folder.appending(path: "translate"))
+        try "stopped".write(to: folder.appending(path: "run"), atomically: true, encoding: .utf8)
+        let other = PrepareRun(helper: helper)
+        last = other
+        await other.look()
+        check(other.phase == .paused, "paused elsewhere")
+        try "working".write(to: folder.appending(path: "run"), atomically: true, encoding: .utf8)
+        let third = PrepareRun(helper: helper)
+        last = third
+        await third.look()
+        await until("shows the work of another") { third.phase == .running && third.fraction == 0.25 }
+        third.quit()
+        await until("left") { !third.isWorking }
         print("launcher wizard: ok")
     }
 }

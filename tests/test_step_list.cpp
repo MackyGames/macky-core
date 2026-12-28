@@ -254,11 +254,17 @@ void StoppedInEveryStep(const std::string& self, const fs::path& root, const std
         while (!line.empty() && (line.find(mark) == std::string::npos || line.find(when) == std::string::npos));
         if (line.empty()) std::cerr << "never saw " << step << " " << when << "\n" << c.all;
         assert(!line.empty());
+        steps::StepList beside((at.state / "prepare").string());  // another launcher that opens meanwhile
+        steps::Step missing;
+        missing.name = "missing", missing.present = [] { return false; };
+        beside.Add(missing);
+        assert(beside.Describe().Json().find("\"run\":\"working\"") != std::string::npos);
         if (std::string(step) == "translate") Nap(900);  // some parts are done, some are being compiled
         ::kill(c.pid, sig);
         const int end = c.End();
         if (end != (sig == SIGTERM ? 2 : -SIGKILL)) std::cerr << "end " << end << "\n" << c.all;
         assert(end == (sig == SIGTERM ? 2 : -SIGKILL));
+        assert(beside.Describe().Json().find("\"run\":\"stopped\"") != std::string::npos);
         if (sig == SIGTERM) assert(c.all.find(mark + ",\"state\":\"cancelled\"") != std::string::npos);
         for (const auto& [p, ino] : copied) assert(Whole(at.game).at(p) == ino);  // no file copied twice
         if (std::string(step) == "translate") {

@@ -36,6 +36,7 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     private let helper: URL
     private let arguments: (_ command: String) -> [String]
     private var run: HelperRun?
+    private var watching = false                // the work is another launcher's (or MackyStore's): this one shows it
     @ObservationIgnored private var looking: Task<Void, Never>?
 
     /// `arguments`: the helper's own for "steps" (only says what is missing), "prepare" and "install_tools".
@@ -66,17 +67,20 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
         guard !isWorking else { return }
         let before = phase
         names = []; pending = []
-        var known = false
-        _ = await HelperRun(helper: helper, arguments: arguments("steps")).finish { known = true; self.read($0) }
+        var known = false, last = ""
+        _ = await HelperRun(helper: helper, arguments: arguments("steps")).finish { known = true; last = $0.text("run"); self.read($0) }
         guard !isWorking else { return }
         current = ""
         if known, pending.isEmpty { phase = .ready }
+        else if last == "working" { start(); watching = run != nil }
+        else if last == "stopped" { phase = .paused }
         else if case .failed = before {} else if before != .paused { phase = .needed }
     }
 
     func start() {
         guard run == nil else { return }
         looking?.cancel()
+        watching = false
         let now = HelperRun(helper: helper, arguments: arguments("prepare"))
         run = now
         phase = .running; fraction = nil; notice = ""
@@ -97,6 +101,8 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
         phase = .pausing
         run?.cancel()
     }
+    /// The app closes. Its own work stops; the one it was watching goes on.
+    func quit() { watching ? run?.leave() : pause() }
     /// Apple's own installer asks for the approval. When the tools are there the preparation goes on by itself.
     func installTools() {
         looking?.cancel()

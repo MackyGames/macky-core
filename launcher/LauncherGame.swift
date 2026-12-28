@@ -277,7 +277,7 @@ struct GameRoot: View {
     /// Closing the window quits, but not while the game it started is open.
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { model.stage != .playing }
     /// What is being prepared keeps what it finished, and the next time goes on from there.
-    func applicationWillTerminate(_ notification: Notification) { model.run.pause(); model.update.pause() }
+    func applicationWillTerminate(_ notification: Notification) { model.run.quit(); model.update.pause() }
 }
 
 @MainActor private func makeWindow(_ model: GameModel) -> NSWindow {

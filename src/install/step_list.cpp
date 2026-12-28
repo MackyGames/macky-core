@@ -1,11 +1,13 @@
 #include "macky/step_list.hpp"
 
 #include <fcntl.h>
+#include <libproc.h>
 #include <signal.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -82,10 +84,22 @@ std::vector<std::string> StepList::Pending() const {
     return names;
 }
 
+// Whether that process is this same helper: a number left by one that was killed may be another program's now.
+static bool SameProgram(int pid) {
+    char mine[PROC_PIDPATHINFO_MAXSIZE] = {}, other[PROC_PIDPATHINFO_MAXSIZE] = {};
+    return pid > 1 && ::proc_pidpath(::getpid(), mine, sizeof mine) > 0 && ::proc_pidpath(pid, other, sizeof other) > 0 && std::strcmp(mine, other) == 0;
+}
+
 Object StepList::Describe() const {
     std::vector<std::string> names;
     for (const Step& s : steps_) names.push_back(s.name);
-    return Object().Text("result", "steps").List("names", names).List("pending", Pending());
+    const std::vector<std::string> pending = Pending();
+    Object line = Object().Text("result", "steps").List("names", names).List("pending", pending);
+    const std::string last = pending.empty() ? "" : ReadAll(folder_ + "/now.json");
+    if (last.empty() || last.find("\"state\":\"failed\"") != std::string::npos || last.find("\"result\":\"ready\"") != std::string::npos) return line;
+    // Never by taking the lock: whoever starts at that moment would find it taken.
+    const bool open = last.find("\"state\":\"cancelled\"") == std::string::npos && SameProgram(Lock::Holder(LockPath()));
+    return line.Text("run", open ? "working" : "stopped");
 }
 
 RunEnd StepList::RunPending(const std::function<void(const Object&, bool)>& say) {

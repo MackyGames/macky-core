@@ -38,7 +38,7 @@ return static_cast<int>(list.Run(out));   // 0 ready, 1 failed, 2 stopped
 
 | Line | Means |
 |---|---|
-| `{"result":"steps","names":[...],"pending":[...]}` | first line of every run |
+| `{"result":"steps","names":[...],"pending":[...],"run":"working"}` | first line of every run. `run`: `working` = another launcher (or MackyStore) is preparing it now, so this one starts `prepare` to watch it; `stopped` = it was paused or cut short, so the button says *Continue* |
 | `{"step":...,"state":"running",...}`, `done`, `failed`, `cancelled` | as always, for each pending step |
 | `{"result":"ready"}` | nothing is missing: Play |
 
