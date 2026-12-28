@@ -6117,7 +6117,12 @@ void TestAomRetoldPrologue() {
         }
         const char* state_env = std::getenv("MACKY_X64_AOM_STATE"); // the launcher's: where full screen or window is remembered
         const std::string state_dir = state_env ? state_env : "";
-        int loading_ticks = 0;
+        int loading_ticks = 0, shown_ticks = 0;
+        bool fullscreen_asked = false; // once per start: afterwards the player decides
+        auto start_fullscreen = [&](SDL_Window* window) {
+            fullscreen_asked = true;
+            if (macky::StartInNativeFullscreenIfWanted(window, state_dir, -1)) std::fprintf(stderr, "[x64 window] starting in full screen\n");
+        };
         auto tick_loading = [&] {
             if (!loading.overlay) return;
             const auto snap = loading.plan->Take();
@@ -6208,8 +6213,15 @@ void TestAomRetoldPrologue() {
             // The launcher's wall becomes this one: its window is taken once the wall is drawn.
             if (loading.overlay && loading.window && ++loading_ticks == 3) {
                 macky::TakeOverLauncherWindow(loading.window);
-                if (macky::StartInNativeFullscreenIfWanted(loading.window, state_dir, -1)) std::fprintf(stderr, "[x64 window] starting in full screen\n");
+                start_fullscreen(loading.window);
             }
+            // Without the wall it is the game's own window, once it has been on screen for as long.
+            if (!fullscreen_asked && !loading.window)
+                for (auto& [h, e] : sdl_host.windows)
+                    if (e.win && (SDL_GetWindowFlags(e.win) & SDL_WINDOW_SHOWN)) {
+                        if (++shown_ticks == 3) start_fullscreen(e.win);
+                        break;
+                    }
             if (guion) guion->Tick();
             // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
             // done) is served at once instead of after the rest of the sleep.
