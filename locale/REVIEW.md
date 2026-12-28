@@ -63,3 +63,7 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 ## New keys: the first run and the settings of the shared launcher (2026-12-27)
 
 174 more `macky.launcher.*` texts. In the 22 languages of The Sims 2 they are the ones its launcher already had (`sims2.launcher.*`, moved); eight that no longer name the game, and everything in `el`, `hi`, `ms`, `tr` and `vi` were written by Claude. **None has been read by a native speaker.**
+
+## New keys: the expansions at home (2026-12-28)
+
+4 `macky.launcher.*` texts (`packs_owned`, `pack_on`, `pack_off`, `packs_ask_store`), in the 27 languages, translated by Claude from English, **all to review**. Check: that `pack_on` and `pack_off` agree with the word for "expansion" and fit under a tablet 180 pt wide, and that `packs_owned` reads well with any two numbers (`pl`, `ru`, `cs`).

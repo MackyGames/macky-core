@@ -675,8 +675,24 @@ void TestLiveSteamClient() {
 
 }  // namespace
 
+void TestOwnedApps() {
+    ConfigureFake(MakeAppDir("1934680"));
+    sb::Config cfg;
+    cfg.injected_library = &g_lib;
+    const auto all = sb::OwnedApps({10, 20}, cfg);
+    assert(all && *all == (std::vector<sb::AppId_t>{10, 20}));
+    g.owns = false;
+    const auto none = sb::OwnedApps({10, 20}, cfg);
+    assert(none && none->empty());  // owns none, and Steam said so
+    assert(!sb::GetStatus().initialized && !std::getenv("SteamAppId"));  // asking is not playing
+    cfg.injected_library = nullptr;
+    cfg.steamclient_path = "/no/steamclient.dylib";
+    assert(!sb::OwnedApps({10}, cfg));  // no answer is not "none"
+}
+
 int main() {
     std::cout << "steam_bridge:\n";
+    TestOwnedApps();
     TestRealSteamClientArchitecture();
     TestMissingClientIsHonest();
     TestNoAppId();
