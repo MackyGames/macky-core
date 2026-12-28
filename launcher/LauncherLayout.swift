@@ -518,41 +518,41 @@ private struct MainButtonStyle: ButtonStyle {
     }
 
     @ViewBuilder private var glyph: some View {
-        if let stone = skin.stone { CutThrough(stone: stone) { Image(systemName: symbol).font(.system(size: 28, weight: .bold)) } }
-        else { Image(systemName: symbol).font(.system(size: 34, weight: .bold)).foregroundStyle(skin.playGlyph) }
+        if let stone = skin.stone { CutThrough(stone: stone) { Image(systemName: symbol).font(.system(size: 21, weight: .bold)) } }
+        else { Image(systemName: symbol).font(.system(size: 26, weight: .bold)).foregroundStyle(skin.playGlyph) }
     }
 
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
-            VStack(spacing: 11) {
+            VStack(spacing: 8) {
                 ZStack {
                     if skin.stone != nil { Carved(.medallion) } else {
                         Circle().fill(down([skin.outline, skin.frame.last ?? skin.outline]))                 // socket
                         Circle().strokeBorder(down([skin.bevelDark, skin.bevelLight]), lineWidth: 1.5)
                     }
                     if case .working(let done) = action {
-                        if skin.stone == nil { Circle().inset(by: 6).fill(skin.strip) }
+                        if skin.stone == nil { Circle().inset(by: 5).fill(skin.strip) }
                         if let done {
                             ring(done)
-                            Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(20)).foregroundStyle(skin.ink)
+                            Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(16)).foregroundStyle(skin.ink)
                         } else {
-                            Image(systemName: "ellipsis").font(.system(size: 26, weight: .bold)).foregroundStyle(skin.ink)
+                            Image(systemName: "ellipsis").font(.system(size: 20, weight: .bold)).foregroundStyle(skin.ink)
                         }
                     } else {
                         if skin.stone == nil {
-                            Circle().inset(by: 6).fill(RadialGradient(colors: skin.play, center: .init(x: 0.5, y: 0.62), startRadius: 4, endRadius: 52))
-                            Circle().inset(by: 6).stroke(skin.outline, lineWidth: 1.5)
-                            Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 58, height: 30).offset(y: -22)  // gloss
+                            Circle().inset(by: 5).fill(RadialGradient(colors: skin.play, center: .init(x: 0.5, y: 0.62), startRadius: 3, endRadius: 39))
+                            Circle().inset(by: 5).stroke(skin.outline, lineWidth: 1.5)
+                            Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 43, height: 22).offset(y: -16)  // gloss
                         }
                         glyph
-                            .offset(x: action == .play ? 3 : 0)
+                            .offset(x: action == .play ? 1 : 0)  // its weight, not its box, in the center
                         if case .pause(let done?) = action { ring(done) }
                     }
                 }
-                .frame(width: 96, height: 96)
+                .frame(width: 72, height: 72)
                 .background { if focused { FocusRing(skin: skin, shape: Circle()) } }
                 .brightness(configuration.isPressed ? -0.08 : 0)
-                configuration.label.font(skin.heading(18)).foregroundStyle(skin.titleStyle)
+                configuration.label.font(skin.heading(17)).foregroundStyle(skin.titleStyle)
             }
             .contentShape(Rectangle())
         }
@@ -566,9 +566,9 @@ extension MainAction {
 
 extension MainButtonStyle {
     @ViewBuilder fileprivate func ring(_ done: Double) -> some View {
-        let part = Circle().inset(by: 4.5).trim(from: 0, to: done)
+        let part = Circle().inset(by: 4).trim(from: 0, to: done)
         if skin.stone != nil { Carved(.ring).mask { part.stroke(style: .init(lineWidth: 16)).rotationEffect(.degrees(-90)) } }
-        else { part.stroke(down(skin.on), style: .init(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(-90)) }
+        else { part.stroke(down(skin.on), style: .init(lineWidth: 5, lineCap: .round)).rotationEffect(.degrees(-90)) }
     }
 }
 

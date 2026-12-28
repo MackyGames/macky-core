@@ -92,9 +92,9 @@ extension StonePiece {
         case .medallion:
             return [Cut(all, corner: round, bevel: 3, height: -4, worn: 1.6, tone: 0.5, grain: 0.5),
                     Cut(inner(2.6), corner: round, bevel: 1, height: 0, worn: 0.5, light: 1.4, ring: 1.3),   // light all around it
-                    Cut(inner(6), corner: round, bevel: 4, height: 9, worn: 1.4, tone: 1.24, grain: 0.42),
-                    Cut(inner(10.5), height: -1.7, kind: 2),
-                    Cut(inner(22), corner: round, bevel: 2.4, height: -2.8, worn: 0.7, tone: 0.50, grain: 0.36)]
+                    Cut(inner(5.4), corner: round, bevel: 3.2, height: 7, worn: 1.4, tone: 1.24, grain: 0.42),
+                    Cut(inner(8.6), height: -1.6, kind: 2),
+                    Cut(inner(17), corner: round, bevel: 2, height: -2.8, worn: 0.7, tone: 0.50, grain: 0.36)]
         case .ring:
             return [Cut(inner(2.6), corner: round, bevel: 1, height: -1, worn: 0.5, light: 1, ring: 2.2)]
         case .token(let lit):
@@ -266,7 +266,7 @@ static float inside(constant Cut& c, float2 p, float worn) {
         return uv.x < 0 || uv.x > n ? 0. : meander(uv);
     }
     if (c.kind.x == 2) {
-        float2 d = p - c.box.xy - c.box.zw * .5; float r = c.box.z * .5, h = 9, n = round((r - h * .5) * 6.2832 / (h * 8 / 7));
+        float2 d = p - c.box.xy - c.box.zw * .5; float r = c.box.z * .5, h = 7, n = round((r - h * .5) * 6.2832 / (h * 8 / 7));
         return meander(float2((atan2(d.y, d.x) / 6.2832 + .5) * n, (r - length(d)) / h));
     }
     return smoothstep(0., 1., saturate(-sdf(c, p, worn) / c.form.y));
