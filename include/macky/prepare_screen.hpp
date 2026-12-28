@@ -8,6 +8,7 @@
 // recompiler's extra arguments and how to draw one boot-screen frame.
 
 #include "macky/boot_screen.hpp"
+#include "macky/prepare.hpp"
 
 #include <functional>
 #include <string>
@@ -42,6 +43,10 @@ struct ScreenOutcome {
     bool quit = false;         // the user closed the window while waiting
     std::string summary;       // one line for the log
 };
+
+// What to give a Preparer for these params (the helper and the coverage inside the .app included): for a launcher
+// that prepares the game before it opens. false, with the reason in `summary`: nothing can be prepared now.
+bool PrepareOptions(const ScreenParams& params, Options& options, std::string& summary);
 
 // Whether RunPrepareScreen will make the player wait: asked before the bar is laid out, so a launch that builds
 // nothing has no segment for it. Fast (the exe's SHA-256).

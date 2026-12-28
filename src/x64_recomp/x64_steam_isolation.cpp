@@ -192,7 +192,7 @@ uint32_t Now() { return static_cast<uint32_t>(std::time(nullptr)); }
 
 } // namespace
 
-SteamIsolation::SteamIsolation(std::string dir) : root_(std::move(dir)), files_(root_ + "/remote") {
+SteamIsolation::SteamIsolation(std::string dir, bool invites) : root_(std::move(dir)), files_(root_ + "/remote"), invites_(invites) {
     std::error_code ec;
     fs::create_directories(files_, ec);
     if (ec) std::fprintf(stderr, "[steam isolated] cannot create %s: every write will fail\n", files_.c_str());
@@ -296,6 +296,7 @@ SteamIsolation::Result SteamIsolation::Call(const std::string& version, const ch
         if (r) return *r;
     }
     if (MayForward(version, method)) return {true, 0, nullptr};
+    if (invites_ && method && version == "SteamMatchMaking009" && std::strcmp(method, "InviteUserToLobby") == 0) return {true, 0, nullptr};
     if (logged_.insert(version + "::" + (method ? method : "")).second)
         std::fprintf(stderr, "[steam isolated] %s::%s not forwarded to the real Steam\n", version.c_str(), method ? method : "(untyped)");
     const std::string m = method ? method : "";

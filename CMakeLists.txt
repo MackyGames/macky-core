@@ -213,6 +213,8 @@ add_library(macky_core STATIC
     src/dev_console/dev_console_panel.mm
     src/locale/locale.cpp
     src/game_sources/game_sources.cpp
+    src/install/install.cpp
+    src/install/step_lines.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -1458,6 +1460,16 @@ if(MACKY_BUILD_TESTS)
     target_include_directories(test_game_sources PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(test_game_sources PRIVATE -UNDEBUG)
     add_test(NAME game_sources COMMAND test_game_sources)
+
+    # Copying the player's game: resume, cancel, what is refused and uninstall, over synthetic folders.
+    add_executable(test_install tests/test_install.cpp)
+    target_link_libraries(test_install PRIVATE macky_core)
+    target_compile_options(test_install PRIVATE -UNDEBUG)
+    add_test(NAME install COMMAND test_install)
+    add_executable(test_step_lines tests/test_step_lines.cpp)
+    target_link_libraries(test_step_lines PRIVATE macky_core)
+    target_compile_options(test_step_lines PRIVATE -UNDEBUG)
+    add_test(NAME step_lines COMMAND test_step_lines)
 
     add_executable(test_prepare tests/test_prepare.cpp)
     target_link_libraries(test_prepare PRIVATE macky_core)

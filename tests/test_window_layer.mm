@@ -24,6 +24,13 @@
 #include <string>
 #include <unistd.h>
 
+static void TestLauncherFrame() {
+    macky::LauncherFrame f;
+    assert(macky::ParseLauncherFrame("-120.5 80 860 600", f) && f.x == -120.5 && f.y == 80 && f.w == 860 && f.h == 600);
+    for (const char* bad : {"", "1 2 3", "1 2 860 600 5", "1 2 860 nan", "1 2 0 600", "1 2 860 -600", "a b c d"}) assert(!macky::ParseLauncherFrame(bad, f));
+    assert(!macky::ParseLauncherFrame(nullptr, f) && f.w == 860); // a bad value changes nothing
+}
+
 static void TestMapping() {
     using macky::present::MapWindowPointToGame;
     uint32_t gx = 9, gy = 9;
@@ -204,6 +211,7 @@ static void TestDecision() {
 }
 
 int main() {
+    TestLauncherFrame();
     TestMapping();
     TestAspectFit();
     TestSameShapeFills();

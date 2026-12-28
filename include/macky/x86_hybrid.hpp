@@ -483,7 +483,7 @@ public:
     // as the snapshot it was lifted from. LoadLiftedModule defers a module whose image hash matches the exe
     // only with the snapshot laid over it: before that point, the lifted code does not exist in memory.
     void SetDecryptedImageSnapshot(const std::string& path) { decrypted_snapshot_path_ = path; }
-    bool DecryptedCodeReached() const { return decrypted_reached_; }
+    bool DecryptedCodeReached() const { return __atomic_load_n(&decrypted_reached_, __ATOMIC_ACQUIRE); } // any thread
     size_t DeferredLiftedModules() const { return deferred_lifted_.size(); }
     void ClearLiftedFunctions() { lifted_fns_.clear(); lifted_bits_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }

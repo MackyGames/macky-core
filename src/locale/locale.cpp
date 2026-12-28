@@ -415,7 +415,7 @@ std::vector<std::string> MissingUsedKeys(const std::string& src_dir, const std::
     for (const auto& e : fs::recursive_directory_iterator(src_dir)) {
         if (!e.is_regular_file()) continue;
         const std::string ext = e.path().extension().string();
-        if (ext != ".cpp" && ext != ".mm" && ext != ".h" && ext != ".hpp") continue;
+        if (ext != ".cpp" && ext != ".mm" && ext != ".h" && ext != ".hpp" && ext != ".swift") continue;
         const std::string text = ReadWhole(e.path());
         for (std::sregex_iterator it(text.begin(), text.end(), re), end; it != end; ++it) {
             ++seen;

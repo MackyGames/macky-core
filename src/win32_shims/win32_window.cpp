@@ -83,7 +83,9 @@ void HostInput::Post(uint32_t message, uint64_t wparam, uint64_t lparam) {
     std::function<void()> wake;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        events_.push_back(Event{message, wparam, lparam});
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        events_.push_back(Event{message, wparam, lparam,
+                                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count())});
         async_.OnInputMessage(message, static_cast<uint32_t>(wparam), static_cast<uint32_t>(lparam));
         pending_.store(true, std::memory_order_release);
         wake = wake_;
@@ -617,6 +619,21 @@ void WindowManager::RouteHostInputLocked(HostInput* input, uint64_t now_us) {
         m.lparam = e.lparam;
         m.hw = true;
         m.time = now_ms;
+        if (e.message == WM_LBUTTONDOWN || e.message == WM_RBUTTONDOWN || e.message == WM_MBUTTONDOWN) {
+            // A window whose class has CS_DBLCLKS gets the second press as WM_xBUTTONDBLCLK (down + 2). A third press
+            // starts again.
+            auto far = [&](int shift) {
+                return std::abs(static_cast<int16_t>(e.lparam >> shift) - static_cast<int16_t>(last_press_.lparam >> shift)) > kDoubleClickSlop;
+            };
+            const auto cls = classes_.find(w->class_key);
+            if (cls != classes_.end() && (cls->second.style & CS_DBLCLKS) && last_press_.message == e.message &&
+                last_press_.hwnd == to && e.host_ms - last_press_.host_ms <= kDoubleClickMs && !far(0) && !far(16)) {
+                m.message = e.message + 2;
+                last_press_ = {};
+            } else {
+                last_press_ = {e.message, to, e.host_ms, e.lparam};
+            }
+        }
         if (IsMouse(e.message) && e.message != WM_MOUSEWHEEL && e.message != WM_MOUSEHWHEEL) {
             // Client point -> screen point: the cursor position GetCursorPos reports.
             int32_t ox, oy;
