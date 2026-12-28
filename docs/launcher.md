@@ -62,7 +62,7 @@ The launcher and the game are two programs, and macOS cannot share a window betw
 ## A launcher for another game
 
 1. **`launcher/Main.swift`** with a `GameLauncher`. A feature that is not declared is not shown: no `mods`, no mods step; no `packs`, no packs section; a source with `ready: false` is listed as *Coming soon…*; without `playsUnprepared` there is no *Play slower*.
-2. **A skin** (`LauncherSkin`): colors, fonts and shapes. With `pieces` it is drawn with the game's own frames, buttons and textures instead (`SkinPiece` stretches a picture and keeps its corners). Pictures and fonts are read from the player's copy at run time and stay in memory. Never one of them in the repo or in the app: without a copy, the same screens are drawn with shapes and the title is written.
+2. **A skin** (`LauncherSkin`): colors, fonts and shapes. With `stone` everything is carved in the rock of the loading wall instead (`LauncherStone.swift`: each piece is a list of cuts that one Metal shader carves; nothing is taken from the game's pictures but its logo). Pictures and fonts are read from the player's copy at run time and stay in memory. Never one of them in the repo or in the app: without a copy, the same screens are drawn with shapes and the title is written.
 3. **A helper**, `tools/launcher_helper.*`, that answers with step lines:
 
 | Command | Answers |

@@ -6105,6 +6105,8 @@ void TestAomRetoldPrologue() {
             loading.t0 = SDL_GetTicks() / 1000.0;
             loading.plan->Begin("start");
         }
+        const char* state_env = std::getenv("MACKY_X64_AOM_STATE"); // the launcher's: where full screen or window is remembered
+        const std::string state_dir = state_env ? state_env : "";
         int loading_ticks = 0;
         auto tick_loading = [&] {
             if (!loading.overlay) return;
@@ -6118,8 +6120,7 @@ void TestAomRetoldPrologue() {
                 if (auto it = sdl_host.windows.find(loading.hwnd); it != sdl_host.windows.end() && it->second.win && loading.want_w > 0) {
                     int w = 0, h = 0;
                     SDL_GetWindowSize(it->second.win, &w, &h);
-                    if (w != loading.want_w || h != loading.want_h) {
-                        SDL_SetWindowSize(it->second.win, loading.want_w, loading.want_h);
+                    if ((w != loading.want_w || h != loading.want_h) && macky::ResizeWindowForGame(it->second.win, loading.want_w, loading.want_h)) {
                         SDL_GetWindowSize(it->second.win, &it->second.pt_w, &it->second.pt_h);
                         std::fprintf(stderr, "[loading] window %dx%d pt -> %dx%d pt\n", w, h, it->second.pt_w, it->second.pt_h);
                     }
@@ -6195,7 +6196,10 @@ void TestAomRetoldPrologue() {
             }
             tick_loading();
             // The launcher's wall becomes this one: its window is taken once the wall is drawn.
-            if (loading.overlay && loading.window && ++loading_ticks == 3) macky::TakeOverLauncherWindow(loading.window);
+            if (loading.overlay && loading.window && ++loading_ticks == 3) {
+                macky::TakeOverLauncherWindow(loading.window);
+                if (macky::StartInNativeFullscreenIfWanted(loading.window, state_dir, -1)) std::fprintf(stderr, "[x64 window] starting in full screen\n");
+            }
             if (guion) guion->Tick();
             // Up to 8 ms between event polls, but a window call the guest thread queued (RunOnMain blocks it until
             // done) is served at once instead of after the rest of the sleep.
@@ -6210,7 +6214,11 @@ void TestAomRetoldPrologue() {
         if (loading.window) SDL_DestroyWindow(loading.window);
         guest_started.store(false);
         for (auto& [h, e] : sdl_host.windows)
-            if (e.win && (SDL_GetWindowFlags(e.win) & SDL_WINDOW_SHOWN)) { macky::ReturnToLauncherWindow(e.win); break; }
+            if (e.win && (SDL_GetWindowFlags(e.win) & SDL_WINDOW_SHOWN)) {
+                macky::RememberFullscreen(e.win, state_dir); // next start: same state
+                macky::ReturnToLauncherWindow(e.win);
+                break;
+            }
         sdl_host.Cleanup();
     } else {
         r = ex.RunFromEntry(step_budget);
