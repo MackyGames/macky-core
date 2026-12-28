@@ -278,11 +278,14 @@ struct PrepareSteps: View {
         }
     }
 
-    private func badge(_ step: PlayerStep, _ state: PrepareRun.RowState) -> some View {
+    @ViewBuilder private func badge(_ step: PlayerStep, _ state: PrepareRun.RowState) -> some View {
+        if skin.stone != nil { StoneBadge(skin: skin, number: step.rawValue + 1, state: state, side: 28) } else { drawnBadge(step, state) }
+    }
+    private func drawnBadge(_ step: PlayerStep, _ state: PrepareRun.RowState) -> some View {
         let colors = state == .done ? skin.on : state == .waiting ? skin.button : skin.buttonOn
         return ZStack {
             Circle().fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
-            Circle().strokeBorder(skin.rim ?? skin.outline, lineWidth: 1.5)
+            Circle().strokeBorder(skin.outline, lineWidth: 1.5)
             if state == .now || state == .failed { Circle().inset(by: -1.5).stroke(skin.buttonOnEdge, lineWidth: 2.5) }
             switch state {
             case .done: Image(systemName: "checkmark").font(.system(size: 12, weight: .black))
