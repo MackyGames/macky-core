@@ -35,6 +35,11 @@ void EnableNativeFullscreen(SDL_Window* window);
 // what the Metal backend reads to keep the image's proportions). Main thread.
 bool WindowInNativeFullscreen(SDL_Window* window);
 
+// A size the game asks for its own window (SetWindowPos), in points. Not applied in native full screen, where it
+// would shrink the Metal view inside the screen-sized window and leave the picture in a corner. Returns whether
+// the size was applied. Main thread.
+bool ResizeWindowForGame(SDL_Window* window, int pt_w, int pt_h);
+
 // Takes the window to native full screen as the green button does (its own Space, Game Mode). Runs at
 // the next turn of the main run loop (the window must be on screen first); does nothing when the
 // window is already there or EnableNativeFullscreen was not called. Main thread.
