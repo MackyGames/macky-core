@@ -1,5 +1,6 @@
 #include "macky/launcher_helper.hpp"
 
+#include "macky/game_launch.hpp"
 #include "macky/locale.hpp"
 #include "macky/prepare.hpp"
 
@@ -10,7 +11,9 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <thread>
 
@@ -101,6 +104,53 @@ int RunProgram(const std::vector<std::string>& argv, const std::vector<std::stri
         if (tick) tick();
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+}
+
+namespace {
+std::map<std::string, std::string> Values(const std::string& state_dir) {
+    std::map<std::string, std::string> all;
+    std::ifstream in(state_dir + "/launcher.cfg");
+    for (std::string line; std::getline(in, line);) {
+        const size_t eq = line.find('=');
+        if (!line.empty() && line[0] != '#' && eq != std::string::npos) all[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    return all;
+}
+} // namespace
+
+std::string Value(const std::string& state_dir, const std::string& key) {
+    const auto all = Values(state_dir);
+    const auto it = all.find(key);
+    return it == all.end() ? "" : it->second;
+}
+
+bool SetValue(const std::string& state_dir, const std::string& key, const std::string& value) {
+    std::error_code ec;
+    std::filesystem::create_directories(state_dir, ec);
+    auto all = Values(state_dir);
+    all[key] = value.substr(0, value.find('\n'));
+    std::string text = "# What the launcher remembers (MackyGames).\n";
+    for (const auto& [k, v] : all) text += k + "=" + v + "\n";
+    return game::WriteFileAtomic(state_dir + "/launcher.cfg", text);
+}
+
+int Report(steps::Writer& out, const diag::Options& o, const std::string& zip) {
+    namespace fs = std::filesystem;
+    if (!o.exe_path.empty() && diag::BuildZip(o, zip).ok) return out.Done("report"), 0;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / ("macky-report-" + std::to_string(::getpid()));
+    fs::create_directories(dir, ec);
+    std::ifstream in(o.log_path, std::ios::binary);
+    const char* user = std::getenv("USER");
+    std::ofstream(dir / "log.txt") << diag::SanitizeLog(std::string((std::istreambuf_iterator<char>(in)), {}), game::HomeDir(), user ? user : "", o.log_max_lines);
+    std::ofstream info(dir / "info.txt");
+    info << "app=" << o.app_name << "\ngpu=" << diag::DefaultGpuName() << "\n";
+    for (const auto& [k, v] : o.extra_info) info << k << "=" << v << "\n";
+    info.close();
+    const int status = RunProgram({"/usr/bin/ditto", "-c", "-k", dir.string(), zip}, {}, "");
+    fs::remove_all(dir, ec);
+    if (status != 0) return out.Failed("report", "write_error"), 1;
+    return out.Done("report"), 0;
 }
 
 } // namespace macky::helper

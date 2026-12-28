@@ -35,6 +35,7 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
 
     private let helper: URL
     private let arguments: (_ command: String) -> [String]
+    private(set) var isInstallingTools = false // Apple's window is open
     private var run: HelperRun?
     private var watching = false                // the work is another launcher's (or MackyStore's): this one shows it
     @ObservationIgnored private var looking: Task<Void, Never>?
@@ -86,7 +87,8 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
         phase = .running; fraction = nil; notice = ""
         Task {
             let end = await now.finish { self.read($0) }
-            run = nil; fraction = nil
+            run = nil
+            if end != .cancelled { fraction = nil }  // paused: how far it was stays in view
             switch end {
             case .done: phase = .ready; current = ""
             case .cancelled: phase = .paused
@@ -106,7 +108,9 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     /// Apple's own installer asks for the approval. When the tools are there the preparation goes on by itself.
     func installTools() {
         looking?.cancel()
+        isInstallingTools = true
         looking = Task {
+            defer { isInstallingTools = false }
             _ = await HelperRun(helper: helper, arguments: arguments("install_tools")).finish()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
@@ -278,7 +282,7 @@ struct PrepareSteps: View {
         let colors = state == .done ? skin.on : state == .waiting ? skin.button : skin.buttonOn
         return ZStack {
             Circle().fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
-            Circle().strokeBorder(skin.outline, lineWidth: 1.5)
+            Circle().strokeBorder(skin.rim ?? skin.outline, lineWidth: 1.5)
             if state == .now || state == .failed { Circle().inset(by: -1.5).stroke(skin.buttonOnEdge, lineWidth: 2.5) }
             switch state {
             case .done: Image(systemName: "checkmark").font(.system(size: 12, weight: .black))
@@ -286,7 +290,7 @@ struct PrepareSteps: View {
             default: Text(verbatim: "\(step.rawValue + 1)").font(skin.heading(14))
             }
         }
-        .foregroundStyle(skin.onButton)
+        .foregroundStyle(state == .waiting ? skin.onButton : skin.onMark)
         .frame(width: 28, height: 28)
     }
 }

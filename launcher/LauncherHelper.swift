@@ -44,11 +44,15 @@ final class HelperRun: Sendable {
             Thread.detachNewThread {
                 var rest = Data()
                 while case let chunk = pipe.fileHandleForReading.availableData, !chunk.isEmpty {
-                    rest.append(chunk)
-                    while let end = rest.firstIndex(of: 0x0A) {
-                        if let line = HelperLine(rest[rest.startIndex..<end]) { continuation.yield(line) }
-                        rest = Data(rest[rest.index(after: end)...])
+                    // Only what just came is searched: a picture is a line of several megabytes.
+                    var from = chunk.startIndex
+                    while let end = chunk[from...].firstIndex(of: 0x0A) {
+                        rest.append(chunk[from..<end])
+                        if let line = HelperLine(rest) { continuation.yield(line) }
+                        rest = Data()
+                        from = chunk.index(after: end)
                     }
+                    rest.append(chunk[from...])
                 }
                 process.waitUntilExit()
                 continuation.finish()

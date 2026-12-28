@@ -1,6 +1,7 @@
 // What every launcher's helper answers the same way (docs/launcher.md, "A launcher for another game").
 #pragma once
 
+#include "macky/diag_export.hpp"
 #include "macky/step_list.hpp"
 
 #include <string>
@@ -28,5 +29,16 @@ int InstallTools(steps::Writer& out);
 // it could not start or a signal ended it. `tick` is called about five times per second.
 int RunProgram(const std::vector<std::string>& argv, const std::vector<std::string>& extra_env, const std::string& log,
                const std::function<void()>& tick = {});
+
+// What a launcher remembers: <state>/launcher.cfg, "key=value" lines ("root", "setup", "log"...). "" = not there.
+std::string Value(const std::string& state_dir, const std::string& key);
+bool SetValue(const std::string& state_dir, const std::string& key, const std::string& value);
+
+// "play" becomes the game, so its exit status is the game's; these two say that it did not even start.
+enum class PlayRefused { NotReady = 75, StoreClosed = 76 };
+
+// "report": a .zip with the last log, without names or paths, and what the diagnostic export has. Before the first
+// start there is only the log and this Mac.
+int Report(steps::Writer& out, const diag::Options& options, const std::string& zip);
 
 } // namespace macky::helper

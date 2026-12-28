@@ -41,6 +41,26 @@ int main() {
         assert(t.find("\"code\":\"es\"") != std::string::npos);
     }
 
+    // What the launcher remembers: one value never loses another, and a line break never makes a new one.
+    assert(helper::Value(dir + "/state", "root").empty());
+    assert(helper::SetValue(dir + "/state", "root", "/a b/c=d") && helper::SetValue(dir + "/state", "setup", "1\nlog=0"));
+    assert(helper::Value(dir + "/state", "root") == "/a b/c=d" && helper::Value(dir + "/state", "setup") == "1" && helper::Value(dir + "/state", "log").empty());
+
+    // A report before the first start: only the log, without what may be a sign-in.
+    {
+        write("game.log", "open https://login.example.com/a?code=SECRET\n");
+        diag::Options o;
+        o.app_name = "Test";
+        o.log_path = dir + "/game.log";
+        std::FILE* f = std::fopen((dir + "/lines").c_str(), "w");
+        steps::Writer out(f);
+        assert(helper::Report(out, o, dir + "/report.zip") == 0);
+        std::fclose(f);
+        assert(helper::RunProgram({"/usr/bin/ditto", "-x", "-k", dir + "/report.zip", dir + "/report"}, {}, "") == 0);
+        assert(Read(dir + "/report/log.txt") == "open https://login.example.com/a?<removed>\n");
+        assert(Read(dir + "/report/info.txt").find("app=Test\n") == 0);
+    }
+
     // A program: its environment, its output, its exit status.
     const std::string log = dir + "/log";
     ::setenv("MACKY_TEST_X", "old", 1);

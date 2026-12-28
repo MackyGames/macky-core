@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
+#include <set>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -207,6 +209,28 @@ int main() {
     const V missing = MissingUsedKeys((root / "src").string(), (root / "locale").string(), "macky", &used);
     for (const auto& k : missing) std::fprintf(stderr, "key used in the code but missing in en.strings: %s\n", k.c_str());
     CHECK(missing.empty() && used > 20);
+    // The shared launcher asks by the end of the key: t("back"), act("start"), say("welcome") for its title and its text.
+    // What only a game can say is in the game's table, under its own prefix.
+    {
+        const std::set<std::string> of_the_game = {"name", "packs", "pack_count", "see_packs", "pc_detail", "mods_row_detail", "mods_row_later"};
+        std::ifstream table(root / "locale/en.strings");
+        const auto english = macky::locale::ParseStrings(std::string(std::istreambuf_iterator<char>(table), {}));
+        const std::regex call("\\b(t|act|to|say)\\(\"([a-z0-9_]+)\"");
+        size_t asked = 0;
+        for (const auto& file : fs::directory_iterator(root / "launcher")) {
+            std::ifstream in(file.path());
+            const std::string code(std::istreambuf_iterator<char>(in), {});
+            for (std::sregex_iterator m(code.begin(), code.end(), call), end; m != end; ++m)
+                for (const char* tail : (*m)[1] == "say" ? std::vector<const char*>{"_title", "_text"} : std::vector<const char*>{""}) {
+                    const std::string key = (*m)[2].str() + tail;
+                    if (of_the_game.count(key) || key.back() == '_') continue;
+                    ++asked;
+                    if (!english.count("macky.launcher." + key)) std::fprintf(stderr, "text of the launcher that is not in en.strings: %s (%s)\n", key.c_str(), file.path().filename().c_str());
+                    CHECK(english.count("macky.launcher." + key));
+                }
+        }
+        CHECK(asked > 150);
+    }
 
     // The validator itself catches broken tables.
     {

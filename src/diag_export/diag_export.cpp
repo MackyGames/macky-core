@@ -200,6 +200,14 @@ std::string Sha256File(const std::string& path) {
     return hex;
 }
 
+// What comes after the ? or # of an address may be a sign-in.
+static void CutAddresses(std::string& l) {
+    for (size_t at = l.find("://"); at != std::string::npos; at = l.find("://", at + 3)) {
+        const size_t end = std::min(l.find_first_of(" \t\r\"'<>", at), l.size()), query = l.find_first_of("?#", at);
+        if (query < end) l.replace(query, end - query, "?<removed>");
+    }
+}
+
 std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name, size_t max_lines) {
     // Keep the last max_lines lines first (cheaper), cap absurdly long ones.
     std::vector<std::string> lines;
@@ -217,6 +225,7 @@ std::string SanitizeLog(const std::string& text, const std::string& home_dir, co
         ReplaceSegment(l, "/Volumes/", "/Volumes/<volume>", "/\"'\t\r:");
         if (user_name.size() >= 3) ReplaceAll(l, user_name, "<usuario>");
         ReplaceEmails(l);
+        CutAddresses(l);
         out += l;
         out += '\n';
     }

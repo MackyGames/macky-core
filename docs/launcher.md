@@ -1,6 +1,6 @@
 # The launcher of a game
 
-Every game opens on its own launcher: the first time it installs the player's copy (a wizard), after that it plays it. The layout is the same in every game; only the skin, the packs and the texts are the game's. The Sims 2 is the first one: `sims2-mac/launcher/` and `sims2-mac/docs/launcher.md`.
+Every game opens on its own launcher: the first time it finds or installs the player's copy and prepares it, after that it plays it. **Everything is macky-core's**: the window, the first run, the screens, the states, the settings and the texts. It was written for The Sims 2 and moved here. A game only declares which copies it takes, what it supports, and how it looks. The Sims 2 (`sims2-mac/launcher/`) and Age of Mythology: Retold (`aomretold-mac/launcher/`) are the two examples.
 
 | Piece | Where | What it does |
 |---|---|---|
@@ -9,7 +9,10 @@ Every game opens on its own launcher: the first time it installs the player's co
 | Copying the game | `macky/install.hpp` | Copies the original, resumes after a quit, a full disk or an unplugged one, and uninstalls. The original is only read; only a folder marked as ours is ever deleted |
 | Lines | `macky/step_lines.hpp` | One JSON object per line: `{"step","state","done","total",...}`. States: `running`, `done`, `failed` (with `error`), `cancelled`. SIGTERM stops a step and keeps what is finished |
 | Wizard | `launcher/LauncherPrepare.swift` | `PrepareRun` (state of the step list) and `PrepareSteps`, the four steps the player sees: *Your copy*, *Apple's tools*, *Prepare the game*, *Play*. A state of the launcher, never another window |
-| A whole launcher | `launcher/LauncherGame.swift` | Home, copy, settings, preparation and playing, for a game played from its store's folder. The game brings a `GameLauncher`: name, helper and skin. First one: `aomretold-mac/launcher/Main.swift` |
+| What a game declares | `launcher/LauncherGame.swift` | `GameLauncher`: name, helper, sources of the copy (ready or coming soon), packs, mods, settings, skin and pictures. `run()` opens it |
+| What it knows and does | `launcher/LauncherModel.swift` | `GameModel`: copies, disks, copying, preparing, playing, settings, report |
+| The first run | `launcher/LauncherWizard.swift` | Every screen, from the welcome to Play |
+| After it | `launcher/LauncherHome.swift` | Home, packs, your copy with the *Installation* steps, settings and legal notice |
 | Updating the app | `launcher/LauncherUpdate.swift`, `macky/app_update.hpp` | [app-update.md](app-update.md) |
 | Common commands of a helper | `macky/launcher_helper.hpp` | `texts`, `install_tools`, the *tools* step and running a program of the app that can be stopped |
 | Checking the copy | `macky/copy_check.hpp` | Finds it in Steam's libraries; missing, incomplete, updating, older, newer; disk space added up per volume |
@@ -21,7 +24,7 @@ Every game opens on its own launcher: the first time it installs the player's co
 2. **Your copy**: what is on this Mac is found first; the player only chooses. What cannot be used yet is shown disabled.
 3. **Location**, only when more than one disk has room.
 4. **Copy**: Pause, Cancel and Continue in view. Closing the app keeps what was copied.
-5. **Mods**: a stop that only the player ends, because mods must be in place before preparing.
+5. **Mods**, only in a game that has them: a stop that only the player ends, because mods must be in place before preparing.
 6. **Prepare**, then **Play**. From then on the app opens on the launcher with its menu: home, packs, your copy and settings.
 
 ## The list of steps
@@ -58,12 +61,25 @@ The launcher and the game are two programs, and macOS cannot share a window betw
 
 ## A launcher for another game
 
-1. A helper, `tools/launcher_helper.*`, that answers with step lines. Reuse the command names of The Sims 2 (`steps`, `prepare`, `install_tools`, `update_check`, `update`; and, when the copy is installed by us, `scan`, `check`, `copy`, `remove`; `settings`, `set`, `texts`, `before_play`, `report`) so MackyStore can drive any game the same way.
-2. A `LauncherSkin` with pictures read from the player's copy at run time. Never a picture of the game in the repo: without a copy the title is written as text.
-3. Its own texts, `<game>.launcher.*`, in every language of the game. `macky::locale::MissingUsedKeys` also reads `L("...")` in `.swift` files.
-4. In CMake, compile the shared files together with the game's, and make the launcher the `CFBundleExecutable`. The game stays next to it in `Contents/MacOS`.
+1. **`launcher/Main.swift`** with a `GameLauncher`. A feature that is not declared is not shown: no `mods`, no mods step; no `packs`, no packs section; a source with `ready: false` is listed as *Coming soon…*; without `playsUnprepared` there is no *Play slower*.
+2. **A skin** (`LauncherSkin`): colors, fonts and shapes. With `pieces` it is drawn with the game's own frames, buttons and textures instead (`SkinPiece` stretches a picture and keeps its corners). Pictures and fonts are read from the player's copy at run time and stay in memory. Never one of them in the repo or in the app: without a copy, the same screens are drawn with shapes and the title is written.
+3. **A helper**, `tools/launcher_helper.*`, that answers with step lines:
 
-5. Name the helper in `Info.plist` (`MackyHelper`): that is how MackyStore finds the game. The launcher answers `--opens` (starts without a window and ends well if it could).
+| Command | Answers |
+|---|---|
+| `scan`, `check <folder>` | `{"result":"copy","state","source","root","exe","bytes","packs","in_place","installed","unfinished","origin"}`; `scan` also `{"result":"steam","has_library","downloaded"}`. `state`: `ok`, `not_the_game`, `incomplete`, `updating`, `too_old`, `too_new`, `unsupported`, `not_for_players` |
+| `steps`, `prepare`, `install_tools` | the list of steps, above |
+| `play [slower]` | becomes the game. Exit 75 or 76 (`helper::PlayRefused`): it did not start |
+| `settings`, `set <key> <value>` | `{"result":"settings","root","state_dir","setup","language","language_choice","log","surround","fullscreen","share","share_asked"}`; only what the game supports |
+| `art <root> [language]` | `{"result":"picture","name","png"}`, `{"result":"font","name","data"}` |
+| `texts <folder>` | `helper::Texts` |
+| `report <log> <zip>` | `helper::Report`: the log without names, paths or the query of any address |
+| `update_check`, `update` | [app-update.md](app-update.md) |
+| `copy <root> <dest> <source>`, `remove <dest>`, `unpack <zip> <folder>` | only when the copy is installed by us |
+
+4. **Texts:** the shared ones are `macky.launcher.*` in `locale/`. A game says it its own way with the same end of the key and its prefix: `sims2.launcher.welcome_text` wins over `macky.launcher.welcome_text`. Its own are the name (when it changes with the language), packs, mods and its legal line.
+5. **CMake:** compile `macky-core/launcher/*.swift` with the game's, and make the launcher the `CFBundleExecutable`. The game stays next to it in `Contents/MacOS`. Name the helper in `Info.plist` (`MackyHelper`): that is how MackyStore finds the game.
+6. **Check it:** `<launcher> --shots <folder>` writes every screen and state, and fails when a text is missing. `--opens` starts without a window and ends well if it could.
 
 ## Rules
 
