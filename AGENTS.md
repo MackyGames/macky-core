@@ -56,6 +56,24 @@ C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static reco
 - **`docs/sintomas.md` lives here but belongs to the whole org:** any repo adds rows.
 - **The CPU translator is a base that each game adapts, on x86 and on x64.** `macky_recomp` (x86: static, coverage or the union; x64: `.pdata` and whatever the game contributes) is not imposed the same way on everyone: each game tests with its script, picks the mode that works for it, fixes the errors it reports and sends to core only what improves the translator for everyone (with a test and a row in `docs/sintomas.md`). Sims 2 stays on its coverage module (Esteban's decision, 2026-12-09).
 
+## Versions and releases
+
+Decided by Esteban on 2026-12-28. It applies the org convention (`kb get CONVENTIONS#releases-and-versioning`: SemVer, tags `vX.Y.Z`, release-please) to this repo.
+
+- **One package, one version:** the whole source of `macky-core` (library, shared launcher, `macky_recomp` and tools). The parts change together, so they never get versions of their own. A release carries source code and notes: **never binaries, nor anything translated or taken from a game**. A game's app is released in that game's repo, with its own version. Signed seeds are separate (tags `seed-<sha12>` in each game's repo).
+- **What each number means before 1.0.0:**
+
+  | Number | Goes up when | Commit |
+  |---|---|---|
+  | `0.X.0` | A game has to change its code or translate its executable again (public headers, `ModuleAbiVersion`, launcher contract) | `feat!:`, `fix!:` or a `BREAKING CHANGE:` footer that says what the game must do |
+  | `0.x.Y` | Anything else that is new, fixed or faster | `feat:`, `fix:`, `perf:` |
+  | `1.0.0` | A game works for players. Esteban decides it | `Release-As: 1.0.0` footer |
+
+  `docs`, `chore`, `test`, `refactor`, `ci` and `build` do not make a release on their own and do not show in the notes. A commit without a conventional type (`gpu: …`, `x64: …`) is lost from the notes: write `fix(gpu): …`.
+- **How a release comes out:** `.github/workflows/release-please.yml` keeps one release PR open with the next version and `CHANGELOG.md`. Merging it publishes the tag and the Release, so it is merged **only when Esteban asks for it**. Nobody edits the version or `CHANGELOG.md` by hand.
+- **Before merging the release PR:** `tools/macky test` green on the Mac (GitHub has no Metal 4). Then add to the PR's description, right under the version heading, what the notes cannot know: a summary of two or three sentences for anyone, **Tested with** (macOS, Mac, test result, commit of each game) and **Known problems**. That text becomes the Release. Do it last: a new push to `main` can rewrite the description.
+- **Games:** each one records the `macky-core` version it works with, in its own repo.
+
 ## Shared cache and signed seeds (for all games)
 
 The cycle that closes "Preparing the game" without reinstalling: testers send what they learned, and the signed seeds come back to everyone. Details, privacy, limits and the exact Cloudflare commands: [infra/cache-worker/README.md](infra/cache-worker/README.md).
