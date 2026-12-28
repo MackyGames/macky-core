@@ -326,9 +326,14 @@ int CheckCommand(steps::Writer& out, const Options& o) {
 }
 
 int InstallCommand(steps::Writer& out, const Options& o) {
+    // Both folders, before the locks: an app that never prepared anything (MackyStore) has none of them.
+    const fs::path prepare = fs::path(o.work_dir).parent_path() / "prepare";
+    std::error_code ec;
+    fs::create_directories(o.work_dir, ec);
+    fs::create_directories(prepare, ec);
     const steps::Lock lock(o.work_dir + "/update.lock");
     if (!lock.Held()) return out.Failed("update", "already_running"), 1;
-    const steps::Lock preparing(fs::path(o.work_dir).parent_path().string() + "/prepare/preparing.lock");
+    const steps::Lock preparing((prepare / "preparing.lock").string());
     if (!preparing.Held()) return out.Failed("update", "already_running"), 1;
     out.Running("update");
     const auto end = Install(o, [&](uint64_t done, uint64_t total, const std::string& detail) { out.Running("update", done, total, detail); });

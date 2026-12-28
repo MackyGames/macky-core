@@ -90,6 +90,22 @@ int main(int argc, char** argv) {
     };
     update::Release r;
 
+    // The helper's command in an app that never prepared anything: its folders are not there yet. While the game is
+    // being prepared it waits for another moment.
+    MakeApp(app, 1, "good");
+    publish(2, "good");
+    {
+        std::FILE* quiet = std::fopen("/dev/null", "w");
+        steps::Writer out(quiet);
+        assert(!fs::exists(t / "state") && update::InstallCommand(out, o) == 0 && build() == 2);
+        publish(3, "good");
+        {
+            const steps::Lock preparing((t / "state/prepare/preparing.lock").string());
+            assert(preparing.Held() && update::InstallCommand(out, o) == 1 && build() == 2);
+        }
+        std::fclose(quiet);
+    }
+
     // A normal update, and nothing to do the second time.
     MakeApp(app, 1, "good");
     publish(2, "good");

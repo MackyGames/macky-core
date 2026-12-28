@@ -94,7 +94,19 @@ std::string GuestUtf16ToUtf8(const std::u16string& s) {
     return out;
 }
 
+namespace {
+MessageBoxFilter& Filter() {
+    static MessageBoxFilter fn;
+    return fn;
+}
+}  // namespace
+
+void SetMessageBoxFilter(MessageBoxFilter fn) { Filter() = std::move(fn); }
+
 int HostMessageBox(const std::string& text, const std::string& caption, uint32_t utype, const char* policy_override) {
+    if (Filter()) {
+        if (const int id = Filter()(text, caption, utype)) return id;
+    }
     const MsgBoxSpec spec = DecodeMessageBoxType(utype);
     const MsgBoxPolicy policy = ParseMsgBoxPolicy(policy_override ? policy_override : std::getenv("MACKY_MSGBOX"));
     if (!policy.ask) {

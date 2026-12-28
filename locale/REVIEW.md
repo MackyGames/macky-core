@@ -42,11 +42,11 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 
 ## New keys: "Preparing the game" (2026-12-01)
 
-`macky.prepare.*` in the 22 languages, translated by Claude from English, **all to review**. Check: that "Command Line Tools" and the **I** / Space key are understood, and that the waiting text does not get cut off in `de`, `fi`, `hu`.
+`macky.prepare.*` in the 27 languages, translated by Claude from English, **all to review**. Check: that "Command Line Tools" and the **I** / Space key are understood, and that the waiting text does not get cut off in `de`, `fi`, `hu`.
 
 ## New keys: closing without losing the saved game (2026-12-02)
 
-`macky.close.*` (4 texts: title with the game's name, explanation, "Keep waiting", "Quit without saving") in the 22 languages, translated by Claude from English, **all to review**. Check: that the destructive button says clearly that unsaved progress is lost, that the title works with `{0}` = game name (in `hu` it is "A(z) {0}…"; in `ko` "은(는)") and that it does not get cut off in `de`, `fi`, `hu`.
+`macky.close.*` (4 texts: title with the game's name, explanation, "Keep waiting", "Quit without saving") in the 27 languages, translated by Claude from English, **all to review**. Check: that the destructive button says clearly that unsaved progress is lost, that the title works with `{0}` = game name (in `hu` it is "A(z) {0}…"; in `ko` "은(는)") and that it does not get cut off in `de`, `fi`, `hu`.
 
 ## New keys: developer console, frame time, counters, pending items and log filter (2026-12-06)
 
@@ -54,7 +54,7 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 
 ## New keys: loading screens (2026-12-26)
 
-9 `macky.loading.*` texts (stage names, counts, first-time note, graphics failure) shared by the loading screens, in the 22 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
+10 `macky.loading.*` texts (stage names, `steam` while the protection of a Steam copy unlocks the exe, counts, first-time note, graphics failure) shared by the loading screens, in the 27 languages, translated by Claude from English, **all to review**. `graphics_n` says "visual effects" instead of "shaders" so a non-technical player understands it. Check: that each status fits on one line (`de`, `fi`, `hu`) and that "copy of the game" reads naturally.
 
 ## New keys: the launcher every game shares (2026-12-27)
 
