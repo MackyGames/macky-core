@@ -292,6 +292,27 @@ static void TestPreparer(const fs::path& tmp) {
         Plan plan = p.Evaluate();
         assert(plan.decision.reason == Reason::NoCoverage && plan.interpreter_only && !plan.tools_missing);
     }
+    // 6b. whole_program needs no coverage: builds with the extra arguments only, and leaves no objects behind.
+    {
+        const fs::path h = tmp / "fake_static.sh";
+        Write(h, "#!/bin/sh\nst=0\n"
+                 "while [ $# -gt 0 ]; do case \"$1\" in --out) out=\"$2\"; shift;; --work-dir) work=\"$2\"; shift;; "
+                 "--coverage) exit 4;; --static) st=1;; esac; shift; done\n"
+                 "[ $st = 1 ] || exit 5\nmkdir -p \"$work\" && echo obj > \"$work/a.o\"\nprintf module > \"$out\"\n");
+        fs::permissions(h, fs::perms::owner_all);
+        Options o = MakeOptions(tmp, "p6b", h.string());
+        o.recomp_args = {"--static"};
+        o.whole_program = true;
+        Preparer p(o);
+        Plan plan = p.Evaluate();
+        assert(plan.decision.reason == Reason::NoModule && plan.must_wait && plan.build_possible);
+        assert(p.Start() && p.Finish());
+        assert(p.ModuleToLoad() == o.module_path && Read(o.module_path) == "module");
+        for (const auto& it : fs::directory_iterator(fs::path(o.state_dir) / "prepare"))
+            assert(it.path().filename().string().rfind("work", 0) != 0);
+        Plan next = Preparer(o).Evaluate();
+        assert(next.decision.reason == Reason::UpToDate && next.module_to_load == o.module_path);
+    }
     // 7. No helper (outside a bundle): interpreter.
     {
         Options o = MakeOptions(tmp, "p7", "");

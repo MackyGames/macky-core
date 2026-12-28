@@ -525,6 +525,9 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     next_synth_tramp_ = kTrampolineBase + 0x10000u;
     decrypted_reached_ = false;
     deferred_lifted_.clear();
+    memory_module_pages_.clear();
+    DropMemoryModules(0);
+    memory_modules_translated_ = 0;
     guest_modules_.clear();
     pending_dll_inits_.clear();
     dll_tls_.clear();
@@ -1447,9 +1450,15 @@ bool X86HybridExecutor::DispatchWrappedImport(TrampSlot& slot, HybridCpuState& c
 void X86HybridExecutor::OnDecryptedCodeReached() {
     __atomic_store_n(&decrypted_reached_, true, __ATOMIC_RELEASE);
     const PeSection* text = pe_ ? pe_->FindSectionByName(".text") : nullptr;
+    DropMemoryModules(0); // the protection's module did its work; the exe's own module takes the entry bitmap
     if (!text || text->raw_size == 0) return;
     std::vector<uint8_t> live(text->raw_size);
     if (!ReadGuestBytes(image_base_ + text->virtual_address, live.data(), live.size())) return;
+    if (!text_modified_) {
+        const uint8_t* file = pe_->DataAtVa(image_base_ + text->virtual_address, text->raw_size);
+        text_modified_ = !file || std::memcmp(file, live.data(), live.size()) != 0;
+        if (!text_modified_) return; // an exe whose .text was never encrypted
+    }
     const uint32_t live_hash = SnapshotBytesHash(live.data(), live.size());
     if (!decrypted_snapshot_path_.empty()) {
         ImageSnapshot old;
@@ -1481,8 +1490,10 @@ void X86HybridExecutor::OnDecryptedCodeReached() {
 
 bool X86HybridExecutor::RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name,
                                          HybridCpuState& cpu) {
-    // First import from the exe's own .text after the protection rewrote it: its code now exists.
-    if (!decrypted_reached_ && text_modified_ && (!decrypted_snapshot_path_.empty() || !deferred_lifted_.empty()) &&
+    if (memory_module_translator_ && !decrypted_reached_) MaybeTranslateMemoryModule(import_return_va_);
+    // First import from the exe's own .text after the protection rewrote it: its code now exists. Native code
+    // of a memory module writes .text without the interpreter seeing it.
+    if (!decrypted_reached_ && (text_modified_ || memory_modules_translated_ != 0) && (!decrypted_snapshot_path_.empty() || !deferred_lifted_.empty()) &&
         import_return_va_ - text_va_start_ < text_va_end_ - text_va_start_)
         OnDecryptedCodeReached();
     auto* it = &entry;
@@ -1666,6 +1677,10 @@ uint32_t X86HybridExecutor::CurrentThreadId() const {
 void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries) {
     if (!call) return;
     for (uint32_t va : entries) lifted_fns_[va] = call;
+    RebuildLiftedBitmap();
+}
+
+void X86HybridExecutor::RebuildLiftedBitmap() {
     // Bitmap over [min, max] of every registered VA: RunLoop tests one bit per interpreted
     // instruction and only hashes into lifted_fns_ when it is set (function entries).
     uint32_t lo = UINT32_MAX, hi = 0;

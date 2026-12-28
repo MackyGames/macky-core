@@ -3842,7 +3842,7 @@ constexpr uint32_t kDevCreateAdditionalSwapChain = 13, kDevGetNumberOfSwapChains
 constexpr uint32_t kScGetBackBuffer = 5, kScGetDisplayMode = 7, kScGetPresentParameters = 9, kScPresent = 3;
 
 struct Pres {
-    uint32_t bb[3]{}, sc = 0, sc2 = 0, extra_bb = 0;
+    uint32_t bb[3]{}, sc = 0, sc2 = 0, extra_bb = 0, hwnd = 0;
 };
 
 void WritePp(Script& s, Env& env, uint32_t w, uint32_t h, uint32_t count, uint32_t swap, uint32_t windowed, uint32_t interval) {
@@ -3900,6 +3900,41 @@ void BuildPresentationScript(Script& s, Env& env) {
     bad(2u, 3u, 0u, "COPY with 2 back buffers");
     bad(4u, 1u, 0u, "4 back buffers");
     bad(1u, 1u, 3u, "PresentationInterval 3");
+
+    // ---- Windowed 0x0 is the client area of the device window, read again on every Reset (wined3d
+    // swapchain_state_init; the Steam build of The Sims 2 creates its device this way).
+    s.Host([&env] {
+        macky::win32wnd::Window w;
+        w.client_is_window = true;
+        w.w = 1604; w.h = 1008;
+        pr.hwnd = static_cast<uint32_t>(env.e.Windows().CreateWindow(w));
+        assert(pr.hwnd);
+    });
+    auto fit = [&s, &env](int32_t w, int32_t h, uint32_t want_w, uint32_t want_h) {
+        s.Host([&env, w, h] {
+            std::lock_guard<std::mutex> lock(env.e.Windows().Mutex());
+            macky::win32wnd::Window* win = env.e.Windows().FindLocked(pr.hwnd);
+            assert(win);
+            win->w = w; win->h = h;
+        });
+        WritePp(s, env, 0u, 0u, 1u, 1u, 1u, 0u);
+        s.Host([&env] { env.e.WriteGuestU32(env.pp + 28u, pr.hwnd); });
+        s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+        s.Host([&env, want_w, want_h] { assert(env.U32(env.pp) == want_w && env.U32(env.pp + 4u) == want_h); });
+        ExpectViewport(s, env, 0, 0, want_w, want_h, 0.0f, 1.0f, "Reset 0x0 viewport");
+    };
+    fit(1604, 1008, 1604u, 1008u);
+    fit(1280, 720, 1280u, 720u); // the window was resized
+    fit(0, 0, 8u, 8u);           // empty client area
+    // A size the game does give stays, whatever the window measures.
+    WritePp(s, env, 320u, 200u, 1u, 1u, 1u, 0u);
+    s.Host([&env] { env.e.WriteGuestU32(env.pp + 28u, pr.hwnd); });
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+    s.Host([&env] { assert(env.U32(env.pp) == 320u && env.U32(env.pp + 4u) == 200u); });
+    s.Host([&env] {
+        env.e.Windows().RemoveWindow(pr.hwnd);
+        std::cout << "[test_d3d9_bridge] windowed Reset 0x0 = client area of the device window OK.\n";
+    });
 
     // ---- BackBufferCount 3, FLIP: Reset reads it back, GetBackBuffer(0..2) are three distinct surfaces.
     WritePp(s, env, 64u, 48u, 3u, 2u, 1u, 0u);
@@ -4003,6 +4038,25 @@ void BuildPresentationScript(Script& s, Env& env) {
     WritePp(s, env, 640u, 480u, 1u, 1u, 1u, 0u);
     s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
     s.Host([] { std::cout << "[test_d3d9_bridge] PRES-01/03, DEV-06, DEV-11: present parameters, swap chain buffers and rotation, display mode OK.\n"; });
+}
+
+// CreateDevice with a windowed 0x0 back buffer: the client area of the focus window (hDeviceWindow 0). Runs last:
+// a new device takes over the host's one layer from the devices of the other scripts.
+void BuildCreateWindowedSizeScript(Script& s, Env& env) {
+    static uint32_t hwnd = 0;
+    s.Host([&env] {
+        macky::win32wnd::Window w;
+        w.client_is_window = true;
+        w.w = 1604; w.h = 1008;
+        hwnd = static_cast<uint32_t>(env.e.Windows().CreateWindow(w));
+    });
+    WritePp(s, env, 0u, 0u, 1u, 1u, 1u, 0u);
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, hwnd, 0x20u, env.pp, env.out}; });
+    s.Host([&env] {
+        assert(env.U32(env.pp) == 1604u && env.U32(env.pp + 4u) == 1008u && env.U32(env.pp + 28u) == hwnd);
+        env.e.Windows().RemoveWindow(hwnd);
+        std::cout << "[test_d3d9_bridge] windowed CreateDevice 0x0 = client area of the focus window OK.\n";
+    });
 }
 
 // GetFrontBufferData on the Metal device: a GPU clear, Present, then the pixels read back from the GPU.
@@ -6453,6 +6507,7 @@ int main(int argc, char** argv) {
     pvvs::SwvpScript(script, env);
     pvvs::FailureLogScript(script, env);
     BuildUnlitNoDiffuseScript(script, env, gpu_ok);
+    BuildCreateWindowedSizeScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

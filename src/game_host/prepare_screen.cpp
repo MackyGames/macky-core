@@ -78,7 +78,8 @@ bool PrepareOptions(const ScreenParams& params, Options& o, std::string& summary
             summary = "prepare: no decrypted code yet (saved at the first validated launch)";
             return false;
         }
-        o.recomp_args = {"--image-snapshot", params.image_snapshot};
+        o.recomp_args = {"--image-snapshot", params.image_snapshot, "--static"};
+        o.whole_program = true;
         const std::string exe = params.exe_path, snap_path = params.image_snapshot;
         o.image_hash = [exe, snap_path]() -> uint32_t {
             PeImage pe;
