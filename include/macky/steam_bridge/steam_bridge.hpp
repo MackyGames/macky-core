@@ -133,6 +133,10 @@ std::optional<AppId_t> ResolveAppId(const std::string& app_dir);
 // dlopen + dlsym of the client. Fails with a message if the file, the arm64 slice or a symbol is missing.
 bool LoadSteamClient(const std::string& path, ClientLibrary* out, std::string* error);
 
+// Which of these apps or DLC the signed-in account owns. Without an AppID, so Steam does not show the player as playing.
+// nullopt when Steam cannot answer (closed, still starting, nobody signed in): it is never "owns none".
+std::optional<std::vector<AppId_t>> OwnedApps(const std::vector<AppId_t>& ids, const Config& config = {});
+
 void Configure(const Config& config);
 Status GetStatus();
 

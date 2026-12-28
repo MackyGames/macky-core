@@ -30,6 +30,11 @@ struct GamePack: Identifiable {
     let id: String, name: String, group: String
 }
 
+extension EnvironmentValues {
+    /// Around `picture`: something is advancing now, so it may move. Paused, done or in a capture, it stays still.
+    @Entry var isWorking = false
+}
+
 /// How the player should read a picture that explains a state.
 enum PictureMood { case looking, asking, waiting, missing }
 
@@ -46,6 +51,7 @@ enum PictureMood { case looking, asking, waiting, missing }
     var steamGigabytes = 0
     var roomToPrepare: Int64 = 3_000_000_000           // over the size of a copy we install
     var packs: [GamePack] = []
+    var packsAtHome = false                 // a few of them: home shows them, in place of a picture and of their own section
     // What it can do
     var settings: Set<GameSetting> = []
     var languageIsTheGames = false          // the language chosen here is also the game's
@@ -233,7 +239,7 @@ extension GameLauncher {
         model.stage = .ready
         for (name, phase) in AppUpdate.examples { model.update.show(phase); await shot("launcher-update-\(name)") }
         model.update.show(nil)
-        for section in LauncherSection.allCases.dropFirst() where section != .content || !packs.isEmpty { model.section = section; await shot("launcher-\(section.rawValue)") }
+        for section in LauncherSection.allCases.dropFirst() where section != .content || (!packs.isEmpty && !packsAtHome) { model.section = section; await shot("launcher-\(section.rawValue)") }
         model.showsLegal = true  // the last section is Settings
         await shot("launcher-legal")
         for key in model.missing.sorted() { print("missing text: \(key)") }

@@ -23,7 +23,7 @@ struct LauncherHome: View {
     }
     private var labels: [LauncherSection: String] {
         var all: [LauncherSection: String] = [.home: t("home"), .copy: t("step_copy"), .settings: t("settings")]
-        if !game.packs.isEmpty { all[.content] = t("packs") }
+        if !game.packs.isEmpty, !game.packsAtHome { all[.content] = t("packs") }
         return all
     }
 
@@ -69,17 +69,22 @@ struct LauncherHome: View {
             PanelPage(skin: skin, title: t("step_prepare"), subtitle: t("needed")) {
                 update
                 steps
-                game.picture(model.art, skin, model.prepared)
+                game.picture(model.art, skin, model.prepared).environment(\.isWorking, model.run.isWorking)
                 let more = (hasFailed ? [PanelAction(t("make_report")) { model.makeReport() }] : [])
                     + (game.playsUnprepared && !model.run.isWorking ? [PanelAction(t("play_slower")) { model.play(slower: true) }] : [])
                 if !more.isEmpty { actions(more) }
             }
         case .steamClosed: status(t("steam_sign_in_title"), t("steam_sign_in_text"), .waiting, "person.crop.circle.badge.questionmark")
         case .ready, .playing:
-            PanelPage(skin: skin, title: model.name, subtitle: game.packs.isEmpty ? t("all_ready") : installed.isEmpty ? t("only_base") : t("pack_count", installed.count)) {
+            PanelPage(skin: skin, title: model.name, subtitle: game.packsAtHome ? PackTablets.summary(model, model.ours) : game.packs.isEmpty ? t("all_ready") : installed.isEmpty ? t("only_base") : t("pack_count", installed.count)) {
                 update
-                game.picture(model.art, skin, 1)
-                if !installed.isEmpty { summary }
+                if game.packsAtHome { PackTablets(model: model, skin: skin, copy: model.ours) } else {
+                    game.picture(model.art, skin, 1)
+                    if !installed.isEmpty { summary }
+                }
+            }
+            .task {  // the store takes a moment to answer after it opens
+                while game.packsAtHome, model.ours?.packsUnknown == true, (try? await Task.sleep(for: .seconds(3))) != nil { await model.refresh() }
             }
         }
     }
@@ -272,6 +277,15 @@ struct SymbolPicture: View {
     let symbol: String
     var without = 0.0
     var body: some View {
+        if let stone = skin.stone, picture == nil {  // cut through the rock
+            ZStack {
+                Carved(.well)
+                CutThrough(stone: stone, glow: 14) { Image(systemName: symbol).font(.system(size: 72, weight: .semibold)) }
+            }
+            .accessibilityHidden(true)
+        } else { framed }
+    }
+    private var framed: some View {
         PanelPicture(skin: skin) {
             Color.black.overlay { if let picture { Filling(image: picture, without: without).opacity(0.35) } }
                 .overlay {

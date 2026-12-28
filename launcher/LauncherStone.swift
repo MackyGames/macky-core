@@ -183,12 +183,22 @@ struct Carved: View {
 struct CutThrough<Content: View>: View {
     let stone: StoneLook
     var glow: CGFloat = 8
+    var depth: CGFloat = 1
     @ViewBuilder let content: () -> Content
     var body: some View {
         let light = LinearGradient(colors: stone.light, startPoint: .top, endPoint: .bottom)
-        content().foregroundStyle(light.shadow(.inner(color: .black.opacity(0.6), radius: 1.2, x: 1, y: 1.6)))
+        content().foregroundStyle(light.shadow(.inner(color: .black.opacity(0.6), radius: 1.2 * depth, x: depth, y: 1.6 * depth)))
             .background { content().foregroundStyle(stone.light.last ?? .orange).blur(radius: glow).opacity(glow < 8 ? 0.45 : 1) }
             .background { content().foregroundStyle(.black.opacity(0.75)).offset(x: -0.8, y: -1).blur(radius: 0.6) }
+    }
+}
+
+/// The same symbol only carved: no light comes out of it.
+struct Engraved<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        content().foregroundStyle(Color(white: 0.07).opacity(0.62).shadow(.inner(color: .black.opacity(0.8), radius: 1.4, x: 1.2, y: 1.8)))
+            .background { content().foregroundStyle(.white.opacity(0.30)).offset(x: 0.8, y: 1).blur(radius: 0.3) }
     }
 }
 
