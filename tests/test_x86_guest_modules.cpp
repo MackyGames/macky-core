@@ -8,8 +8,11 @@
 //     __thiscall interface thunks, CSteamID through MSVC's hidden pointer, 64-bit arguments, callbacks,
 //     an untranslated method stopping the run, Valve-image mode with detoured exports, registry + pid probe.
 //  4. Decrypted-code snapshots: written at the first import from rewritten .text, read back, laid over a PE.
+//  5. A module the exe maps by hand in VirtualAlloc memory (what SteamStub does with its DRM): translated with
+//     macky_recomp in the same run, checked against the live code, dropped at MEM_RELEASE, reused next time.
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/prepare.hpp"
 #include "macky/steam_bridge/steamclient_x86.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -395,13 +398,27 @@ FakeNative g_client{g_client_vt}, g_user{g_user_vt};
 int g_freed = 0;
 uint8_t g_cb_param[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 uint64_t g_last_call = 0;
+// What SteamAPI_RunCallbacks pumps every frame: the slot of RunFrame in each interface.
+void* g_utils_vt[64];
+void* g_controller_vt[64];
+void* g_input_vt[64];
+FakeNative g_utils{g_utils_vt}, g_controller{g_controller_vt}, g_input{g_input_vt};
+int g_run_frames = 0; // utils 1, controller 10, input(true) 100
 
 macky::steam_bridge::ClientLibrary FakeClient() {
     g_client_vt[0] = reinterpret_cast<void*>(+[](void*) -> int32_t { return 7; });
     g_client_vt[2] = reinterpret_cast<void*>(+[](void*, int32_t pipe) -> int32_t { return pipe == 7 ? 3 : 0; });
     g_client_vt[5] = reinterpret_cast<void*>(+[](void*, int32_t u, int32_t p, const char* v) -> void* {
-        return (u == 3 && p == 7 && std::strcmp(v, "SteamUser023") == 0) ? &g_user : nullptr;
+        if (u != 3 || p != 7) return nullptr;
+        if (std::strcmp(v, "SteamUtils010") == 0) return &g_utils;
+        if (std::strcmp(v, "SteamController008") == 0) return &g_controller;
+        if (std::strcmp(v, "SteamInput006") == 0) return &g_input;
+        return std::strcmp(v, "SteamUser023") == 0 ? &g_user : nullptr;
     });
+    g_run_frames = 0;
+    g_utils_vt[14] = reinterpret_cast<void*>(+[](void*) { g_run_frames += 1; });
+    g_controller_vt[2] = reinterpret_cast<void*>(+[](void*) { g_run_frames += 10; });
+    g_input_vt[3] = reinterpret_cast<void*>(+[](void*, bool reserved) { g_run_frames += reserved ? 100 : 1000; });
     g_user_vt[1] = reinterpret_cast<void*>(+[](void*) -> bool { return true; });
     g_user_vt[2] = reinterpret_cast<void*>(+[](void*) -> uint64_t { return 0x0110000100ABCDEFull; });
     g_user_vt[18] = reinterpret_cast<void*>(+[](void*, uint64_t id, uint32_t app) -> int32_t {
@@ -444,6 +461,9 @@ Image BuildSteamClientUser(bool call_untranslated) {
     exe.str(0x3070, "Steam_BGetCallback");
     exe.str(0x3090, "Steam_FreeLastCallback");
     exe.str(0x30B0, "Steam_GetAPICallResult");
+    exe.str(0x30E0, "SteamUtils010");
+    exe.str(0x3100, "SteamController008");
+    exe.str(0x3120, "SteamInput006");
     const uint32_t o = 0x00403800u;
     auto c = exe.code(0x1000);
     c.b({0x56, 0x57, 0x53});                                                   // push esi, edi, ebx
@@ -462,6 +482,13 @@ Image BuildSteamClientUser(bool call_untranslated) {
     c.b({0x68}); c.absva(o + 0x20); c.b({0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x50, 0x08, 0xA3}); c.absva(o + 0x28); // GetSteamID(&out) -> eax
     c.b({0x68, 0xDC, 0x00, 0x00, 0x00, 0xFF, 0x35}); c.absva(o + 0x24); c.b({0xFF, 0x35}); c.absva(o + 0x20); // UserHasLicenseForApp(id, 220)
     c.b({0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x50, 0x48, 0xA3}); c.absva(o + 0x2C);
+    // RunFrame of the three interfaces SteamAPI_RunCallbacks pumps: client->slot 5(user, pipe, version), then the slot
+    for (const auto& [version, slot] : {std::pair<uint32_t, uint8_t>{0x30E0, 14}, {0x3100, 2}, {0x3120, 3}}) {
+        c.b({0x68}); c.absva(exe.va(version)); c.b({0x57, 0xFF, 0x35}); c.absva(o + 0x14);
+        c.b({0x8B, 0x0D}); c.absva(o + 0x0C); c.b({0x8B, 0x01, 0xFF, 0x50, 0x14, 0x8B, 0xC8});
+        if (version == 0x3120) c.b({0x6A, 0x01});
+        c.b({0x8B, 0x01, 0xFF, 0x50, static_cast<uint8_t>(slot * 4)});
+    }
     // Steam_BGetCallback(pipe, &msg) cdecl, then Steam_FreeLastCallback(pipe)
     c.b({0x68}); c.absva(exe.va(0x3070)); c.b({0x53, 0xFF, 0x15}); c.absva(I("GetProcAddress"));
     c.b({0x68}); c.absva(o + 0x40); c.b({0x57, 0xFF, 0xD0, 0x83, 0xC4, 0x08, 0xA3}); c.absva(o + 0x30);
@@ -496,6 +523,7 @@ void CheckSteamClientRun(macky::X86HybridExecutor& ex, uint32_t hmodule) {
     assert(g_freed == 1);
     assert(g_last_call == 0x1122334455667788ull && ReadU32(ex, o + 0x64) == 0x44332211u && ReadU32(ex, o + 0x34) == 1u);
     assert(ReadU32(ex, o + 0x38) == hmodule);                    // CreateInterface lives in steamclient.dll
+    assert(g_run_frames == 111);         // each RunFrame reached its own native method
 }
 
 void TestSteamClientHostModule() {
@@ -511,6 +539,7 @@ void TestSteamClientHostModule() {
         macky::steam_bridge::GuestSteamClientOptions opt;
         opt.injected_library = &lib;
         g_freed = 0;
+        g_run_frames = 0;
         const uint32_t h = macky::steam_bridge::InstallGuestSteamClient(ex, opt);
         assert(h != 0 && ex.FindGuestModule("steamclient.dll")->host);
         const auto r = ex.RunFromEntry(1000000);
@@ -662,9 +691,136 @@ void TestSnapshot() {
     std::puts("[guest_modules] decrypted .text snapshot at the first import from rewritten code (0600, checked, laid over the PE) OK");
 }
 
+// ---- 5: a module mapped by hand -----------------------------------------------------------------------
+void TestMemoryModule(const std::string& recomp) {
+    Sandbox sb;
+    constexpr uint32_t kMod = 0x10000000u;
+    Image exe(0x00400000u, false, 0xA000);
+    const auto iat = exe.imports(0x4000, {{"KERNEL32.dll", {{"GetTickCount", 0}, {"VirtualAlloc", 0}, {"VirtualFree", 0}}}});
+    const uint32_t tick = exe.va(iat.at("KERNEL32.dll!GetTickCount"));
+    // .text, XOR-encrypted on disk: call [GetTickCount]; mov eax,42; ret
+    std::vector<uint8_t> plain = {0xFF, 0x15};
+    for (int i = 0; i < 4; ++i) plain.push_back(static_cast<uint8_t>(tick >> (8 * i)));
+    plain.insert(plain.end(), {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3});
+    for (size_t i = 0; i < plain.size(); ++i) exe.u8(0x1000 + static_cast<uint32_t>(i), plain[i] ^ 0x5Au);
+    // The module: its entry calls an import, then a function of its own that decrypts the exe's .text.
+    Image mod(kMod, true, 0x3000);
+    auto f = mod.code(0x1000);
+    f.b({0xFF, 0x15}); f.absva(tick); f.b({0xE8}); f.d(0x1040u - (f.at + 4u)); f.b({0xC3});
+    auto g = mod.code(0x1040); // push esi; mov esi,text; mov ecx,n; L: xor [esi],5A; inc esi; dec ecx; jnz L; pop esi; ret
+    g.b({0x56, 0xBE}); g.absva(exe.va(0x1000)); g.b({0xB9}); g.d(static_cast<uint32_t>(plain.size()));
+    g.b({0x80, 0x36, 0x5A, 0x46, 0x49, 0x75, 0xF9, 0x5E, 0xC3});
+    mod.entry_rva = 0x1000;
+    const std::vector<uint8_t> blob = mod.file();
+    std::memcpy(&exe.m[0x6000], blob.data(), blob.size());
+    // Entry: VirtualAlloc(kMod, 0x3000, COMMIT|RESERVE, RWX), copy, call, VirtualFree(RELEASE), jump to .text.
+    auto stub = exe.code(0x3000);
+    stub.b({0x6A, 0x40, 0x68}); stub.d(0x3000); stub.b({0x68}); stub.d(0x3000); stub.b({0x68}); stub.d(kMod);
+    stub.b({0xFF, 0x15}); stub.absva(exe.va(iat.at("KERNEL32.dll!VirtualAlloc")));
+    stub.b({0xBE}); stub.absva(exe.va(0x6000)); stub.b({0xBF}); stub.d(kMod); stub.b({0xB9}); stub.d(0x3000); stub.b({0xF3, 0xA4});
+    stub.b({0xB8}); stub.d(kMod + 0x1000); stub.b({0xFF, 0xD0});
+    stub.b({0x68}); stub.d(0x8000); stub.b({0x6A, 0x00, 0x68}); stub.d(kMod);
+    stub.b({0xFF, 0x15}); stub.absva(exe.va(iat.at("KERNEL32.dll!VirtualFree")));
+    stub.b({0xB8}); stub.absva(exe.va(0x1000)); stub.b({0xFF, 0xE0});
+    exe.entry_rva = 0x3000;
+    std::vector<uint8_t> file = exe.file();
+    auto w32 = [&](uint32_t off, uint32_t v) { std::memcpy(&file[off], &v, 4); };
+    file[0x86] = 2; // .text 0x1000-0x2000, .rest after
+    const uint32_t sh = 0x98 + 0xE0;
+    w32(sh + 8, 0x1000); w32(sh + 16, 0x1000);
+    std::memcpy(&file[sh + 40], ".rest", 5);
+    w32(sh + 40 + 8, 0x8000); w32(sh + 40 + 12, 0x2000); w32(sh + 40 + 16, 0x8000); w32(sh + 40 + 20, 0x2000); w32(sh + 40 + 36, 0xE0000060u);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(file));
+
+    const fs::path state = sb.root / "state";
+    const std::string snap = macky::DecryptedSnapshotPath(state.string(), "abc");
+    size_t asked = 0;
+    auto run = [&](macky::X86HybridExecutor::MemoryModuleTranslator translate, size_t translated) {
+        fs::remove(snap);
+        asked = 0;
+        macky::X86HybridExecutor ex;
+        assert(ex.LoadPe(pe));
+        ex.SetDecryptedImageSnapshot(snap);
+        ex.SetMemoryModuleTranslator(std::move(translate));
+        const auto r = ex.RunFromEntry(100000);
+        assert(r.halted_cleanly && r.exit_eax == 42u && ex.DecryptedCodeReached() && fs::exists(snap));
+        assert(ex.MemoryModulesTranslated() == translated && ex.LiftedFunctionCount() == 0); // dropped with its memory
+        assert((ex.GetLiftedStats().native_calls > 0) == (translated > 0));
+    };
+    run(nullptr, 0);
+    std::string module_path;
+    macky::prepare::MemoryModuleBuild build;
+    build.state_dir = state.string();
+    build.helper_path = recomp;
+    auto translate = [&](const std::vector<uint8_t>& pe_file, uint32_t hash) {
+        ++asked;
+        return module_path = macky::prepare::TranslateMemoryModule(build, pe_file, hash);
+    };
+    // Without a compiler, or without the recompiler, the interpreter runs the same code.
+    build.detect_toolchain = [] { return macky::prepare::ToolchainInfo{}; };
+    run(translate, 0);
+    assert(asked == 1 && module_path.empty());
+    build.detect_toolchain = nullptr;
+    if (!macky::prepare::DetectToolchain().available) {
+        std::puts("[guest_modules] module mapped by hand: no compiler here, native part skipped");
+        return;
+    }
+    run(translate, 1);
+    assert(asked == 1 && fs::path(module_path).parent_path() == state / "decrypted");
+    // Next launch: the same module, not built again (the recompiler is not even there).
+    const auto built = fs::last_write_time(module_path);
+    build.helper_path.clear();
+    run(translate, 1);
+    assert(fs::last_write_time(module_path) == built);
+    // Nothing of the build is left: only the module (and the snapshot), for this user only.
+    size_t files = 0;
+    for (const auto& e : fs::directory_iterator(state / "decrypted")) {
+        ++files;
+        assert((e.status().permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+    }
+    assert(files == 2);
+    // A module built from other code is refused: the live code decides.
+    const std::string good = module_path;
+    exe.u8(0x7080, 0x90); // one more byte of code in the mapped module, never run
+    file[0x7080] = 0x90;
+    assert(pe.LoadFromBytes(file));
+    run([&](const std::vector<uint8_t>&, uint32_t) { return good; }, 0);
+    std::puts("[guest_modules] module mapped by hand: translated in the run, reused, refused for other code, dropped at MEM_RELEASE OK");
+}
+
+// ---- 6: imports only the Steam copy of The Sims 2 has -------------------------------------------------
+void TestSteamCopyImports() {
+    Image exe(0x00400000u, false);
+    const auto iat = exe.imports(0x4000, {{"WININET.dll", {{"InternetOpenA", 0}}}, {"USER32.dll", {{"EnumDisplaySettingsA", 0}}}});
+    // push 0 x5; call InternetOpenA; mov [2000],eax; EnumDisplaySettingsA(0,-1,2100) -> [2004];
+    // EnumDisplaySettingsA(0,1000,2100); ret (stack balanced: the return address is where it was)
+    auto c = exe.code(0x1000);
+    c.b({0x6A, 0, 0x6A, 0, 0x6A, 0, 0x6A, 0, 0x6A, 0, 0xFF, 0x15}); c.absva(exe.va(iat.at("WININET.dll!InternetOpenA")));
+    c.b({0xA3}); c.absva(exe.va(0x2000));
+    for (uint32_t mode : {0xFFFFFFFFu, 1000u}) {
+        c.b({0x68}); c.absva(exe.va(0x2100)); c.b({0x68}); c.d(mode); c.b({0x6A, 0, 0xFF, 0x15});
+        c.absva(exe.va(iat.at("USER32.dll!EnumDisplaySettingsA")));
+        if (mode == 0xFFFFFFFFu) { c.b({0xA3}); c.absva(exe.va(0x2004)); }
+    }
+    c.b({0xC3});
+    exe.u32(0x2000, 0x55u);
+    exe.entry_rva = 0x1000;
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(exe.file()));
+    macky::X86HybridExecutor ex;
+    assert(ex.LoadPe(pe));
+    const auto r = ex.RunFromEntry(10000);
+    assert(r.halted_cleanly && r.exit_eax == 0u); // mode 1000 is past the end
+    auto u32 = [&](uint32_t rva) { uint32_t v = 0; assert(ex.ReadGuestU32(exe.va(rva), v)); return v; };
+    assert(u32(0x2000) == 0u && u32(0x2004) == 1u);
+    assert((u32(0x2100 + 36) & 0xFFFFu) == 156u && u32(0x2100 + 104) == 32u && u32(0x2100 + 108) >= 640u && u32(0x2100 + 112) >= 480u);
+    std::puts("[guest_modules] no internet session, display modes OK");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     setenv("MACKY_MSGBOX", "ok", 1);
     TestRuntimeLoad();
     TestOptIn();
@@ -673,6 +829,8 @@ int main() {
     TestSteamClientValveImage();
     TestSteamRegistryAndProbe();
     TestSnapshot();
+    TestSteamCopyImports();
+    if (argc > 1) TestMemoryModule(argv[1]);
     std::puts("[guest_modules] OK");
     return 0;
 }

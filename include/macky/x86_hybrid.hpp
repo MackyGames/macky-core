@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -485,6 +486,17 @@ public:
     void SetDecryptedImageSnapshot(const std::string& path) { decrypted_snapshot_path_ = path; }
     bool DecryptedCodeReached() const { return __atomic_load_n(&decrypted_reached_, __ATOMIC_ACQUIRE); } // any thread
     size_t DeferredLiftedModules() const { return deferred_lifted_.size(); }
+    // A PE32 module the guest maps by hand (VirtualAlloc, copy, own relocations and imports) and runs, such as
+    // SteamStub's steamdrmp.dll: interpreting it takes minutes and its own time limit (10 s) refuses the game.
+    // The first time such a module calls an import, `translate` gets it as a PE file rebuilt from memory (same
+    // base, raw data = memory) and its ImageCodeHash, and returns the macky_recomp module to run it with, or ""
+    // to stay in the interpreter. The same instructions run, natively; nothing in the guest's memory changes.
+    // Registered only if the module's hash matches the live code, and dropped when the guest releases that memory
+    // or the exe's own decrypted code starts. Only while no other lifted function is registered (one entry
+    // bitmap spans them all), so before the exe's deferred module.
+    using MemoryModuleTranslator = std::function<std::string(const std::vector<uint8_t>& pe_file, uint32_t code_hash)>;
+    void SetMemoryModuleTranslator(MemoryModuleTranslator translate) { memory_module_translator_ = std::move(translate); }
+    size_t MemoryModulesTranslated() const { return memory_modules_translated_; } // in this run
     void ClearLiftedFunctions() { lifted_fns_.clear(); lifted_bits_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
     struct LiftedStats {
@@ -635,6 +647,17 @@ private:
     };
     std::vector<DeferredLifted> deferred_lifted_;
     void OnDecryptedCodeReached();
+    MemoryModuleTranslator memory_module_translator_;
+    std::set<uint32_t> memory_module_pages_; // 64 KB blocks whose imports were already looked at
+    struct MemoryModule {
+        uint32_t base = 0, size = 0;
+        std::vector<uint32_t> entries;
+    };
+    std::vector<MemoryModule> memory_modules_;
+    size_t memory_modules_translated_ = 0;
+    void MaybeTranslateMemoryModule(uint32_t caller_va);
+    void DropMemoryModules(uint32_t base); // 0 = all
+    void RebuildLiftedBitmap();
     // Guest modules (see GuestModule). Keyed by normalized name.
     std::map<std::string, GuestModule> guest_modules_;
     std::vector<uint32_t> pending_dll_inits_; // bases whose initializers have not run, in run order
