@@ -711,6 +711,13 @@ struct PanelButtonStyle: ButtonStyle {
 
 // MARK: Controls
 
+/// Drawn, not a symbol: inside a menu's label a symbol is one more menu button for VoiceOver, also when it is hidden.
+private struct DownArrow: Shape {
+    func path(in r: CGRect) -> Path {
+        Path { $0.addLines([CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.midX, y: r.maxY)]); $0.closeSubpath() }
+    }
+}
+
 /// One of a long list: a sunk field that opens the standard menu.
 struct PanelPicker<Value: Hashable>: View {
     let skin: LauncherSkin
@@ -729,7 +736,7 @@ struct PanelPicker<Value: Hashable>: View {
         } label: {
             HStack(spacing: 10) {
                 Text(options.first { $0.0 == selection }?.1 ?? "")
-                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 8)).accessibilityHidden(true)
+                DownArrow().frame(width: 8, height: 7)
             }
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(FieldStyle(skin: skin)).fixedSize()
