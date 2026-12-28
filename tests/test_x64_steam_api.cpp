@@ -192,8 +192,8 @@ struct Guest {
         });
         ex.RegisterImport("test_run_result", [](X64CpuState&, X64HybridExecutor& e) {
             ++calls.run_result; calls.run_result_this = e.Arg(0);
-            calls.result_param.assign(12, 0);
-            e.ReadMem(e.Arg(1), calls.result_param.data(), 12);
+            calls.result_param.assign(16, 0);
+            e.ReadMem(e.Arg(1), calls.result_param.data(), 16);
             calls.result_io = e.Arg(2) & 0xFF; calls.result_call = e.Arg(3);
             return true;
         });
@@ -424,6 +424,62 @@ void TestCallbacks() {
     std::printf("[x64_steam_api] callbacks / call results ok\n");
 }
 
+// Steam's macOS client packs LobbyCreated_t {EResult, uint64 lobby} to 4 bytes (12) and a Windows game reads it packed
+// to 8 (16). Unconverted, the game kept half of the lobby id and every invitation to it was refused.
+int32_t g_polled_size = 0;
+bool PollResultFn(void*, uint64_t, void* out, int32_t size, int32_t, bool* failed) {
+    g_polled_size = size;
+    std::memcpy(out, g.call_result_data.data(), std::min<size_t>(static_cast<size_t>(size), g.call_result_data.size()));
+    *failed = false;
+    return true;
+}
+void TestCallbackLayouts() {
+    const fs::path dir = MakeDir("1934680");
+    ResetEnv(dir);
+    Guest gu(dir.string());
+    assert(gu.Call("SteamAPI_Init", {}) == 1);
+    constexpr uint64_t kLobby = 0x0186000012345678ull;
+    uint8_t mac[12] = {1};
+    std::memcpy(mac + 4, &kLobby, 8);
+    auto check = [&](const std::vector<uint8_t>& win) {
+        uint32_t result = 0; uint64_t lobby = 0;
+        std::memcpy(&result, win.data(), 4); std::memcpy(&lobby, win.data() + 8, 8);
+        assert(result == 1 && lobby == kLobby);
+    };
+    // Broadcast.
+    const uint64_t cb = gu.MakeCallback(kData + 0x500, kData + 0x600, "test_size16", 0);
+    gu.Call("SteamAPI_RegisterCallback", {cb, 513});
+    PushCallback(513, mac, sizeof(mac));
+    gu.Call("SteamAPI_RunCallbacks", {});
+    assert(calls.run == 1);
+    check(calls.run_param);
+    // CCallResult.
+    const uint64_t cr = gu.MakeCallback(kData + 0x700, kData + 0x800, "test_size16", 513);
+    gu.Call("SteamAPI_RegisterCallResult", {cr, 0xABC});
+    g.call_result_data.assign(mac, mac + sizeof(mac));
+    sb::SteamAPICallCompleted done{0xABC, 513, 12};
+    PushCallback(sb::kSteamAPICallCompletedId, &done, sizeof(done));
+    gu.Call("SteamAPI_RunCallbacks", {});
+    assert(calls.run_result == 1);
+    check(calls.result_param);
+    // ISteamUtils::GetAPICallResult (vtable +0x68), what Age of Mythology: Retold polls.
+    g.utils_vt[13] = reinterpret_cast<void*>(PollResultFn);
+    const uint64_t utils = gu.Call("SteamInternal_FindOrCreateUserInterface", {3, gu.Str("SteamUtils010")});
+    const uint64_t out = kData + 0x4000, failed = kData + 0x4100;
+    gu.ex.WriteU64(out + 16, 0x5555555555555555ull);
+    gu.ex.WriteU64(failed, 0xFF);
+    uint64_t vt = 0, fn = 0;
+    gu.ex.ReadU64(utils, vt); gu.ex.ReadU64(vt + 0x68, fn);
+    assert((gu.ex.CallGuest(fn, {utils, 0xABC, out, 16, 513, failed}) & 0xFF) == 1 && !gu.ex.GuestCallFailed());
+    std::vector<uint8_t> win(16);
+    gu.ex.ReadMem(out, win.data(), 16);
+    check(win);
+    uint64_t after = 0; uint8_t io = 1;
+    gu.ex.ReadU64(out + 16, after); gu.ex.ReadMem(failed, &io, 1);
+    assert(g_polled_size == 12 && after == 0x5555555555555555ull && io == 0);
+    std::printf("[x64_steam_api] callback layouts ok\n");
+}
+
 void TestInterfaceProxy() {
     const fs::path dir = MakeDir("1934680");
     ResetEnv(dir);
@@ -528,6 +584,7 @@ int main() {
     TestInit();
     TestContextInit();
     TestCallbacks();
+    TestCallbackLayouts();
     TestInterfaceProxy();
     TestTypedProxy();
     sb::SteamAPI_Shutdown();
