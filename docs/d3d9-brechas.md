@@ -51,7 +51,7 @@ The class with vtable `0x1208a88` (125 methods) imitates `IDirect3DDevice9` inte
 
 **Short answer:** the game does read the value, but it reads it with software turned off. There we always answered 256. We found no game path that changes between 256 and 8192. The cause of the drop remains unproven.
 
-Checked in the disassembly of `rld-s2mg/Sims2EP9.exe`, counting the `push` instructions. That is the exe of the Ghidra project; the `retail_sp9` one is a different file.
+Checked in the disassembly of the `dev-copy` `Sims2EP9.exe`, counting the `push` instructions. That is the exe of the Ghidra project; the `retail_sp9` one is a different file.
 
 **What the game does with the MIXED device (`behavior=0x180`)**
 
@@ -144,7 +144,7 @@ Checked in the disassembly of `rld-s2mg/Sims2EP9.exe`, counting the `push` instr
 
 **Short answer:** we did not change any format or cap. Our GPU does filter and blend R32F (test `TestBackendR32fFilterAndBlend`, Metal 4 and Metal 3). But answering "yes" changes how the game draws, and that can only be seen by playing.
 
-**How the engine asks** [V, disassembly of `rld-s2mg`]
+**How the engine asks** [V, disassembly of `dev-copy`]
 
 - It walks through all formats with a list of 11 usage types (`0x13fe898`): `0x6b1040` asks about one; `0x6b0ea0` collects the ones that answered "yes".
 - From that list, `0x678100` picks the one with the **fewest** color bits that are still enough. That is why a new format can beat the one used today.
@@ -356,7 +356,7 @@ The batches for the other three games (NFSU2, ZT2, PoP) do not change because of
 
 ## Sims 2 usage findings
 
-Source: `Sims2EP9.exe` (rld-s2mg), virtual addresses; everything was read in the decompilation/disassembly, with no code copied.
+Source: `Sims2EP9.exe` (`dev-copy`), virtual addresses; everything was read in the decompilation/disassembly, with no code copied.
 
 - **The game's own layer over D3D9.** The engine wraps the device in `GZGraphic4*DX` (strings `.\Win32\source\GZGraphic4DeviceStateDX.cpp` etc.) in `0x6a1000`..`0x6c2000`. One wrapper per method (`Present` `0x6aa0d0`, `GetFrontBufferData` `0x6aa100`, `GetBackBuffer` `0x6aa120`, `GetRasterStatus` `0x6aa150`, `GetDisplayMode` `0x6aa170`, `GetSwapChain` `0x6a8170`, `TestCooperativeLevel` `0x6bb590`, `SetCursorPosition` `0x6baeb0`). That is why the TSV shows few sites for `SetTexture`, `SetRenderState`, etc.
 - **The engine's state catalog, complete and recoverable.** Tables in `.data` read from the exe: **89 render states** (`0x13feba8`: 7, 8, 9, 14, 15, 16, 19, 20, 22..25, 27..29, 34..38, 48, 52..60, 128..135, 137, 140..143, 145..148, 152, 155, 156, 161..163, 166, 168, 171..173, 175, 178..195, 198..209), **18 texture stage states** (`0x13fefd8`: 1..11, 22, 23, 24, 26, 27, 28 and 32 = `D3DTSS_CONSTANT`) and **13 sampler states** (`0x13ff0b0`: 1..13). It is what the engine *can* set, not what it sets. It does not include `D3DRS_SCISSORTESTENABLE` (174) or `CLIPPING` (136), which the game sets separately with literals (`0x6b5bc3`, `0x6b54b6`). Loop over 8 stages (`0x6b5820`).
