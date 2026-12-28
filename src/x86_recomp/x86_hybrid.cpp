@@ -1758,6 +1758,18 @@ bool X86HybridExecutor::LoadLiftedModule(const std::string& dylib_path, std::str
         return true;
     }
     const uint32_t* list = entries();
+    const auto base_hash = reinterpret_cast<uint32_t (*)()>(sym("macky_module_base_hash"));
+    const auto set_base = reinterpret_cast<void (*)(LiftedCallFn)>(sym("macky_module_set_base"));
+    if (base_hash && set_base) {
+        const auto base = std::find_if(loaded_modules_.begin(), loaded_modules_.end(),
+                                       [&](const LoadedModule& m) { return m.entries_hash == base_hash(); });
+        if (base == loaded_modules_.end()) {
+            error_out = "complement of a module that is not loaded (load its base first, or rebuild it with --complement-of)";
+            return false;
+        }
+        set_base(base->call);
+    }
+    loaded_modules_.push_back({X86StaticLifter::EntriesHash(list, count()), call});
     RegisterLiftedFunctions(call, std::vector<uint32_t>(list, list + count()));
     lifted_modules_.push_back(h);
     closer.h = nullptr;

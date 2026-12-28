@@ -1900,6 +1900,34 @@ void TestChunkedModule(const fs::path& dir) {
     assert(native.stats.native_calls == 2 && native.stats.interp_handoffs == 1 && native.stats.import_calls == 1);
     AssertSameState(interp, native, "chunked module");
 
+    // A complement: the base has only f3 and the complement adds the entry and f2, whose call to f3 goes straight
+    // to the base module. Nothing is in both, no handoff to the interpreter, same guest state.
+    {
+        macky::LiftOptions whole;
+        whole.native_import_bindings = false;
+        whole.lift_ranges = {{kF3, f3_end}};
+        const macky::LiftedModuleSources base = lifter.LiftModule(pe, {kF3}, whole, 250);
+        assert(base.success && base.entries == std::vector<uint32_t>{kF3});
+        assert(base.dispatch_source.find("set_base") == std::string::npos);
+        whole.lift_ranges.clear();
+        whole.base_entries = base.entries;
+        const macky::LiftedModuleSources extra = lifter.LiftModule(pe, {kText, kF3}, whole, 250);
+        assert(extra.success && (extra.entries == std::vector<uint32_t>{kText, kF2}));
+        const fs::path base_lib = BuildChunkedModule(dir, "complement_base", base);
+        const fs::path extra_lib = BuildChunkedModule(dir, "complement_extra", extra);
+        assert(!base_lib.empty() && !extra_lib.empty());
+        const HybridRun both = RunHybrid(pe, nullptr, {}, 0u, [&](macky::X86HybridExecutor& exec) {
+            setup_with({}, true)(exec);
+            std::string err;
+            assert(!exec.LoadLiftedModule(extra_lib.string(), err) && !err.empty() && exec.LiftedFunctionCount() == 0); // no base yet
+            assert(exec.LoadLiftedModule(base_lib.string(), err) && exec.LiftedFunctionCount() == 1);
+            assert(exec.LoadLiftedModule(extra_lib.string(), err) && exec.LiftedFunctionCount() == 3);
+        });
+        assert(both.res.final_cpu.regs[0] == 120u);
+        assert(both.stats.interp_handoffs == 0 && both.stats.native_calls == 1);
+        AssertSameState(interp, both, "complement module");
+    }
+
     // Another executable (one byte of code differs): the module is refused, the run stays interpreted.
     std::vector<uint8_t> other_text = a.b;
     other_text[1] = 0x08; // push 8

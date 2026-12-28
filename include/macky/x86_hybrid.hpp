@@ -476,6 +476,8 @@ public:
     // dlopens a module built by macky_recomp (X86StaticLifter::LiftModule) and registers its
     // entries. Call after LoadPe: the module must match this ABI and the loaded exe's code.
     // The module stays loaded until the executor is destroyed.
+    // A complement (macky_recomp --complement-of) loads after its base module, is refused without that exact one,
+    // and calls the base's functions directly. The base module is not changed.
     bool LoadLiftedModule(const std::string& dylib_path, std::string& error_out);
     // Protected exes whose code exists only after the protection decrypts it in memory (macky/image_snapshot.hpp).
     // With a path set: the first time an import is called from .text after .text was rewritten (the game's own
@@ -953,6 +955,11 @@ private:
         return word < lifted_bits_.size() && ((lifted_bits_[word] >> (off & 63u)) & 1u) != 0;
     }
     std::vector<void*> lifted_modules_; // dlopen handles
+    struct LoadedModule { // active modules, for the complements that call them
+        uint32_t entries_hash = 0;
+        LiftedCallFn call = nullptr;
+    };
+    std::vector<LoadedModule> loaded_modules_;
     struct LiftedFrame {
         HybridCpuState* cpu = nullptr; // interpreter registers, scratch while native code runs
         uint64_t step_base = 0;        // virtual step when the native call started

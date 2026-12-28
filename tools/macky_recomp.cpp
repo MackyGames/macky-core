@@ -11,6 +11,9 @@
 // a file under the user's Application Support), laid over the exe's bytes before lifting. The module's image
 // hash is then the decrypted one, and the executor switches it on only once this run's live code matches.
 //
+// --complement-of BASE.dylib: only the functions BASE does not have. Calls to BASE's functions go straight to
+// it, so nothing is translated twice; the executor loads BASE first, unchanged, and then this module.
+//
 // Without --coverage (or with --static) the whole .text is translated in one run, like daisy: the
 // functions come from a static discovery (macky/x86_static_discovery.hpp: entry point, exports, call
 // targets, relocations or code pointers in data, `push offset fn`, prologues; switch tables give
@@ -45,6 +48,7 @@
 #include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -80,7 +84,7 @@ namespace {
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --out <output.dylib> [--coverage <coverage_dir>] [--static]\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
-                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n"
+                 "                    [--lift-section NAME]... [--image-snapshot FILE] [--complement-of <base.dylib>]\n"
                  "       macky_recomp <game's pe32+.dll> --dll-cache <dir> [--image-base 0xVA] [--jobs J]\n";
 }
 
@@ -174,6 +178,23 @@ std::string Hex(uint32_t v) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "0x%08x", v);
     return buf;
+}
+
+// The sorted native entries of a module built by this tool, which must be for the same exe and ABI.
+bool ReadBaseEntries(const std::string& path, uint32_t image_hash, std::vector<uint32_t>* out, std::string* why) {
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { const char* e = dlerror(); *why = e ? e : "dlopen failed"; return false; }
+    const auto abi = reinterpret_cast<uint32_t (*)()>(dlsym(h, "macky_module_abi_version"));
+    const auto hash = reinterpret_cast<uint32_t (*)()>(dlsym(h, "macky_module_image_hash"));
+    const auto count = reinterpret_cast<size_t (*)()>(dlsym(h, "macky_module_entry_count"));
+    const auto entries = reinterpret_cast<const uint32_t* (*)()>(dlsym(h, "macky_module_entries"));
+    if (!abi || !hash || !count || !entries) *why = "not a macky_recomp module";
+    else if (abi() != macky::X86StaticLifter::ModuleAbiVersion()) *why = "its ABI is " + Hex(abi()) + ", this tool's is " + Hex(macky::X86StaticLifter::ModuleAbiVersion());
+    else if (hash() != image_hash) *why = "it was built for another executable";
+    else if (count() == 0) *why = "it has no native functions";
+    else out->assign(entries(), entries() + count());
+    dlclose(h);
+    return !out->empty();
 }
 
 } // namespace
@@ -422,6 +443,7 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
 int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir, image_snapshot, dll_cache;
     uint64_t image_base = 0; // --image-base: a PE32+ relocated there first
+    std::string complement_of;
     std::vector<std::string> extra_sections;
     std::vector<uint64_t> explain_vas; // 64-bit: PE32+ code lives at 0x14xxxxxxx
     bool static_mode = false; // --static, or no --coverage: discover every function of .text
@@ -442,6 +464,7 @@ int main(int argc, char** argv) {
         else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
         else if (a == "--dll-cache") { if (!value(dll_cache)) return Usage(), 1; }
         else if (a == "--image-base") { if (!value(v)) return Usage(), 1; image_base = std::strtoull(v.c_str(), nullptr, 0); }
+        else if (a == "--complement-of") { if (!value(complement_of)) return Usage(), 1; }
         else if (a == "--progress") progress = true;
         else if (a == "--static") static_mode = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
@@ -573,6 +596,19 @@ int main(int argc, char** argv) {
             std::cout << (disc.coverage_missed_sample.empty() ? "" : ")") << "\n";
         }
     }
+    std::vector<uint32_t> base_entries;
+    if (!complement_of.empty()) {
+        std::string why;
+        if (!ReadBaseEntries(complement_of, macky::X86StaticLifter::ImageCodeHash(pe), &base_entries, &why)) {
+            std::cerr << "[macky_recomp] --complement-of " << complement_of << ": " << why << "\n";
+            return 1;
+        }
+        const size_t before = roots.size();
+        const auto in_base = [&](uint32_t va) { return std::binary_search(base_entries.begin(), base_entries.end(), va); };
+        roots.erase(std::remove_if(roots.begin(), roots.end(), in_base), roots.end());
+        std::cout << "  complement: the base module has " << base_entries.size() << " functions; " << before - roots.size()
+                  << " roots are already there, " << roots.size() << " are not\n";
+    }
     if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
 
     // Roots in the extra sections: functions entered by call, icall or ijmp (coverage), and in static
@@ -639,6 +675,7 @@ int main(int argc, char** argv) {
     opts.lift_ranges = {{text_begin, text_end}};
     opts.lift_ranges.insert(opts.lift_ranges.end(), extra_ranges.begin(), extra_ranges.end());
     opts.verify_ranges = extra_ranges;
+    opts.base_entries = base_entries;
     macky::X86StaticLifter lifter;
     const auto t_lift = std::chrono::steady_clock::now();
     macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, chunk_funcs);

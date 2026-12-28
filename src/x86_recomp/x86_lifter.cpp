@@ -2257,12 +2257,16 @@ class ProgramBuilder {
 public:
     ProgramBuilder(const PeImage& pe, const LiftOptions& opt) : pe_(pe), opt_(opt) {}
 
+    bool InBase(uint32_t va) const { return std::binary_search(opt_.base_entries.begin(), opt_.base_entries.end(), va); }
+
     bool Build(const std::vector<uint32_t>& roots) {
         cfg.root_va = roots.empty() ? 0 : roots.front();
         if (opt_.coverage && opt_.coverage->HasExecBits() && opt_.coverage->ImageBase() != pe_.ImageBase()) {
             cfg.error = "Coverage image base " + H(opt_.coverage->ImageBase()) + " does not match the PE (" + H(pe_.ImageBase()) + ")";
             return false;
         }
+        // A base module's functions are known (jumps to them are tail calls) but never queued.
+        known_.insert(opt_.base_entries.begin(), opt_.base_entries.end());
         for (uint32_t r : roots) Enqueue(r);
         for (;;) {
             while (!queue_.empty()) {
@@ -2873,6 +2877,7 @@ private:
             return "goto " + LabelName(t) + ";";
         }
         if (cfg_.functions.count(t)) return "{ MACKY_LX_SAVE; " + SubName(t) + "(s); return; }";
+        if (pb_.InBase(t)) return "{ MACKY_LX_SAVE; if (!base_call(&s, " + H(t) + ")) s.interp(s, " + H(t) + ", frame_esp); return; }";
         return "{ MACKY_LX_SAVE; s.interp(s, " + H(t) + ", frame_esp); return; }";
     }
 
@@ -2888,6 +2893,8 @@ private:
             case CallKind::Direct:
                 if (in.target == ret) return Push(32, R); // call $+5: get-EIP idiom
                 if (cfg_.functions.count(in.target)) return Push(32, R) + " MACKY_LX_SAVE; " + SubName(in.target) + "(s); MACKY_LX_LOAD;" + RetCheck(ret);
+                if (pb_.InBase(in.target))
+                    return Push(32, R) + " MACKY_LX_SAVE; if (!base_call(&s, " + H(in.target) + ")) s.interp(s, " + H(in.target) + ", s.esp); MACKY_LX_LOAD;" + RetCheck(ret);
                 return Push(32, R) + " MACKY_LX_SAVE; s.interp(s, " + H(in.target) + ", s.esp); MACKY_LX_LOAD;" + RetCheck(ret);
             case CallKind::Import:
                 ++res_.wrapped_calls_resolved;
@@ -3103,6 +3110,11 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
         mod.error = "Entry point VA outside mapped sections";
         return mod;
     }
+    if (!std::is_sorted(options.base_entries.begin(), options.base_entries.end())) {
+        mod.error = "base_entries must be sorted";
+        return mod;
+    }
+    const bool complement = !options.base_entries.empty();
     if (!pb.Build(roots)) {
         mod.error = pb.cfg.error;
         res.unsupported_opcodes = pb.cfg.unsupported_opcodes;
@@ -3122,8 +3134,9 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
     hdr << X86StaticLifter::RuntimePrelude() << LocalPrelude() << "\n"
         << "namespace macky_module {\n\n";
     for (const auto& [va, fn] : cfg.functions) hdr << "void " << SubName(va) << "(macky_lifted::X86State& s);\n";
-    hdr << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va);\n\n"
-        << "} // namespace macky_module\n";
+    hdr << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va);\n";
+    if (complement) hdr << "extern bool (*base_call)(macky_lifted::X86State*, uint32_t va); // the base module's macky_module_call\n";
+    hdr << "\n} // namespace macky_module\n";
     mod.common_header = hdr.str();
 
     Emitter em(pb, res);
@@ -3155,6 +3168,10 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
     // 124k-case switch of a whole Sims2EP9 .text (macky_recomp --static); the table compiles in seconds.
     disp << "#include \"module_common.hpp\"\n\n"
          << "namespace macky_module {\n\n";
+    if (complement) {
+        disp << "static bool NoBase(macky_lifted::X86State*, uint32_t) { return false; }\n"
+             << "bool (*base_call)(macky_lifted::X86State*, uint32_t va) = &NoBase;\n\n";
+    }
     if (cfg.functions.empty()) {
         disp << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va) { (void)s; (void)va; return false; }\n\n";
     } else {
@@ -3171,7 +3188,8 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
              << "        const size_t mid = lo + (hi - lo) / 2;\n"
              << "        if (kFnVas[mid] < va) lo = mid + 1; else hi = mid;\n"
              << "    }\n"
-             << "    if (lo == sizeof(kFnVas) / sizeof(kFnVas[0]) || kFnVas[lo] != va) return false;\n"
+             << "    if (lo == sizeof(kFnVas) / sizeof(kFnVas[0]) || kFnVas[lo] != va) return "
+             << (complement ? "base_call(&s, va)" : "false") << ";\n"
              << "    kFns[lo](s);\n"
              << "    return true;\n"
              << "}\n\n";
@@ -3190,6 +3208,13 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
          << "MACKY_MODULE_EXPORT bool macky_module_call(macky_lifted::X86State* state, uint32_t va) {\n"
          << "    return macky_module::lifted_dispatch(*state, va);\n"
          << "}\n";
+    if (complement) {
+        disp << "MACKY_MODULE_EXPORT uint32_t macky_module_base_hash() { return "
+             << H(X86StaticLifter::EntriesHash(options.base_entries.data(), options.base_entries.size())) << "; }\n"
+             << "MACKY_MODULE_EXPORT void macky_module_set_base(bool (*call)(macky_lifted::X86State*, uint32_t)) {\n"
+             << "    macky_module::base_call = call ? call : &macky_module::NoBase;\n"
+             << "}\n";
+    }
     mod.dispatch_source = disp.str();
     mod.cfg = std::move(pb.cfg);
     mod.success = true;
@@ -3230,6 +3255,14 @@ LiftResult X86StaticLifter::LiftProgram(const PeImage& pe, const std::string& fu
 LiftedModuleSources X86StaticLifter::LiftModule(const PeImage& pe, const std::vector<uint32_t>& roots,
                                                 const LiftOptions& options, size_t functions_per_chunk) {
     return LiftModuleChunks(pe, roots, options, functions_per_chunk);
+}
+
+uint32_t X86StaticLifter::EntriesHash(const uint32_t* entries, size_t count) {
+    uint32_t h = 2166136261u; // FNV-1a over the little-endian VAs
+    for (size_t i = 0; i < count; ++i) {
+        for (int shift = 0; shift < 32; shift += 8) h = (h ^ ((entries[i] >> shift) & 0xFFu)) * 16777619u;
+    }
+    return h;
 }
 
 uint32_t X86StaticLifter::ModuleAbiVersion() {

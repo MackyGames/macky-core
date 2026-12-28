@@ -176,6 +176,12 @@ struct LiftOptions {
      * whose code the exe ships in clear but could rewrite at run time (.securom).
      */
     std::vector<std::pair<uint32_t, uint32_t>> verify_ranges;
+    /**
+     * Complement of another module (macky_recomp --complement-of): the sorted native entries of that base
+     * module. They are function boundaries here but are never lifted; calls and jumps to them run the base
+     * module's code directly (macky_module_set_base), with the same X86State.
+     */
+    std::vector<uint32_t> base_entries;
     size_t max_functions = 200000;
     size_t max_instructions_per_function = 200000;
 };
@@ -238,6 +244,9 @@ uint32_t X86JumpTableBound(const PeImage& pe, uint32_t jmp_va);
  *                        const uint32_t* macky_module_entries();   // sorted, native entry blocks
  *                        bool macky_module_call(macky_lifted::X86State*, uint32_t va);
  *                        uint32_t macky_module_image_hash();       // ImageCodeHash of its exe
+ *                      and, only in a complement (LiftOptions::base_entries):
+ *                        uint32_t macky_module_base_hash();        // EntriesHash of its base module
+ *                        void macky_module_set_base(bool (*)(macky_lifted::X86State*, uint32_t va));
  * Build with -fvisibility=hidden so only those symbols are exported.
  */
 struct LiftedModuleSources {
@@ -285,6 +294,8 @@ public:
                                    size_t functions_per_chunk = 250);
     /** Hash of RuntimePrelude(): a module built against another X86State layout is rejected. */
     static uint32_t ModuleAbiVersion();
+    /** Hash of a module's entry list: ties a complement to the base module it was built against. */
+    static uint32_t EntriesHash(const uint32_t* entries, size_t count);
     /** Hash of the image base and the raw bytes of every executable section: ties a module to its exe. */
     static uint32_t ImageCodeHash(const PeImage& pe);
 
