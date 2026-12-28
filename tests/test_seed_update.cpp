@@ -87,6 +87,26 @@ int main() {
         assert(seed::ApplyPackage(cfg, badsig).status == seed::Status::Rejected);
         assert(!fs::exists(root));
     }
+    // Direct3D 12: its own file in the package and its own list on disk; an odd line rejects the whole package.
+    {
+        const std::string line = "D1\tc\t7f095635092c44f3,0,0,0,0\tc806c0987d674584\t1\te81ed61894bf2fd7";
+        auto d12 = seed::BuildPackage("juego-x", sha, 100, "2026-12-01", "", "", "", kSeedHex, &err, line + "\nD1\tg\tjunk\n");
+        assert(d12.size() == 3 && d12.count("pso_list_d3d12.tsv") && d12["pso_list_d3d12.tsv"].find("junk") == std::string::npos);
+        seed::Config c12 = cfg;
+        c12.state_dir = (root / "state12").string();
+        c12.shader_cache_dir = (root / "shaders12").string();
+        c12.coverage_dir.clear();
+        const seed::Result r12 = seed::ApplyPackage(c12, d12);
+        assert(r12.status == seed::Status::Applied && r12.pso_added == 1 && !r12.recompile);
+        assert(Slurp(root / "shaders12/pso_user_d3d12.tsv").find(line + "\n") != std::string::npos && !fs::exists(root / "shaders12/pso_user.tsv"));
+        // What came from a seed is never sent back.
+        shared_cache::Options t;
+        t.game_id = "juego-x";
+        t.state_dir = c12.state_dir;
+        t.shader_cache_dir = c12.shader_cache_dir;
+        assert(!shared_cache::BuildChunk(t, sha, nullptr));
+        fs::remove_all(root);
+    }
     // Another exe is rejected; another game too.
     {
         seed::Config other = cfg;

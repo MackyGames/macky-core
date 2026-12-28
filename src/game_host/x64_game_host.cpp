@@ -131,6 +131,7 @@ void InstallX64Services(const ServicesOptions& o, const X64HybridExecutor& exec,
     dg.coverage_dir = coverage && *coverage ? coverage : o.coverage_dir;
     dg.extra_info = {{"game", o.game_id}};
     diag::Install(dg);
+    InstallSharedCache(o, "");   // pipelines only: the x64 guest keeps no coverage map to share
 }
 
 } // namespace macky::game

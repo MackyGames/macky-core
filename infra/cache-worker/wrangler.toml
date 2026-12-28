@@ -11,7 +11,7 @@ workers_dev = true
 # with: python3 -I scripts/sync_games.py ../../../sims2-mac ../../../<other-game>
 # (do not edit by hand; the BEGIN/END markers delimit what the script rewrites).
 # BEGIN GAMES
-GAMES = '{"sims2-mac":["94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"]}'
+GAMES = '{"aomretold-mac":["7170d0307495ca2b4cf0fda2d2b624ced0b5a3f3664440e12253dcfbb5ac823a"],"sims2-mac":["94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"]}'
 # END GAMES
 MAX_UPLOAD_BYTES = "262144"            # cap per upload: 256 KB
 DAILY_UPLOADS_PER_INSTALL = "20"       # uploads kept per install_id and day

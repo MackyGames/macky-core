@@ -142,19 +142,22 @@ bool BuildChunk(const Options& o, const std::string& sha, RunStats* stats) {
     const std::string install = InstallId(o.state_dir);
     if (install.empty() || sha.size() != 64) return false;
 
-    // Pipelines: normalized lines of pso_user.tsv that were never sent.
+    // Pipelines: normalized lines of the lists that were never sent and that the app does not carry already.
     std::vector<std::string> pso;
     std::vector<uint64_t> pso_hash;
     {
-        std::string text;
-        if (!o.shader_cache_dir.empty() && ReadFile(fs::path(o.shader_cache_dir) / "pso_user.tsv", &text)) {
-            const auto sent = LoadSentPso(o.state_dir);
-            for (std::string& l : NormalizedPsoLines(text)) {
+        auto known = LoadSentPso(o.state_dir);
+        std::string text, carried;
+        if (!o.known_pso_list.empty()) ReadFile(o.known_pso_list, &carried);
+        for (const PsoFormat& format : PsoFormats()) {
+            if (o.shader_cache_dir.empty() || !ReadFile(fs::path(o.shader_cache_dir) / format.user_file, &text)) continue;
+            for (const std::string& l : NormalizedPsoLines(format, carried)) known.insert(Fnv64(l));
+            for (std::string& l : NormalizedPsoLines(format, text)) {
+                if (pso.size() >= o.max_pso_lines) break;
                 const uint64_t h = Fnv64(l);
-                if (sent.count(h)) continue;
+                if (known.count(h)) continue;
                 pso_hash.push_back(h);
                 pso.push_back(std::move(l));
-                if (pso.size() >= o.max_pso_lines) break;
             }
         }
     }

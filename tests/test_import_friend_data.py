@@ -42,6 +42,15 @@ def key_line(seed):
     return s + "\t" + h(fnv1a(s))
 
 
+def key_line_d3d12(seed, state="1"):
+    """A valid D1 compute line (same format as macky::d3d12::FormatPsoKey)."""
+    s = "D1\tc\t%x,0,0,0,0\t7\t%s\t" % (0x1000 + seed, state)
+    h = 0xCBF29CE484222325
+    for c in s.encode():
+        h = ((h ^ c) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return s + "%x" % h
+
+
 def make_zip(path, sha=SHA_A, pso=None, bits=None, edges=None, extra=None, fmt="macky-diag-1"):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("info.txt", "format=%s\napp=Test\nexe_sha256=%s\nmac_model=Mac14,2\ngpu=Apple M2\nmacos=26.0\n" % (fmt, sha))
@@ -193,6 +202,24 @@ with tempfile.TemporaryDirectory() as tmp:
                 "--estado", state, "--apply"]
     code, text = run(old_argv)
     assert code == 0 and {f: open(os.path.join(data2, f), "rb").read() for f in tree(data2)} == before, text
+
+    # Direct3D 12: its lines go to their own list, also in an upload that brings both kinds. Out of range counts as corrupt.
+    r12, data12 = os.path.join(tmp, "r12"), os.path.join(tmp, "data12")
+    os.makedirs(data12)
+    open(os.path.join(data12, "exe_sha256.txt"), "w").write("%s  exe\n" % SHA_A)
+    odd = key_line_d3d12(9).replace("D1\tc", "D1\tg")
+    put_obj(r12, "game/%s/2026-12-01/a.json.gz" % SHA_A, obj(pso=[key_line_d3d12(1), key_line_d3d12(2), odd]))
+    put_obj(r12, "game/%s/2026-12-01/b.json.gz" % SHA_A, obj(pso=[key_line_d3d12(2), key_line(1)]))
+    argv12 = ["--from-r2", "--r2-dir", r12, "--game", os.path.join(tmp, "game"), "--data-dir", data12, "--pso-seed", TOOL,
+              "--state", os.path.join(tmp, "state12.txt"), "--apply"]
+    code, text = run(argv12)
+    assert code == 0 and "pipelines: 0 -> 3 (+3)" in text, text
+    assert tree(data12) == ["exe_sha256.txt", "pso_list_d3d12.tsv", "pso_manifest.tsv"], tree(data12)
+    assert open(os.path.join(data12, "pso_list_d3d12.tsv")).read().splitlines()[1:] == [key_line_d3d12(1), key_line_d3d12(2)]
+    put_obj(r12, "game/%s/2026-12-02/c.json.gz" % SHA_A, obj(pso=[key_line_d3d12(1), key_line_d3d12(3)]))
+    code, text = run(argv12)
+    assert code == 0 and "pipelines: 3 -> 4 (+1)" in text, text
+    assert open(os.path.join(data12, "pso_list_d3d12.tsv")).read().splitlines()[1:] == [key_line_d3d12(i) for i in (1, 2, 3)]
 
     # --r2-state upload/download round trip through the bucket (and the old --estado-r2 subir|bajar spelling).
     code, text = run(["--game", "game", "--r2-dir", r2, "--state", state, "--r2-state", "upload"])

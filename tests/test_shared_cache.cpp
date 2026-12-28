@@ -1,5 +1,6 @@
 // Shared cache without UI or network: consent file, install id, pipeline and coverage deltas,
 // the retry queue (fake sender) and the body limits. Uses a temporary folder only.
+#include "macky/d3d12/d3d12_pso_key.hpp"
 #include "macky/pipeline_key.hpp"
 #include "macky/shared_cache.hpp"
 
@@ -43,9 +44,67 @@ static size_t Count(const std::string& hay, const std::string& needle) {
     return n;
 }
 
+// Real lines of Age of Mythology: Retold; the Worker's test validates the same two (infra/cache-worker/test/upload.test.ts).
+static const char* const kD3D12Graphics =
+    "D1\tg\t3e7351d949fb8d9c,1573ea3e96afa102,84d056afb804df0f,d8887d47ea804fea,0\tc806c0987d674584\t0.4.0.0.0.0.0.0.0.0.0.37.1.0.ffffffff.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.3.3.0.fffffffa.0.c0000000.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.7808e88a.0.6.0.0.0.0.3c329992.0.6.0.c.0.0.e7c308f8.0.1c.0.18.0.0.e7c308f8.1.1c.0.1c.0.0.bc45413.0.10.0.20.0.0.bc45413.1.10.0.28\tba9d311443e56486";
+static const char* const kD3D12Compute = "D1\tc\t7f095635092c44f3,0,0,0,0\tc806c0987d674584\t1\te81ed61894bf2fd7";
+
+static void TestShareableD3D12Lines() {
+    using namespace macky::d3d12;
+    D3D12PsoKey real, k;
+    assert(ParseShareablePsoLine(kD3D12Compute, &k) && k.state.compute);
+    assert(ParseShareablePsoLine(kD3D12Graphics, &real) && real.state.num_elements == 6);
+    const auto shareable = [&](auto&& change) {
+        D3D12PsoKey c = real;
+        change(c);
+        return ParseShareablePsoLine(FormatPsoKey(c), &k);
+    };
+    assert(shareable([](D3D12PsoKey& c) { c.state.depth_bias = 5; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.topology_type = 9; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.num_render_targets = 9; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.front_ccw = 2; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.num_elements = 17; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.elements[0].slot = 32; }));
+    assert(!shareable([](D3D12PsoKey& c) { c.state.stencil_read_mask = 0xFF; }));   // stencil is off: not normalized
+    assert(!shareable([](D3D12PsoKey& c) { c.shaders[0] = 0; }));
+    assert(!ParseShareablePsoLine(std::string(kD3D12Compute) + "\r", &k));   // ParsePsoKey takes it; it does not travel
+}
+
+// A Direct3D 12 game: its own list goes out, except what the app already carries.
+static void TestD3D12Upload(const fs::path& root) {
+    const std::string sha(64, 'c');
+    Options o;
+    o.game_id = "juego-12";
+    o.state_dir = (root / "state12").string();
+    o.shader_cache_dir = (root / "shaders12").string();
+    o.endpoint_url = "https://t.example";
+    WriteConsent(o.state_dir, true);
+    macky::d3d12::D3D12PsoKey odd;
+    macky::d3d12::ParsePsoKey(kD3D12Graphics, &odd);
+    odd.state.fill_mode = 0x12345678;   // a good checksum, a value no pipeline has
+    Put(fs::path(o.shader_cache_dir) / "pso_user_d3d12.tsv", std::string("# header\n") + kD3D12Graphics + "\n" + kD3D12Compute + "\nD1\tg\t/Users/x\n" +
+                                                                 macky::d3d12::FormatPsoKey(odd) + "\n");
+    o.known_pso_list = (root / "carried.tsv").string();
+    Put(o.known_pso_list, std::string(kD3D12Compute) + "\n");
+    std::string body;
+    int sends = 0;
+    const Sender capture = [&](const std::string& b, double) { body = b; ++sends; return SendResult::Sent; };
+    RunStats st = RunUpload(o, sha, capture);
+    assert(st.chunks_built == 1 && st.pso_lines == 1 && st.sent == 1);
+    assert(Count(body, "D1\\t") == 1 && body.find("3e7351d949fb8d9c") != std::string::npos);
+    assert(body.find("/Users") == std::string::npos && body.find("12345678") == std::string::npos && body.find("\"cov\"") == std::string::npos);
+    assert(RunUpload(o, sha, capture).chunks_built == 0 && sends == 1);
+    // A launcher that has not asked yet, or a "no": nothing leaves.
+    WriteConsent(o.state_dir, false);
+    o.known_pso_list.clear();
+    assert(RunUpload(o, sha, capture).chunks_built == 0 && sends == 1);
+}
+
 int main() {
+    TestShareableD3D12Lines();
     const fs::path root = fs::temp_directory_path() / ("macky_shared_cache_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
+    TestD3D12Upload(root);
     const std::string sha(64, 'c');
 
     Options o;
