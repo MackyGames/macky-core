@@ -36,7 +36,7 @@ int main() {
     reports::Options o;
     o.game_id = "sims2-mac", o.app_version = "1.2.3 (beta)", o.exe_path = dir + "/exe", o.state_dir = dir + "/state";
     o.endpoint_url = "https://t.example";
-    o.home_dir = "/Users/maria.perez", o.user_name = "maria.perez", o.names = {"María Pérez", "Maria", "Mac-de-Maria.local"};
+    o.home_dir = "/Users/maria.perez", o.user_name = "maria.perez", o.names = {"Maria", "María Pérez", "Mac-de-Maria.local"};
     const reports::Failure crash{"crash", "play", "signal_11", dir + "/game.log", ""};
 
     int calls = 0;

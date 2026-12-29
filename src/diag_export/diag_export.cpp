@@ -237,7 +237,10 @@ static void CutName(std::string& l, const std::string& name) {
 }
 
 std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name, size_t max_lines,
-                        const std::vector<std::string>& names) {
+                        const std::vector<std::string>& given) {
+    // The longest first: "Mac-de-Maria" would not be found once "Maria" is gone.
+    std::vector<std::string> names = given;
+    std::stable_sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
     // Keep the last max_lines lines first (cheaper), cap absurdly long ones.
     std::vector<std::string> lines;
     std::istringstream is(text);

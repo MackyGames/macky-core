@@ -27,7 +27,6 @@ std::string BundleVersion() {
 std::vector<std::string> PrivateNames() {
     std::vector<std::string> names;
     const auto add = [&](NSString* s) { if (s.length >= 3) names.emplace_back(s.UTF8String); };
-    // The longest first, so a full name leaves one mark and not three.
     NSString* full = NSFullUserName();
     add(NSHost.currentHost.localizedName);
     char host[256] = "";
