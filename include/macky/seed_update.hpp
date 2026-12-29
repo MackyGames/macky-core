@@ -8,9 +8,9 @@
 //   pso_list_d3d12.tsv D1 lines, the same for Direct3D 12
 //   exec.bin.gz        coverage bitmap, gzip
 //   edges.txt.gz       "kind from to" arrival edges, gzip
-// Sources (a base URL per game, so changing source = changing the URL):
-//   today:    <worker>/v1/seed/<game_id>/<exe_sha256>/<file>      (R2, prefix seeds/)
-//   tomorrow: https://github.com/macky-games/<repo>/releases/latest/download/<file>
+// Source: the game's own repo on GitHub, one release per exe with a fixed tag (kGitHubSeedUrl), where the
+// daily cache-import workflow publishes. Another source = another base URL, with the same format and signature
+// (the Worker still serves <worker>/v1/seed/{game_id}/{exe_sha256}/ from R2, for tests).
 // The app only downloads: it sends nothing beyond asking for the files, so it runs without consent.
 // The public key lives in the app; the private one stays with the maintainers, outside the repo.
 // ApplyPackage / BuildPackage are plain C++ (no network) and unit tested.
@@ -30,6 +30,11 @@ constexpr const char* kPsoFile = "pso_manifest.tsv";
 constexpr const char* kPsoD3D12File = "pso_list_d3d12.tsv";
 constexpr const char* kExecFile = "exec.bin.gz";
 constexpr const char* kEdgesFile = "edges.txt.gz";
+
+// game_id is the name of the game's repo.
+constexpr const char* kGitHubSeedUrl = "https://github.com/MackyGames/{game_id}/releases/download/seed-{exe_sha12}/";
+// Fills in {game_id}, {exe_sha256} and {exe_sha12} (its first 12 characters) and makes it end with '/'. "" stays "".
+std::string ExpandSeedUrl(std::string url, const std::string& game_id, const std::string& exe_sha256);
 
 struct Config {
     std::string game_id;

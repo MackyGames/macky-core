@@ -38,7 +38,7 @@ struct Options {
     std::string coverage_dir;     // folder with exec.bin + edges.txt (empty: no coverage)
     std::string endpoint_url;     // Worker base URL ("" = sharing disabled: no prompt, no menu item, no sends)
     // Signed seed downloads (seed_update.hpp). Independent of consent: it only asks for files.
-    std::string seed_base_url;        // "" = off; {game_id} and {exe_sha256} are expanded, e.g. <worker>/v1/seed/{game_id}/{exe_sha256}/
+    std::string seed_base_url;        // "" = off; placeholders as in seed::ExpandSeedUrl, e.g. seed::kGitHubSeedUrl
     std::string seed_public_key_hex;  // Ed25519 public key of the maintainers (64 hex)
     std::function<void(const seed::Result&)> on_seed; // hook: result.recompile -> rebuild the native module next start
     bool ask_consent = true;      // false: the game's launcher asks; with no answer yet nothing is asked or sent
