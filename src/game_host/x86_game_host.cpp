@@ -1,3 +1,4 @@
+#include "macky/win32_keyboard.hpp"
 #include "macky/x86_game_host.hpp"
 
 #include "macky/dev_console.hpp"
@@ -43,9 +44,15 @@ guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::fu
         PostClick(*ex, static_cast<uint32_t>(x), static_cast<uint32_t>(y), button);
         return true;
     };
-    // Keys and text go through SDL's queue, so they take the same path as the real keyboard.
+    // Keys go through SDL's queue, so they take the same path as the real keyboard. Text cannot: sdl2-compat has
+    // no SDL3 form of a pushed SDL_TEXTINPUT and SDL_PushEvent crashes on it. WM_CHAR is what it becomes anyway.
     gh.key = [exec_now, k = guion::SdlKeyHook()](const std::string& name) { return exec_now() && k(name); };
-    gh.text = [exec_now, t = guion::SdlTextHook()](const std::string& text) { return exec_now() && t(text); };
+    gh.text = [exec_now](const std::string& text) {
+        auto* ex = exec_now();
+        if (!ex) return false;
+        for (uint8_t c : win32kbd::Utf8ToCp1252Chars(text)) ex->PostHostWindowEvent(0x0102u /*WM_CHAR*/, c, 1u);
+        return true;
+    };
     gh.state = [exec_now](const std::string& name) -> int {
         auto* ex = exec_now();
         if (name == "juego") return ex ? 1 : 0;

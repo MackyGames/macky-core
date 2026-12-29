@@ -2216,13 +2216,15 @@ void TestVerifiedRanges(const fs::path& dir) {
  * would be; F hands its tail to the interpreter, which must read 0x1234 there, not a sentinel.
  * B: `push R; push T; ret` calls T (interpreted), which drops R and returns straight to main;
  * the interpreter finishes main, and the dropped host frames leave R back in its dead slot.
+ * `pushed` = 0x1234, or an address in the code section that no call precedes: Sims2EP9.exe pushes a
+ * record inside .securom, and the sentinel planted over it crashed the game when Families opened.
  */
-void TestFramesWithoutReturnAddress(const fs::path& dir) {
+void TestFramesWithoutReturnAddress(const fs::path& dir, uint32_t pushed, const std::string& module) {
     constexpr uint32_t kF = 0x00401100u, kA = 0x00401140u, kT = 0x00401180u, kR = 0x004011A0u;
     Asm a;
     a.Call(kA);                                         // call A
     a.Put({0xA3}); a.U32(kData + 4);                    // mov [kData+4], eax
-    a.Put({0x68}); a.U32(0x1234u);                      // push 0x1234
+    a.Put({0x68}); a.U32(pushed);                       // push data
     a.Put({0xE9}); a.U32(kF - (a.at + 4));              // jmp F (tail call with data on top)
     const uint32_t entry_end = a.at;
     a.Org(kF);
@@ -2258,9 +2260,9 @@ void TestFramesWithoutReturnAddress(const fs::path& dir) {
     opts.coverage = &cov;
     opts.extra_roots = {kF};
     std::vector<uint32_t> entries;
-    macky::LiftResult lifted = LiftForHybrid(pe, "no_return_slot", opts, entries);
+    macky::LiftResult lifted = LiftForHybrid(pe, module, opts, entries);
     assert(lifted.push_transfers == 1);
-    LiftedCall call = LoadLiftedModule(dir, "no_return_slot", lifted.cpp_source);
+    LiftedCall call = LoadLiftedModule(dir, module, lifted.cpp_source);
     assert(call);
     entries.erase(std::remove(entries.begin(), entries.end(), kT), entries.end()); // T's entry never ran: a stub
     const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x20u);
@@ -2268,8 +2270,9 @@ void TestFramesWithoutReturnAddress(const fs::path& dir) {
     uint32_t got = 0, from_t = 0;
     std::memcpy(&got, native.data.data(), 4);
     std::memcpy(&from_t, native.data.data() + 4, 4);
-    assert(got == 0x1234u && from_t == 0x55u);
-    assert(native.stats.interp_handoffs == 2); // T, F's tail
+    assert(got == pushed && from_t == 0x55u);
+    // T; the rest of T once it drops R (pushed, not called: no sentinel, so the run ends there); F's tail
+    assert(native.stats.interp_handoffs == 3);
     AssertSameState(interp, native, "frames without a return address");
     std::cout << "[test_x86_recomp] s.interp over data slots and frames left without RET (SecuROM VM) OK\n";
 }
@@ -2813,7 +2816,8 @@ int main() {
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialPushTransfers(temp_dir);
     TestVerifiedRanges(temp_dir);
-    TestFramesWithoutReturnAddress(temp_dir);
+    TestFramesWithoutReturnAddress(temp_dir, 0x1234u, "no_return_slot");
+    TestFramesWithoutReturnAddress(temp_dir, 0x004011A2u, "code_section_data");
     TestLongjmpOutOfNestedLiftedFrames(temp_dir);
     TestOuterSentinelAcrossLiftedFrames(temp_dir);
     TestGuestThrowAcrossLiftedFrame(temp_dir);

@@ -1827,7 +1827,7 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
     // Lifted -> lifted calls nest host frames: past this they go to the interpreter (the same
     // reserve RunLoop keeps before it enters native code).
     s.host_stack_guard = host_stack_low_ ? host_stack_low_ + kHostStackReserve : 0;
-    lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0, cpu.regs[4]});
+    lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0, cpu.regs[4], cpu.eip});
     struct PopFrame {
         std::vector<LiftedFrame>& frames;
         bool& watch;
@@ -1881,9 +1881,41 @@ bool X86HybridExecutor::IsReturnAddressSlotValue(uint32_t v) const {
     const uint32_t rva = v - pe_->ImageBase();
     for (const auto& sec : pe_->Sections()) {
         if (!(sec.characteristics & 0x20000020u)) continue; // MEM_EXECUTE | CNT_CODE
-        if (rva >= sec.virtual_address && rva - sec.virtual_address < std::max(sec.virtual_size, sec.raw_size)) return true;
+        if (rva >= sec.virtual_address && rva - sec.virtual_address < std::max(sec.virtual_size, sec.raw_size)) return FollowsCall(v);
     }
     return false;
+}
+
+bool X86HybridExecutor::FollowsCall(uint32_t va) const {
+    // A code section also holds data: Sims2EP9.exe pushes 0x1eb5c5a, a record inside .securom, as an
+    // argument and jumps to 0x562901. Only a call right before the address makes it a return address;
+    // for the rest (a pushed continuation too) InterpFromLifted's run without a sentinel is right.
+    uint8_t b[7]{};
+    if (!ReadGuestBytes(va - 7u, b, sizeof(b))) return false;
+    if (b[2] == 0xE8) return true;                                           // call rel32
+    const auto is_call = [&](size_t len) {                                   // call r/m32: FF /2 of that length
+        const uint8_t* p = b + 7 - len;
+        if (p[0] != 0xFF || ((p[1] >> 3) & 7u) != 2u) return false;
+        const uint8_t mod = p[1] >> 6, rm = p[1] & 7u;
+        size_t n = 2;
+        if (mod != 3 && rm == 4) n += 1 + ((mod == 0 && (p[2] & 7u) == 5u) ? 4u : 0u);
+        if (mod == 1) n += 1;
+        if (mod == 2 || (mod == 0 && rm == 5)) n += 4;
+        return n == len;
+    };
+    return is_call(2) || is_call(3) || is_call(4) || is_call(6) || is_call(7);
+}
+
+std::string X86HybridExecutor::DescribePlantedSentinels(const std::string& error) const {
+    if (error.find("0xdeae") == std::string::npos && error.find("sentinel") == std::string::npos) return {};
+    std::ostringstream oss;
+    oss << " [sentinels planted, latest first (slot: value it replaced, handed to, esp, native entry):" << std::hex;
+    for (uint32_t i = 1; i <= planted_.size() && i <= planted_idx_; ++i) {
+        const PlantedSentinel& p = planted_[(planted_idx_ - i) & 63u];
+        oss << " " << p.stop << "@" << p.slot << ":" << p.old_value << ",eip=" << p.eip << ",esp=" << p.esp << ",fn=" << p.entry_va;
+    }
+    oss << "]";
+    return oss.str();
 }
 
 uint32_t X86HybridExecutor::NextNativeReturnSentinel() const {
@@ -2315,6 +2347,7 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         r.steps_executed = first;
         throw LiftedUnwind{std::move(r), cpu, false};
     }
+    if (plant) ex.planted_[ex.planted_idx_++ & 63u] = PlantedSentinel{stop, frame_esp, ret, eip, s.esp, frame.entry_va};
     cpu.eip = eip;
     const bool slice_expired = ex.NativeSliceExpired(first);
     if (slice_expired) { // the nested run's first iteration switches threads
@@ -2597,7 +2630,7 @@ HybridRunResult X86HybridExecutor::RunFromEntry(uint64_t max_steps) {
             const size_t k = (recent_idx_ - 1 - i) & 15u;
             oss << " 0x" << std::hex << recent_eips_[k] << "(eax=" << recent_eax_[k] << ")";
         }
-        oss << "]";
+        oss << "]" << DescribePlantedSentinels(res.error);
         res.error += oss.str();
     }
     return res;

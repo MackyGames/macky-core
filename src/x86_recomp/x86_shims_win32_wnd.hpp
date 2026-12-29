@@ -12,4 +12,9 @@ namespace macky {
 // guest only when the guest asked with TrackMouseEvent(TME_LEAVE), once per request, like Windows.
 void RegisterWindowShims(X86HybridExecutor& exec);
 
+// A full-screen D3D9 device (CreateDevice / Reset with Windowed = FALSE) makes its device window cover
+// the display mode: x,y = 0,0 and the back buffer's size. No message is sent to the guest. `pp` is
+// D3DPRESENT_PARAMETERS (14 dwords); a windowed one, or an unknown window, changes nothing.
+void FitFullscreenDeviceWindow(X86HybridExecutor& exec, const uint32_t* pp, uint32_t focus_hwnd);
+
 } // namespace macky

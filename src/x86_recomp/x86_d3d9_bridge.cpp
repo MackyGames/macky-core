@@ -5,6 +5,7 @@
 // count unbalances the guest stack, so keep the tables in sync with the SDK headers.
 
 #include "x86_d3d9_bridge.hpp"
+#include "x86_shims_win32_wnd.hpp"
 
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/d3d9_softraster.hpp"
@@ -4947,6 +4948,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         std::memcpy(cur, pp, sizeof(pp));
         e.WriteGuestBytes(a[1], pp, sizeof(pp));
         LogPresentParams("Reset", pp, b->dev.init.behavior_flags);
+        FitFullscreenDeviceWindow(e, cur, b->dev.init.focus_hwnd);
         if (Res* bb = b->Find(b->dev.backbuffer)) {
             b->UnlockSub(*bb, 0);
             bb->width = cur[0]; bb->height = cur[1]; bb->format = cur[2]; bb->multisample = cur[4]; bb->multisample_quality = cur[5];
@@ -5924,6 +5926,7 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     auto b = std::make_shared<Bridge>();
     b->exec = &exec;
     b->dev.init = init;
+    FitFullscreenDeviceWindow(exec, init.pp, init.focus_hwnd);
     // Before the vtables: BuildTable installs the timing wrapper only when this is on.
     if (const char* st = std::getenv("MACKY_D3D9_STATS")) g_d3d9_stats.every = static_cast<uint32_t>(std::max(0, std::atoi(st)));
 

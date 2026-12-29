@@ -24,6 +24,8 @@
 //   captura <file.png> [10s]       the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
 //                                  default /tmp/macky_guion); the line reports size and how much is not black
 //   tope <N>s                      default limit for the esperar_* steps and captura from here on (120s)
+//   seguir <file>                  waits for the file, runs the steps in it, deletes it and waits again: to drive
+//                                  a running game screen by screen ('salir' in the file ends it)
 //   salir                          ends the script ("fin ok") and asks the game to quit (Hooks::quit)
 //   <game command> args...         Hooks::commands
 // [N s] limits are wall-clock seconds; a step that hits its limit fails.

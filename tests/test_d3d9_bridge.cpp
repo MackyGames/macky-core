@@ -3639,6 +3639,36 @@ void BuildLote11bScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] Reset releases the device's binding references OK.\n"; });
     ExpectViewport(s, env, 0, 0, 640, 480, 0.0f, 1.0f, "second Reset viewport");
     ExpectRs(s, env, 7u, 0u, "Reset ZENABLE without auto depth-stencil");
+
+    // A windowed Reset leaves the device window alone; a full-screen one makes it cover the mode, with
+    // no message (Sims 2 shrinks its window by 10 px before asking for full screen).
+    static uint32_t fs_hwnd = 0;
+    static auto fs_reset = [](Script& sc, Env& en, uint32_t windowed) {
+        sc.Host([&en, windowed] {
+            const uint32_t p[14] = {640u, 480u, 22u, 1u, 0u, 0u, 1u, fs_hwnd, windowed, 0u, 0u, 0u, 0u, 0u};
+            en.e.WriteGuestBytes(en.pp, p, sizeof(p));
+        });
+        sc.ComOk(en.dev, kDevReset, [&en] { return std::vector<uint32_t>{en.pp}; });
+    };
+    static auto fs_expect = [](Env& en, int32_t x, int32_t y, int32_t w, int32_t h) {
+        macky::win32wnd::Window win;
+        const bool found = en.e.Windows().Snapshot(fs_hwnd, &win);
+        assert(found && win.x == x && win.y == y && win.w == w && win.h == h);
+    };
+    s.Host([&env] {
+        macky::win32wnd::Window win;
+        win.client_is_window = true;
+        win.x = 5; win.y = 5; win.w = 630; win.h = 470;
+        fs_hwnd = static_cast<uint32_t>(env.e.Windows().CreateWindow(win));
+    });
+    fs_reset(s, env, 1u);
+    s.Host([&env] { fs_expect(env, 5, 5, 630, 470); });
+    fs_reset(s, env, 0u);
+    s.Host([&env] {
+        fs_expect(env, 0, 0, 640, 480);
+        std::cout << "[test_d3d9_bridge] full-screen Reset fits the device window OK.\n";
+    });
+    ResetDevice(s, env, 640, 480, 0, 0);
     s.Com(env.dev, kGetDepthStencilSurface, [&env] { return std::vector<uint32_t>{env.out}; },
           [&env](uint32_t hr) { assert(hr == 0x88760866u && env.U32(env.out) == 0u); }); // D3DERR_NOTFOUND
     s.Com(env.dev, kDevReset, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });

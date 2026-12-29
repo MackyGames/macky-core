@@ -5,6 +5,7 @@
 #include "macky/win32_keyboard.hpp"
 #include "macky/win32_window.hpp"
 
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -549,6 +550,7 @@ private:
     // v could be a return address (code in the image, a trampoline, a sentinel): s.interp only
     // plants its sentinel over such a slot.
     bool IsReturnAddressSlotValue(uint32_t v) const;
+    bool FollowsCall(uint32_t va) const; // the bytes before va are a call instruction
     bool IsInGuestStack(uint32_t va); // inside the running guest thread's stack (TEB limits)
     // Hot path of every import / COM call: trampoline VA -> (name, handler) by direct index
     // ((va - kTrampolineBase) / 4), no hashing and no std::string on the way. `name` points into
@@ -966,10 +968,19 @@ private:
         LiftedCallFn fn = nullptr;     // module running it
         uint32_t handoff_va = 0;       // where its latest s.interp started (0: none / an import)
         uint32_t entry_esp = 0;        // guest ESP at the call (its return address slot)
+        uint32_t entry_va = 0;         // native entry the interpreter called
     };
     // Native calls in progress on the running host stack, innermost last. Like nested_depth_ and
     // active_cpu_ it belongs to the running fiber: SwitchHostStack swaps it per thread.
     std::vector<LiftedFrame> lifted_frames_;
+    // Latest return sentinels planted by InterpFromLifted, for the crash report: a fault near
+    // 0xDEAExxxx means one overwrote a word that was not a return address.
+    struct PlantedSentinel {
+        uint32_t stop = 0, slot = 0, old_value = 0, eip = 0, esp = 0, entry_va = 0;
+    };
+    std::array<PlantedSentinel, 64> planted_{};
+    uint32_t planted_idx_ = 0;
+    std::string DescribePlantedSentinels(const std::string& error) const;
     uint32_t nested_depth_ = 0;              // nested interpreter loops in progress
     uint32_t nested_stop_esp_ = 0;           // innermost nested run: RunNested's stop_above_esp
     uintptr_t host_stack_low_ = 0;           // lowest usable address of the host stack running now (0: unknown)

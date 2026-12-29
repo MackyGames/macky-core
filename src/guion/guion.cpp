@@ -173,6 +173,8 @@ ParseResult Parse(const std::string& text, const std::vector<std::string>& extra
             if (na < 1 || na > 2 || !opt_limit(1)) return fail("captura: <file.png> [limit]");
         } else if (c == "tope") {
             if (na != 1 || !ParseSeconds(s.args[0], &d) || d <= 0) return fail("tope: <N>s");
+        } else if (c == "seguir") {
+            if (na != 1) return fail("seguir: <file>");
         } else if (c == "salir") {
             if (na != 0) return fail("salir takes no arguments");
         } else {
@@ -347,6 +349,27 @@ bool Runner::RunStep(const Step& s) {
         if (got >= want) { FinishStep(true, std::to_string(got) + " frames"); return true; }
         return false;
     }
+    if (c == "seguir") {
+        // Whoever drives the game writes the next steps elsewhere and renames them onto <file>.
+        const std::string path = ResolveOutput(s.args[0]);
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
+        std::stringstream text;
+        text << in.rdbuf();
+        in.close();
+        std::remove(path.c_str());
+        std::vector<std::string> extra;
+        for (const auto& cmd : hooks_.commands) extra.push_back(cmd.first);
+        ParseResult next = Parse(text.str(), extra);
+        if (!next.ok()) {
+            Log(std::string(kTag) + " seguir: line " + std::to_string(next.error_line) + ": " + next.error);
+            return false;
+        }
+        // They go before this step, which waits again after them. `s` is not valid past the insert.
+        steps_.insert(steps_.begin() + static_cast<std::ptrdiff_t>(index_), next.steps.begin(), next.steps.end());
+        step_started_ = false;
+        return true;
+    }
     if (c == "tope") {
         ParseSeconds(s.args[0], &default_limit_);
         FinishStep(true, Fmt("%.1f s", default_limit_));
@@ -456,6 +479,7 @@ bool Runner::RunStep(const Step& s) {
         return true;
     }
     if (c == "salir") {
+        steps_.resize(index_ + 1); // the script ends here, also inside a 'seguir' file
         FinishStep(true, "asking the game to quit");
         return true;
     }

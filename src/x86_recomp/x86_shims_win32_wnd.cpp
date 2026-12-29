@@ -657,6 +657,18 @@ void DefProc(X86HybridExecutor& e, HybridCpuState& cpu, const WmPtr& wm, uint32_
 
 } // namespace
 
+void FitFullscreenDeviceWindow(X86HybridExecutor& exec, const uint32_t* pp, uint32_t focus_hwnd) {
+    if (pp[8] || !pp[0] || !pp[1]) return; // Windowed, BackBufferWidth, BackBufferHeight
+    WindowManager& wm = exec.Windows();
+    std::lock_guard<std::mutex> lock(wm.Mutex());
+    Window* w = wm.FindLocked(pp[7] ? pp[7] : focus_hwnd); // hDeviceWindow
+    if (!w) return;
+    w->x = 0;
+    w->y = 0;
+    w->w = static_cast<int32_t>(pp[0]);
+    w->h = static_cast<int32_t>(pp[1]);
+}
+
 void RegisterWindowShims(X86HybridExecutor& exec) {
     WmPtr wm = exec.WindowsShared();
 

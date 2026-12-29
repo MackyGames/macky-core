@@ -244,6 +244,23 @@ void TestCapture() {
     assert(NonBlackFraction(0, 0, nullptr) == 0.0);
 }
 
+void TestFollow() {
+    const std::string path = std::filesystem::temp_directory_path().string() + "/macky_test_seguir_" + std::to_string(getpid()) + ".txt";
+    Fake f;
+    Runner r("t", MustParse("seguir " + path + "\n"), f.MakeHooks());
+    r.Tick();
+    assert(!r.Finished());
+    { std::ofstream(path) << "volar\n"; } // a bad line is reported and the game goes on
+    r.Tick();
+    assert(!r.Finished() && f.Logged("seguir: line 1: unknown command: volar") && !std::filesystem::exists(path));
+    { std::ofstream(path) << "tope 3s\ntope 4s\n"; }
+    r.Tick(); r.Tick();
+    assert(!r.Finished() && f.Logged("va tope 4s") && !std::filesystem::exists(path));
+    { std::ofstream(path) << "salir\n"; }
+    r.Tick(); r.Tick();
+    assert(f.quits == 1);
+}
+
 void TestExecutorOneShot() {
     // The executor side the D3D9 bridge drives: one request, one delivery, then nothing pending.
     macky::X86HybridExecutor ex;
@@ -287,6 +304,7 @@ int main() {
     TestHappyPath();
     TestTimeouts();
     TestCapture();
+    TestFollow();
     TestExecutorOneShot();
     TestFromEnv();
     std::printf("guion: ok\n");

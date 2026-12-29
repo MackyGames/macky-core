@@ -29,6 +29,7 @@ One step per line; `#` starts a comment; arguments are separated by spaces and `
 | `escribir "texto"` | Text as if typed (UTF-8) |
 | `captura <archivo.png> [10s]` | The next drawn frame as a PNG. Relative paths go under `MACKY_GUION_SALIDA` (default `/tmp/macky_guion`) |
 | `tope <N>s` | Default timeout for `esperar_*`, inputs and game commands from that point on (120 s at the start) |
+| `seguir <file>` | Waits until the file exists (relative paths under `MACKY_GUION_SALIDA`), runs the steps in it, deletes it and waits again: drives a running game screen by screen without restarting it. Write the steps to another file and rename it; `salir` inside ends the script |
 | `salir` | Ends the script (`fin ok`) and asks the game to close (`Hooks::quit`) |
 | `<game command> args…` | `Hooks::commands` |
 
