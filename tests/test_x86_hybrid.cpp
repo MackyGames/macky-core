@@ -2066,6 +2066,50 @@ void TestVirtualAllocNoLeakAndLargeAddressAware() {
               << " x 16 MB); LAA " << n << " x 16 MB (" << upper << " above 0x81000000) OK.\n";
 }
 
+/**
+ * EA's re-release of The Sims 2 is based at 0xA0000000. Its memory still has to come from the first
+ * 2 GB, as on Windows: D3DX9 keeps handles as negated pointers, so a heap above 0x80000000 turns a
+ * handle into a "string" at a random address (SIGBUS when choosing a neighborhood).
+ */
+void TestHighImageAllocatesLow() {
+    const std::vector<uint8_t> code = {
+        0x6A, 0x40, 0x6A, 0x00, 0x68, 0x00, 0x00, 0x00, 0x7D, // push 64; push 0; push ProcessHeap
+        0xFF, 0x15, 0x60, 0x30, 0x00, 0xA0,                   // call [HeapAlloc]
+        0xA3, 0x00, 0x20, 0x00, 0xA0,                         // mov [0xA0002000], eax
+        0xC7, 0x00, 0x78, 0x56, 0x34, 0x12,                   // mov dword [eax], 0x12345678
+        0x6A, 0x04, 0x68, 0x00, 0x30, 0x00, 0x00,             // PAGE_READWRITE; MEM_COMMIT | MEM_RESERVE
+        0x68, 0x00, 0x00, 0x00, 0x01, 0x6A, 0x00,             // 16 MB; NULL
+        0xFF, 0x15, 0x64, 0x30, 0x00, 0xA0,                   // call [VirtualAlloc]
+        0xA3, 0x04, 0x20, 0x00, 0xA0,                         // mov [0xA0002004], eax
+        0xC7, 0x00, 0x21, 0x43, 0x65, 0x87,                   // mov dword [eax], 0x87654321
+        0x89, 0x25, 0x08, 0x20, 0x00, 0xA0,                   // mov [0xA0002008], esp
+        0x31, 0xC0, 0xC3,                                     // xor eax, eax; ret
+    };
+    for (const bool laa : {false, true}) {
+        auto bytes = BuildImportPe32(code, {"HeapAlloc", "VirtualAlloc"});
+        WriteU32(bytes, 0x98 + 28, 0xA0000000u);
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        exec.SetLargeAddressAware(laa);
+        assert(exec.LoadPe(pe, 0x70000000u));
+        const auto res = exec.RunFromEntry(100000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] high image: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        uint32_t heap = 0, block = 0, esp = 0, v = 0;
+        assert(exec.ReadGuestU32(0xA0002000u, heap) && exec.ReadGuestU32(0xA0002004u, block) && exec.ReadGuestU32(0xA0002008u, esp));
+        assert(heap >= 0x10000u && heap < 0x7D000000u && exec.ReadGuestU32(heap, v) && v == 0x12345678u);
+        assert(block >= 0x10000u && block < 0x7D000000u && exec.ReadGuestU32(block, v) && v == 0x87654321u);
+        assert(esp > 0xA0004000u && exec.IsGuestRangeMapped(esp, 4)); // the main stack stays next to the image
+        // The usual home of a DLL stays free; the heap has the room a low image gives it.
+        assert(!exec.IsGuestRangeMapped(0x10000000u, 4));
+        uint32_t big = 0;
+        for (uint32_t i = 0; i < 50; ++i) { big = exec.HeapAllocBlock(0x01000000u, false); assert(big && big < 0x7D000000u); }
+        assert(!exec.IsGuestRangeMapped(0x80000000u, 4) && !exec.IsGuestRangeMapped(0xB0000000u, 4));
+    }
+    std::cout << "[test_x86_hybrid] Image at 0xA0000000: heap and VirtualAlloc below 2 GB OK.\n";
+}
+
 namespace {
 void Put16(std::vector<uint8_t>& v, uint32_t x) { v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF); }
 void Put32(std::vector<uint8_t>& v, uint32_t x) { Put16(v, x & 0xFFFF); Put16(v, x >> 16); }
@@ -2959,6 +3003,7 @@ int main() {
     TestUnlimitedSteps();
     TestVirtualAllocWholeWindowAndRelease();
     TestVirtualAllocNoLeakAndLargeAddressAware();
+    TestHighImageAllocatesLow();
     TestLoadLibraryByName();
     TestChangeNotificationBlocksUntilStop();
     TestX87EnvironmentAndSave();

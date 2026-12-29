@@ -714,10 +714,16 @@ private:
     // [main_lo_, main_hi_): the main window above the NULL guard, always committed (the first test
     // of IsGuestRangeMapped); empty until LoadPe commits it.
     bool InMainWindow(uint32_t va, size_t size) const {
-        return va >= main_lo_ && static_cast<uint64_t>(va) + size <= main_hi_;
+        const uint64_t end = static_cast<uint64_t>(va) + size;
+        return (va >= main_lo_ && end <= main_hi_) || (va >= low_heap_lo_ && end <= low_heap_hi_);
     }
     uint32_t main_lo_ = 0xFFFFFFFFu;
     uint64_t main_hi_ = 0;
+    // An image based above 2 GB (EA's re-releases: 0xA0000000) keeps its bump heap down here, always
+    // committed too: Windows hands out low addresses first, and D3DX9 tells a handle from a string by
+    // the sign of the pointer, so a heap above 0x80000000 breaks it. Empty for a low image.
+    uint32_t low_heap_lo_ = 0xFFFFFFFFu;
+    uint64_t low_heap_hi_ = 0;
 
     const PeImage* pe_ = nullptr;
     uint32_t guest_base_ = 0;   // start of the main window (image, heap, main stack)
@@ -760,6 +766,7 @@ private:
     // but committed (host PROT_READ|PROT_WRITE) only while a reservation holds it, and PROT_NONE
     // again on MEM_RELEASE. IsGuestRangeMapped finds those reservations in valloc_live_.
     //  - low:   [main window end, 0x7D000000): the rest of the 2 GB Windows user space, always.
+    //           For an image above 2 GB, everything around its low heap.
     //           Stops below PEB.ProcessHeap (0x7D000000), the synthetic HMODULEs (0x7E000000)
     //           and the trampolines (0x7F000000).
     //  - upper: [0x81000000, 0xD0000000), 1.25 GB, only for a Large Address Aware process
