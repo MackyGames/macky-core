@@ -122,9 +122,10 @@ launchctl bootout gui/$(id -u)/com.mackygames.cache-import                      
 The same script runs every day in macky-core's Actions, on ubuntu, for every game in `GAMES` (the matrix comes from `scripts/sync_games.py --matrix`), and by hand with *Run workflow* (optional `game`):
 
 1. **import**: builds `macky_pso_seed` and `macky_seed` without CMake (`tools/ci/build_seed_tools.sh`; on Linux the hashes come from OpenSSL), downloads the import state from `_control/import-state/<game>.txt` in the bucket (`import_friend_data --r2-state download`; runners keep nothing between days) and runs `import_daily_cache.sh` in `MACKY_MODO=ci`: import, commit and a `chore/cache-import-<date>` PR in the game. No CMake and no `ctest` there: the PR runs the game's own checks. A day with an import PR of that game still open imports nothing.
-2. **certify** (macOS, only if some coverage changed): builds `macky_recomp` and runs `x86_certify`. Hosted runners have no game exe, so the module itself is built on each player's Mac (`macky::prepare`) from the new coverage.
-3. **merge**: waits for the PR's checks and merges it. This is the **only auto-merge** in the org (Esteban, 2026-12-10). A PR without checks after 10 minutes is left for Esteban with a comment. Then it saves the state and runs `--delete-pending`.
-4. **publish**: signs the seed and publishes one release per exe in the game repo, fixed tag `seed-<sha12>`, never *latest*; assets are replaced, `version.json` and `version.json.sig` last. Only this job reads `MACKY_SEED_KEY`.
+2. **merge**: waits for the PR's checks and merges it. This is the **only auto-merge** in the org (Esteban, 2026-12-10). A PR without checks after 10 minutes is left for Esteban with a comment. Then it saves the state and runs `--delete-pending`.
+3. **publish**: signs the seed and publishes one release per exe in the game repo, fixed tag `seed-<sha12>`, never *latest*; assets are replaced, `version.json` and `version.json.sig` last. Only this job reads `MACKY_SEED_KEY`.
+
+No job uses a macOS runner (Esteban's decision). The x86 certifier checks the translator, not the imported data: `ctest` runs it on Esteban's Mac before the translator changes. The module itself is built on each player's Mac (`macky::prepare`) from the new coverage.
 
 Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MACKY_SEED_KEY`, `MACKY_BOT_PRIVATE_KEY`, and the variable `MACKY_BOT_APP_ID` (GitHub App `mackygames-bot`; its token opens and merges the PRs and publishes the releases). The app keeps downloading seeds from the Worker while the repos are private.
 
