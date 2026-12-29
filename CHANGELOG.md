@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.1](https://github.com/MackyGames/macky-core/compare/v0.1.0...v0.1.1) (2026-12-29)
+
+
+### New
+
+* **release:** apps that open on a player's Mac, and unsigned test versions ([218d741](https://github.com/MackyGames/macky-core/commit/218d741885bcc0553f1ec2f0fa65984233ad634c))
+* **release:** SDL for macOS 26 inside every app, and no trace of who built it ([f123869](https://github.com/MackyGames/macky-core/commit/f123869dbfa7f503a2cf2098d32602371a628d9b))
+* **release:** unsigned test versions as a draft pre-release, with the notice that says so ([b56f670](https://github.com/MackyGames/macky-core/commit/b56f6702cb9700b87d26e7893ee95f6f9f7b141b))
+
+
+### Fixed
+
+* **release:** bright window for the .dmg of The Sims 2, and the app called by the game's name ([8b3f526](https://github.com/MackyGames/macky-core/commit/8b3f526816e776cc9517579cd097548b6998bddb))
+* **shared-cache:** closing the game after a new seed no longer crashes ([17a0ab0](https://github.com/MackyGames/macky-core/commit/17a0ab0e32f4cd745a5db45f30d854f33900680e))
+* **steam:** a 32-bit game speaks the language chosen in our app ([5f1719d](https://github.com/MackyGames/macky-core/commit/5f1719da4e58efbc26ad2b5f0ffa2fae69c1e32a))
+* **x86:** an exe based above 2 GB gets its memory below 2 GB ([3c45b3f](https://github.com/MackyGames/macky-core/commit/3c45b3f0b2958a6b12764bda080aa38e2fcca6b7))
+
 ## 0.1.0 (2026-12-29)
 
 
