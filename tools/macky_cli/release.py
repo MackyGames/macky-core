@@ -176,9 +176,9 @@ def release(args, say):
     out.mkdir(parents=True, exist_ok=True)
     made = []
     with tempfile.TemporaryDirectory() as tmp:
-        app = Path(tmp) / source.name
+        info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
+        app = Path(tmp) / (info["CFBundleName"] + ".app")  # what Finder shows is the game's name, not the build's
         call("ditto", source, app)
-        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         problems = check(app, info, args)
         if problems and args.draft:
             raise RuntimeError("; ".join(problems))
@@ -198,7 +198,7 @@ def release(args, say):
         if args.key:
             call(args.seed_tool, "app", app, "--out", out, "--key", args.key)
             made += [out / n for n in ("update.json", "update.json.sig", json.loads((out / "update.json").read_text())["zip"])]
-        dmg = out / (source.stem.replace(" ", "-") + ".dmg")
+        dmg = out / (app.stem.replace(" ", "-") + ".dmg")
         make_dmg(app, info, place, Path(tmp) / "art", dmg)
         if args.identity != "-":
             call("codesign", "--force", "--sign", args.identity, "--timestamp", "-i", info["CFBundleIdentifier"] + ".dmg", dmg)

@@ -29,8 +29,10 @@ Why this order: `kb get macos-games/app-signing-and-release#stapling-container-o
 `launcher/LauncherDiskImage.swift` draws it with the game's own `LauncherSkin`: its material, its logo, two places and an arrow. **It is the rule for every game and it is automatic: no game makes a picture by hand**, and the positions of the icons come from the same file.
 
 - **No words.** It is one picture for every language; Finder writes the names of the app and of Applications.
-- **A plate under each name.** Finder chooses black or white and nobody can change it, so the plate is a gray with 4.5:1 against both.
+- **A plate under each name.** Finder chooses black or white and nobody can change it, so the plate has 4.5:1 against both (a luminance of 0.18).
 - **The icon is the game's.** An app without one gets a warning, never a made-up icon.
+- **The game's name, with its spaces.** The app in the `.dmg` is called like `CFBundleName`, whatever the build calls it (`TheSims2.app` becomes `The Sims 2.app`).
+- **Its own colors when it needs them.** `LauncherSkin.diskImage` is for a launcher that counts on pictures of the player's copy: here there is none, and its plain colors can be too dark.
 - **The volume has its own icon:** the drive macOS shows for any disk image, untouched, with the app's icon on it and no shadow under that one. It shows on the desktop, in the sidebar and in the window's title. The downloaded `.dmg` file keeps the plain icon of macOS: one set on the file is lost when it is downloaded.
 - The window is written straight into `.DS_Store` (`tools/macky_cli/ds_store.py`), without asking Finder: no permission, no screen, no waiting. The alias to the picture is written by hand because the system's would carry the path of the `.dmg` on the Mac that made it.
 
