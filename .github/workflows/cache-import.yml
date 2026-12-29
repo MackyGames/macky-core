@@ -9,7 +9,7 @@
 # No macOS runner here (Esteban's decision): the x86 certifier does not read the imported data, it checks
 # the translator, and ctest runs it on Esteban's Mac before the translator changes.
 #
-# The app keeps downloading seeds from the Worker while the repos are private.
+# The games download their seed from that release (seed::kGitHubSeedUrl).
 # Secrets (macky-core only): R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, MACKY_SEED_KEY
 # (only the publish job reads it), MACKY_BOT_PRIVATE_KEY; variable MACKY_BOT_APP_ID.
 name: cache-import
