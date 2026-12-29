@@ -26,10 +26,10 @@ sources:
 
 # Drag-to-Applications disk images
 
-> Facts only. Bullets marked "Inference" are our own reading; "Reported" means a third-party project says so and nobody here has reproduced it. No disk image was built or mounted to write this.
+> Facts only. Bullets marked "Inference" are our own reading; "Reported" means a third-party project says so and nobody here has reproduced it. What was measured here says so.
 
 > **Not confirmed** (not rules):
-> - Which label color Finder really uses over a picture background, per macOS version (one measurement against several reports).
+> - Which label color Finder really uses over a picture background, per macOS version (black on 27.2.1 and 27.4 in Dark, against several reports).
 > - Whether APFS images show the background reliably today; two tools ship APFS by default.
 > - The minimum window-to-picture offset on macOS 26 (32 pt is from one project on 27.2.1).
 > - Whether `/Applications` shows a localized name under a symlink called `Applications`.
@@ -76,6 +76,8 @@ sources:
 - Sending Apple events to Finder needs the user's Automation permission and fails with -1743 without it. [Apple Developer Forums: https://developer.apple.com/forums/thread/709877]
 - Measured by one project on macOS 27.2.1: the window had to be 432 pt tall for a 400 pt background to show in full, so the window bounds include about 32 pt of title bar. [penmail pull 23: https://github.com/pentelic-ai/penmail/pull/23]
 - Defaults differ per tool: create-dmg 500x350 with 128 pt icons and 16 pt text; sindresorhus/create-dmg 660x400 with 160 pt icons at (180,170) and (480,170); electron-builder 540x300. [create-dmg: https://github.com/create-dmg/create-dmg/blob/master/create-dmg] [sindresorhus cli.js: https://github.com/sindresorhus/create-dmg/blob/main/cli.js] [electron-builder dmgUtil.ts: https://github.com/electron-userland/electron-builder/blob/master/packages/dmg-builder/src/dmgUtil.ts]
+- Measured here on macOS 27.4: an HFS+ `UDZO` image with a hand-written `.DS_Store` (`bwsp`, `icvp` with a classic alias, `icvl`, `vSrn`, `Iloc`) shows its background, positions and Applications icon; the window is the picture plus 32 pt. [macky-core docs/release.md: https://github.com/MackyGames/macky-core/blob/main/docs/release.md]
+- Measured here on macOS 27.4 with 128 pt icons and 13 pt text: the middle of a label is about 83 pt under the middle of its icon. [macky-core docs/release.md: https://github.com/MackyGames/macky-core/blob/main/docs/release.md]
 - A volume icon is `.VolumeIcon.icns` at the root plus the custom-icon attribute on the volume (`SetFile -a C`). [create-dmg: https://github.com/create-dmg/create-dmg/blob/master/create-dmg]
 - `SetFile` is marked deprecated since Xcode 6. [Apple man SetFile: file:///Applications/Xcode.app/Contents/Developer/usr/share/man/man1/SetFile.1]
 - A classic alias stores the volume name in a 28-byte Pascal string (27 characters), and sindresorhus/create-dmg rejects longer titles for that reason. [mac_alias alias.py: https://github.com/dmgbuild/mac_alias/blob/master/src/mac_alias/alias.py] [sindresorhus cli.js: https://github.com/sindresorhus/create-dmg/blob/main/cli.js]
@@ -93,6 +95,7 @@ sources:
 <!-- tags: topic=theming; platform=macos; concern=legibility,a11y; keywords=dark mode, modo oscuro, icon label, etiquetas, contraste, plate, background picture -->
 - Measured by one project with screenshots on macOS 27.2.1: over a background picture Finder draws icon labels black in both Light and Dark. [penmail pull 23: https://github.com/pentelic-ai/penmail/pull/23]
 - Reported, and contradicting the measurement above: other projects say labels are black in Light and white in Dark, and design a mid-tone plate that reads with either. [margin pull 28: https://github.com/Nkr1shna/margin/pull/28]
+- Measured here on macOS 27.4 in Dark mode, over a background picture: Finder draws the labels black. Light mode and macOS 26 were not measured. [macky-core docs/release.md: https://github.com/MackyGames/macky-core/blob/main/docs/release.md]
 - Inference: a plate with relative luminance near 0.18 under each label gives about 4.5:1 against both black and white text, so it holds whichever report is right. [W3C WAI: https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html]
 
 ## Applications link and layout content
