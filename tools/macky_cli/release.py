@@ -17,6 +17,20 @@ from . import common, ds_store
 
 HELP = "Signs a built .app and makes its .dmg (new players) and its .zip (updates); --draft uploads them as a draft release."
 TITLE_BAR = 32  # Finder's bounds count it, the picture starts under it
+# What a player reads before downloading an app that Apple does not know yet. The first signed version is the final one.
+UNSIGNED = """> [!WARNING]
+> **This is a test version and it is not signed yet.** macOS will say that it cannot check it. The first final release will be signed and notarized by Apple.
+
+**To open it the first time**
+
+1. Open the `.dmg` and drag *%(name)s* to *Applications*.
+2. Open it. macOS stops it: close that message.
+3. Go to *System Settings > Privacy & Security*, scroll down to the message about *%(name)s* and choose *Open Anyway*.
+
+Only do this with the file from this page. SHA-256 of `%(file)s`: `%(sha)s`
+
+**What you need:** a Mac with Apple silicon, macOS %(system)s or newer, and your own copy of the game. Nothing of the game comes in the app. This version does not update itself: the next one has to be downloaded from here.
+"""
 LOCAL_CODE = {"com.apple.security.cs.disable-library-validation": True}
 
 
@@ -28,7 +42,7 @@ def configure(p):
     p.add_argument("--notary", metavar="PROFILE", help="keychain profile saved with `notarytool store-credentials`")
     p.add_argument("--seed-tool", default=os.path.join(common.repo_root(), "build", "macky_seed"), help="path of macky_seed (by default, build/macky_seed)")
     p.add_argument("--draft", metavar="OWNER/REPO", help="upload it there as a draft (publishing it stays by hand)")
-
+    p.add_argument("--prerelease", metavar="N", type=int, help="with --draft: the unsigned test version vX.Y.Z-beta.N, with the notice that says so")
 
 
 def call(*command, text=True, **more):
@@ -89,6 +103,8 @@ def check(app, info, args):
             out.append("%s opens libraries that only this Mac has: %s" % (path.name, ", ".join(away)))
     if not icon_of(app, info).exists():
         out.append("the app has no icon")
+    if args.prerelease:
+        return out  # it does not update itself, and its notes say it
     if not info.get("MackyUpdateKey"):
         out.append("the app does not look for updates (resources/update.cfg has no key)")
     elif args.key and call(args.seed_tool, "public-key", args.key).strip() != info["MackyUpdateKey"]:
@@ -166,7 +182,9 @@ def make_dmg(app, info, place, drawn, out):
 # ---- All of it ----
 
 def release(args, say):
-    if args.draft and not (args.key and args.notary):
+    if args.prerelease and (args.key or args.notary or args.identity != "-"):
+        raise RuntimeError("--prerelease is for an app without a signature: with one, make the release")
+    if args.draft and not args.prerelease and not (args.key and args.notary):
         raise RuntimeError("--draft needs --key and --notary: what a player downloads is always notarized and can update itself")
     if args.notary and args.identity == "-":
         raise RuntimeError("--notary needs --identity: Apple does not take an app without a developer")
@@ -211,6 +229,11 @@ def release(args, say):
         say("%s  %.1f MB  sha256 %s" % (f.name, f.stat().st_size / 1e6, hashlib.sha256(f.read_bytes()).hexdigest()))
     if args.draft:
         tag = "v" + info["CFBundleShortVersionString"]
+        if args.prerelease:
+            tag += "-beta.%d" % args.prerelease
+            notes = UNSIGNED % {"name": info["CFBundleName"], "file": dmg.name, "sha": hashlib.sha256(dmg.read_bytes()).hexdigest(), "system": info["LSMinimumSystemVersion"]}
+            say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", "--prerelease", "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--notes", notes, *made).strip())
+            return made
         say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--generate-notes", *made).strip())
     return made
 

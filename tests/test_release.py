@@ -63,9 +63,15 @@ class Window(unittest.TestCase):
 
 class Refuses(unittest.TestCase):
     def test_draft_needs_everything(self):
-        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"]):
+        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"], ["--prerelease", "1", "--key", "k"]):
             with self.assertRaises(RuntimeError):
                 release.release(options("/nowhere/App.app", "/nowhere/out", *more), lambda _: None)
+
+
+    def test_unsigned_notice(self):
+        text = release.UNSIGNED % {"name": "Pretend Game", "file": "Pretend-Game.dmg", "sha": "ab", "system": "26.0"}
+        self.assertIn("not signed yet", text)
+        self.assertIn("*Pretend Game*", text)
 
 
 @unittest.skipUnless(MAC, "needs a Mac")

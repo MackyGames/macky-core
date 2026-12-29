@@ -12,6 +12,14 @@ Like that it is a test: signed ad hoc, only for this Mac. For a real one:
 tools/macky release "<Name>.app" --out <folder> --identity "Developer ID Application: …" --notary macky --key <update key> --draft MackyGames/<repo>
 ```
 
+Before there is a signature, a test version for players:
+
+```bash
+tools/macky release "<Name>.app" --out <folder> --prerelease 1 --draft MackyGames/<repo>
+```
+
+It leaves the draft of a pre-release `vX.Y.Z-beta.1` whose notes open with the notice that it is not signed and how to open it (`UNSIGNED` in `release.py`). It still stops if the app would not open on another Mac. `vX.Y.Z` stays free for the first signed one.
+
 ## What it does, in order
 
 1. Works on a copy. The app that was built does not change.
