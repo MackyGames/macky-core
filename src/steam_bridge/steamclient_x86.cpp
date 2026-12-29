@@ -329,9 +329,13 @@ Table AppsTable() { // STEAMAPPS_INTERFACE_VERSION008
     for (int i : {6, 7, 19}) { // BIsSubscribedApp, BIsDlcInstalled, BIsAppInstalled (AppId_t)
         t[i] = {"bool(AppId)", [i](Call& k) { const uint32_t app = k.u32(); const bool r = NativeCall<bool>(k.native, i, app); k.ret_bool(r); return std::to_string(app) + " -> " + std::to_string(r); }};
     }
-    for (int i : {4, 5}) {
-        t[i] = {"const char*()", [i](Call& k) { const char* r = NativeCall<const char*>(k.native, i); k.ret(k.st.GuestString(r)); return std::string(r ? r : "NULL"); }};
-    }
+    t[4] = {"GetCurrentGameLanguage", [](Call& k) {
+        const std::string& ours = k.st.options.game_language;
+        const char* r = ours.empty() ? NativeCall<const char*>(k.native, 4) : ours.c_str();
+        k.ret(k.st.GuestString(r));
+        return std::string(r ? r : "NULL");
+    }};
+    t[5] = {"GetAvailableGameLanguages", [](Call& k) { const char* r = NativeCall<const char*>(k.native, 5); k.ret(k.st.GuestString(r)); return std::string(r ? r : "NULL"); }};
     t[8] = {"GetEarliestPurchaseUnixTime", [](Call& k) { const uint32_t app = k.u32(); const uint32_t r = NativeCall<uint32_t>(k.native, 8, app); k.ret(r); return std::to_string(r); }};
     t[10] = {"GetDLCCount", [](Call& k) { const int32_t r = NativeCall<int32_t>(k.native, 10); k.ret(static_cast<uint32_t>(r)); return std::to_string(r); }};
     for (int i : {12, 13, 14}) { // InstallDLC, UninstallDLC, RequestAppProofOfPurchaseKey
@@ -505,6 +509,17 @@ uint32_t Arg(X86HybridExecutor& e, const HybridCpuState& cpu, uint32_t i) {
 } // namespace
 
 const GuestSteamClientLog& GuestSteamClientTrace() { return Log(); }
+
+std::string SteamLanguageName(const std::string& code) {
+    static constexpr std::pair<const char*, const char*> kNames[] = { // Steam's API language codes
+        {"en", "english"}, {"en-GB", "english"}, {"es", "spanish"}, {"es-419", "latam"}, {"fr", "french"}, {"de", "german"}, {"it", "italian"},
+        {"nl", "dutch"}, {"pt-BR", "brazilian"}, {"pt-PT", "portuguese"}, {"pl", "polish"}, {"ru", "russian"}, {"sv", "swedish"},
+        {"nb", "norwegian"}, {"da", "danish"}, {"fi", "finnish"}, {"cs", "czech"}, {"hu", "hungarian"}, {"ja", "japanese"}, {"ko", "koreana"},
+        {"zh-Hans", "schinese"}, {"zh-Hant", "tchinese"}, {"th", "thai"}, {"tr", "turkish"}, {"vi", "vietnamese"}, {"uk", "ukrainian"},
+        {"ar", "arabic"}, {"bg", "bulgarian"}, {"el", "greek"}, {"ro", "romanian"}, {"id", "indonesian"}};
+    for (const auto& [bcp47, steam] : kNames) if (code == bcp47) return steam;
+    return {};
+}
 
 uint32_t InstallGuestSteamClient(X86HybridExecutor& exec, const GuestSteamClientOptions& options) {
     State& st = S();

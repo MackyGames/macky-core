@@ -722,6 +722,7 @@ private:
     // An image based above 2 GB (EA's re-releases: 0xA0000000) keeps its bump heap down here, always
     // committed too: Windows hands out low addresses first, and D3DX9 tells a handle from a string by
     // the sign of the pointer, so a heap above 0x80000000 breaks it. Empty for a low image.
+    static constexpr uint32_t kLowHeapBase = 0x40000000u; // at most 0x38000000 long: ends below kLowArenaEnd
     uint32_t low_heap_lo_ = 0xFFFFFFFFu;
     uint64_t low_heap_hi_ = 0;
 

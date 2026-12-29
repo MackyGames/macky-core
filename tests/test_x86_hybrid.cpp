@@ -2102,7 +2102,7 @@ void TestHighImageAllocatesLow() {
         assert(block >= 0x10000u && block < 0x7D000000u && exec.ReadGuestU32(block, v) && v == 0x87654321u);
         assert(esp > 0xA0004000u && exec.IsGuestRangeMapped(esp, 4)); // the main stack stays next to the image
         // The usual home of a DLL stays free; the heap has the room a low image gives it.
-        assert(!exec.IsGuestRangeMapped(0x10000000u, 4));
+        for (const uint32_t home : {0x10000000u, 0x38000000u, 0x3B400000u}) assert(!exec.IsGuestRangeMapped(home, 4));
         uint32_t big = 0;
         for (uint32_t i = 0; i < 50; ++i) { big = exec.HeapAllocBlock(0x01000000u, false); assert(big && big < 0x7D000000u); }
         assert(!exec.IsGuestRangeMapped(0x80000000u, 4) && !exec.IsGuestRangeMapped(0xB0000000u, 4));

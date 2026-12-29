@@ -496,7 +496,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
                       ? 0u
                       : (image_base_ > 0x00400000u ? image_base_ - 0x00400000u : 0u);
 
-    const uint32_t low_window = std::min(memory_size, 0x70000000u) & ~0xFFFFu; // before the clips below: see high_image
+    const uint32_t low_heap_size = (std::min(memory_size, 0x70000000u) / 2u) & ~0xFFFFu; // before the clips below: see high_image
 
     // The main window must not run into the import trampolines / TEB / PEB above it: they share
     // the flat space now, so an overlap would let the heap overwrite them.
@@ -507,7 +507,8 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     }
     if (static_cast<uint64_t>(image_base_) + pe.SizeOfImage() > static_cast<uint64_t>(guest_base_) + memory_size) return false;
     // Image above 2 GB: the main window is only the image and the main stack, and the heap goes to low
-    // addresses with the layout a low image has (upper half of the requested window).
+    // addresses, as big as a low image gets it (half the requested window). From 1 GB up: below stay free
+    // the homes of the DLLs these games load (steamclient.dll 0x38000000, steam_api.dll 0x3B400000).
     const bool high_image = guest_base_ >= 0x80000000u;
     const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
     if (high_image) memory_size = std::min(memory_size, image_end_aligned - guest_base_ + 0x00400000u);
@@ -518,7 +519,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     main_lo_ = 0xFFFFFFFFu;
     main_hi_ = 0;
     if (!memory_.Reset() || !memory_.Commit(guest_base_, main_size_) ||
-        (high_image && !memory_.Commit(low_window / 2u & ~0xFFFFu, low_window - (low_window / 2u & ~0xFFFFu))) ||
+        (high_image && !memory_.Commit(kLowHeapBase, low_heap_size)) ||
         !memory_.Commit(kTrampolineBase, kTrampolineSpan) || !memory_.Commit(kTebBase, kTebSize)) {
         main_size_ = 0;
         return false;
@@ -548,10 +549,10 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     text_va_end_ = 0;
     const uint32_t stack_limit = guest_base_ + memory_size - 0x00200000u; // 2 MB at the top for the main stack
     if (high_image) {
-        low_heap_lo_ = low_window / 2u & ~0xFFFFu;
-        low_heap_hi_ = low_window;
-        heap_cursor_ = low_heap_lo_;
-        heap_limit_ = low_window;
+        low_heap_lo_ = kLowHeapBase;
+        low_heap_hi_ = uint64_t{kLowHeapBase} + low_heap_size;
+        heap_cursor_ = kLowHeapBase;
+        heap_limit_ = kLowHeapBase + low_heap_size;
     } else {
         heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
         heap_limit_ = stack_limit;
