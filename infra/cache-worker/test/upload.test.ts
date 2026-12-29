@@ -1,13 +1,29 @@
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import worker, { Env } from "../src/index";
-import { validatePsoLine } from "../src/validate";
+import { validateD3D12Line, validatePsoLine } from "../src/validate";
 
 const SHA_A = "a".repeat(64);
 const SHA_B = "b".repeat(64);
 const GAMES = JSON.stringify({ "juego-a": [SHA_A], "juego-b": [SHA_B] });
 // Real line of a pipeline list (macky-core, pso_user.tsv): its checksum pins compatibility with C++.
 const P2 = "P2\tfc97a04157907979\t0\t80000000\t3\t200,501,202\tc,0,4\t1\t14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\t0\t0\t0\tf\t50,0,0,0\t104\t1\t0\t0\t0\t0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\t87b162fd";
+
+// Real lines of Age of Mythology: Retold (pso_user_d3d12.tsv): tests/test_shared_cache.cpp validates the same two.
+const D1_GRAPHICS = "D1\tg\t3e7351d949fb8d9c,1573ea3e96afa102,84d056afb804df0f,d8887d47ea804fea,0\tc806c0987d674584\t0.4.0.0.0.0.0.0.0.0.0.37.1.0.ffffffff.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.3.3.0.fffffffa.0.c0000000.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.7808e88a.0.6.0.0.0.0.3c329992.0.6.0.c.0.0.e7c308f8.0.1c.0.18.0.0.e7c308f8.1.1c.0.1c.0.0.bc45413.0.10.0.20.0.0.bc45413.1.10.0.28\tba9d311443e56486";
+const D1_COMPUTE = "D1\tc\t7f095635092c44f3,0,0,0,0\tc806c0987d674584\t1\te81ed61894bf2fd7";
+function d1(body: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (const c of body + "\t") h = ((h ^ BigInt(c.charCodeAt(0))) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return body + "\t" + h.toString(16);
+}
+// D1_GRAPHICS with other state words, and its checksum right.
+function d1With(words: Record<number, string>): string {
+  const f = D1_GRAPHICS.split("\t");
+  const w = f[4].split(".");
+  for (const [i, v] of Object.entries(words)) w[Number(i)] = v;
+  return d1([...f.slice(0, 4), w.join(".")].join("\t"));
+}
 
 function fnv(s: string): string {
   let h = 2166136261;
@@ -78,6 +94,38 @@ describe("pipelines P2", () => {
   });
 });
 
+describe("pipelines D1 (Direct3D 12)", () => {
+  it("real lines validate (same text and checksum as C++)", () => {
+    validateD3D12Line(D1_GRAPHICS);
+    validateD3D12Line(D1_COMPUTE);
+    validateD3D12Line(d1With({}));
+    validateD3D12Line(d1With({ 100: "5" })); // depth bias: any number
+  });
+  it("rejects checksum, ranges, what is not normalized and any other text", () => {
+    const bad = (l: string) => expect(() => validateD3D12Line(l), l.slice(0, 80)).toThrow();
+    bad(D1_GRAPHICS.slice(0, -1) + "0");
+    bad(D1_GRAPHICS.replace("D1", "D2"));
+    bad(d1With({ 1: "9" }));      // topology type
+    bad(d1With({ 2: "9" }));      // nine render targets
+    bad(d1With({ 97: "4" }));     // fill mode
+    bad(d1With({ 99: "2" }));     // a flag
+    bad(d1With({ 123: "11" }));   // seventeen input elements
+    bad(d1With({ 1: "04" }));     // leading zero
+    bad(d1With({ 1: "A" }));      // upper case
+    bad(d1With({ 1: "hola" }));
+    bad(d1With({ 109: "1" }));    // depth write with depth off
+    bad(d1With({ 112: "ff" }));   // stencil mask with stencil off
+    bad(d1With({ 18: "5" }));     // blend of a target that does not exist
+    bad(d1With({ 165: "7" }));    // more than what the count says
+    bad(d1(D1_COMPUTE.split("\t").slice(0, 4).join("\t") + "\t1.4"));   // compute with graphics state
+    bad(d1(D1_COMPUTE.split("\t").slice(0, 5).join("\t").replace(",0,", ",7,")));
+    bad(d1("D1\tg\t1,2,0,0\t0\t0.3"));       // four shaders
+    bad(d1("D1\tg\t0,2,0,0,0\t0\t0.3"));     // no first shader
+    bad(d1("D1\tg\t1,2,0,0,0\t0\t0.3\t/Users/x"));
+    bad("D1\tmal");
+  });
+});
+
 describe("GET /v1/seed", () => {
   const base = `https://t.example/v1/seed/juego-a/${SHA_A}/`;
   it("serves what is published under seeds/ and only the allow-listed files", async () => {
@@ -122,6 +170,14 @@ describe("POST /v1/upload", () => {
     expect(Object.keys(saved).sort()).toEqual(["app_version", "exe_sha256", "game_id", "install_id", "pso", "received_at", "v"]);
     const again = await call(post(body()));
     expect(((await again.json()) as { status: string }).status).toBe("duplicate");
+    expect(await listKeys()).toHaveLength(1);
+  });
+
+  it("stores D1 lines, and one bad line rejects the upload", async () => {
+    expect((await call(post(body({ pso: [D1_GRAPHICS, D1_COMPUTE] })))).status).toBe(200);
+    expect(await listKeys()).toHaveLength(1);
+    expect((await call(post(body({ pso: [D1_COMPUTE, d1With({ 1: "9" })] })))).status).toBe(400);
+    expect((await call(post(body({ pso: ["D9\tg\t1"] })))).status).toBe(400);
     expect(await listKeys()).toHaveLength(1);
   });
 

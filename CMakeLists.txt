@@ -398,7 +398,8 @@ target_sources(macky_core PRIVATE
 )
 set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 # ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
-target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp
+target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_key.cpp
+    src/render_core/frontends/d3d12/d3d12_pso_list.cpp
     src/render_core/frontends/d3d12/dxil_prep_converter.cpp
     src/render_core/frontends/d3d12/graphics_step.cpp)
 # ---- end d3d12-msc ----
