@@ -40,6 +40,7 @@ struct LauncherSkin {
     var danger: Color               // label of a button that deletes something
     var icon: (LauncherSection, Bool) -> LauncherIcon? = { _, _ in nil }
     var stone: StoneLook?           // everything carved in rock (LauncherStone.swift) instead of the shapes above; nil = drawn shapes
+    var diskImage: DiskImageLook?   // the window of the .dmg, when the launcher's own colors are too dark for it; nil = those
     var titleInk: [Color] = []      // of the page titles, top to bottom; empty = ink
     var centersTitles = false       // on the panel itself, between two flourishes, without a strip
     var markInk: Color?             // on what is on, chosen or done; nil = onButton

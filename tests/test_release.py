@@ -63,9 +63,30 @@ class Window(unittest.TestCase):
 
 class Refuses(unittest.TestCase):
     def test_draft_needs_everything(self):
-        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"]):
+        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"], ["--prerelease", "1", "--key", "k"]):
             with self.assertRaises(RuntimeError):
                 release.release(options("/nowhere/App.app", "/nowhere/out", *more), lambda _: None)
+
+
+    def test_unsigned_notice(self):
+        text = release.UNSIGNED % {"name": "Pretend Game", "file": "Pretend-Game.dmg", "sha": "ab", "system": "26.0"}
+        self.assertIn("not signed yet", text)
+        self.assertIn("*Pretend Game*", text)
+
+
+class Builder(unittest.TestCase):
+    def test_forget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, home = Path(tmp), Path("/Users/pretenduser")
+            (app / "program").write_bytes(b"\xcf\xfa\xed\xfe a /Users/pretenduser/src/a.mm\0 b")
+            size = (app / "program").stat().st_size
+            release.forget_builder(app, home)
+            data = (app / "program").read_bytes()
+            self.assertNotIn(b"pretenduser", data)
+            self.assertEqual(len(data), size)
+            (app / "notes.txt").write_text("by pretenduser")
+            with self.assertRaises(RuntimeError):
+                release.forget_builder(app, home)
 
 
 @unittest.skipUnless(MAC, "needs a Mac")

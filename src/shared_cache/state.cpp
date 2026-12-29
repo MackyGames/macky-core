@@ -15,7 +15,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
-#include <regex>
+#include <string_view>
 #include <sstream>
 
 namespace macky::shared_cache::detail {
@@ -113,9 +113,19 @@ bool Gunzip(const std::string& in, size_t limit, std::string* out) {
     return r == Z_STREAM_END;
 }
 
+// By hand, not std::regex: this also runs from the atexit hook, and a function-local static made after
+// the hook was registered (a seed applied at start) is already destroyed by then.
 bool IsEdgeLine(const std::string& line) {
-    static const std::regex re("^(br|call|icall|ijmp|ret) [0-9a-f]{1,8} [0-9a-f]{1,8}$");
-    return std::regex_match(line, re);
+    const size_t a = line.find(' ');
+    if (a == std::string::npos) return false;
+    const size_t b = line.find(' ', a + 1);
+    if (b == std::string::npos) return false;
+    const std::string_view l(line), kind = l.substr(0, a);
+    if (kind != "br" && kind != "call" && kind != "icall" && kind != "ijmp" && kind != "ret") return false;
+    const auto hex = [](std::string_view h) {
+        return !h.empty() && h.size() <= 8 && h.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    };
+    return hex(l.substr(a + 1, b - a - 1)) && hex(l.substr(b + 1));
 }
 
 fs::path CacheDir(const std::string& state_dir) { return fs::path(state_dir) / "cache_compartida"; }

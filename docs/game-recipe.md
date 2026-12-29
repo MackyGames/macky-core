@@ -30,7 +30,7 @@ A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecu
 1. `HomeDir`, `StateDir`, `ReadLaunch` (launch.cfg + argv); `diag::StartLogCapture`; `RaiseOpenFileLimit`.
 2. `ConfigureGameSaveRoot`; `SDL_Init`; `locale::Init` (after SDL, before menus).
 3. A window the shape of the display (`PickWindowSizeForDisplay`), native full screen (`EnableNativeFullscreen`, `StartInNativeFullscreenIfWanted`).
-4. `InstallPipelineProgressTitle`, `CreateDevice`, `BootScreenD3D9` with the game's style.
+4. `SetPipelinePrepareProgress` with `SDL_PumpEvents`, so the app keeps answering (the title of the window is the name of the game and nothing else), `CreateDevice`, `BootScreenD3D9` with the game's style.
 5. Game root, `EnableHkcuPersistenceIn`, registry seeding.
 6. The exe by SHA-256 (`macky::sources::InspectExe`), coverage and module named with `PerExeName`, `RunPrepareScreen`.
 7. `InstallX86Services`, `locale::InstallMenu`, the executor thread (`ClockPolicy::kWallSync`, `LoadLiftedModule`, `RunFromEntry`, `X86RunSummary`).

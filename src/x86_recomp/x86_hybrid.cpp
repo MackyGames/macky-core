@@ -496,6 +496,8 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
                       ? 0u
                       : (image_base_ > 0x00400000u ? image_base_ - 0x00400000u : 0u);
 
+    const uint32_t low_heap_size = (std::min(memory_size, 0x70000000u) / 2u) & ~0xFFFFu; // before the clips below: see high_image
+
     // The main window must not run into the import trampolines / TEB / PEB above it: they share
     // the flat space now, so an overlap would let the heap overwrite them.
     if (guest_base_ < kTrampolineBase && static_cast<uint64_t>(guest_base_) + memory_size > kTrampolineBase) {
@@ -504,11 +506,20 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
         memory_size = static_cast<uint32_t>(GuestMemory::kSpan - guest_base_);
     }
     if (static_cast<uint64_t>(image_base_) + pe.SizeOfImage() > static_cast<uint64_t>(guest_base_) + memory_size) return false;
+    // Image above 2 GB: the main window is only the image and the main stack, and the heap goes to low
+    // addresses, as big as a low image gets it (half the requested window). From 1 GB up: below stay free
+    // the homes of the DLLs these games load (steamclient.dll 0x38000000, steam_api.dll 0x3B400000).
+    const bool high_image = guest_base_ >= 0x80000000u;
+    const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
+    if (high_image) memory_size = std::min(memory_size, image_end_aligned - guest_base_ + 0x00400000u);
     main_size_ = memory_size;
+    low_heap_lo_ = 0xFFFFFFFFu;
+    low_heap_hi_ = 0;
     teb_committed_ = false;
     main_lo_ = 0xFFFFFFFFu;
     main_hi_ = 0;
     if (!memory_.Reset() || !memory_.Commit(guest_base_, main_size_) ||
+        (high_image && !memory_.Commit(kLowHeapBase, low_heap_size)) ||
         !memory_.Commit(kTrampolineBase, kTrampolineSpan) || !memory_.Commit(kTebBase, kTebSize)) {
         main_size_ = 0;
         return false;
@@ -536,16 +547,23 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     text_modified_ = false;
     text_va_start_ = 0;
     text_va_end_ = 0;
-    const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
-    heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
-    heap_limit_ = guest_base_ + memory_size - 0x00200000u; // leave 2 MB at top for stack
+    const uint32_t stack_limit = guest_base_ + memory_size - 0x00200000u; // 2 MB at the top for the main stack
+    if (high_image) {
+        low_heap_lo_ = kLowHeapBase;
+        low_heap_hi_ = uint64_t{kLowHeapBase} + low_heap_size;
+        heap_cursor_ = kLowHeapBase;
+        heap_limit_ = kLowHeapBase + low_heap_size;
+    } else {
+        heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
+        heap_limit_ = stack_limit;
+    }
     // Sims2EP9 (not LARGE_ADDRESS_AWARE, 2 GB user space on Windows) reserves ~900 MB through
     // VirtualAlloc(NULL) before the main menu; serving it from the bump heap alone (upper half)
     // returned NULL at 0x1ed3b8d and 0x41891a wrote to NULL+0xC. The lower half is free too.
     valloc_live_.clear();
     live_hit_.store(0, std::memory_order_relaxed);
     valloc_free_.clear();
-    if (heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
+    if (!high_image && heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
 
     // Map PE headers (up to first section or 0x1000 bytes) at ImageBase
     if (!pe.RawBytes().empty()) {
@@ -575,7 +593,12 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
             valloc_arenas_.push_back({static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)});
             VirtualFreeInsert(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo));
         };
-        if (main_hi < kLowArenaEnd) add_arena(main_hi, kLowArenaEnd);
+        if (high_image) {
+            add_arena(kNullGuardEnd, low_heap_lo_);
+            add_arena(low_heap_hi_, kLowArenaEnd);
+        } else if (main_hi < kLowArenaEnd) {
+            add_arena(main_hi, kLowArenaEnd);
+        }
         if (large_address_aware_active_) add_arena(kUpperArenaBase, kUpperArenaEnd);
     }
 
@@ -605,10 +628,10 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     // Initialize minimal 32-bit Windows TEB/PEB at 0x7FFDE000..0x7FFE2000 for fs:[0x30] etc.
     // (committed above in the flat space: zero, so lifted fs: accesses hit the same bytes)
     WriteGuestU32(kTebBase + 0x00u, 0xFFFFFFFFu);        // TEB.NtTib.ExceptionList
-    // Main stack: [heap_limit_, initial ESP) (RunFromEntryImpl starts ESP 1 MB below the top).
+    // Main stack: [stack_limit, initial ESP) (RunFromEntryImpl starts ESP 1 MB below the top).
     // The VS2003+ CRT's _except_handler3 (__ValidateEH3RN) rejects SEH nodes outside these bounds.
     WriteGuestU32(kTebBase + 0x04u, guest_base_ + memory_size - 0x00100000u); // TEB.NtTib.StackBase
-    WriteGuestU32(kTebBase + 0x08u, heap_limit_);        // TEB.NtTib.StackLimit
+    WriteGuestU32(kTebBase + 0x08u, stack_limit);        // TEB.NtTib.StackLimit
     WriteGuestU32(kTebBase + 0x18u, kTebBase);           // TEB.NtTib.Self
     WriteGuestU32(kTebBase + 0x20u, 1000u);              // TEB.ClientId.UniqueProcess
     WriteGuestU32(kTebBase + 0x24u, 1001u);              // TEB.ClientId.UniqueThread
@@ -765,6 +788,7 @@ bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
     // not silently land in guest memory and run on into the image at 0x400000.
     const uint64_t main_lo = std::max<uint64_t>(guest_base_, kNullGuardEnd);
     if (va >= main_lo && end <= static_cast<uint64_t>(guest_base_) + main_size_) return true;
+    if (va >= low_heap_lo_ && end <= low_heap_hi_) return true;
     if (teb_committed_ && va >= kTebBase && end <= static_cast<uint64_t>(kTebBase) + kTebSize) return true;
     // Last live reservation that answered (see live_hit_): O(1) for runs of accesses in one region.
     {
@@ -818,6 +842,7 @@ void X86HybridExecutor::ReleaseDynamicRegion(size_t idx) {
     auto touched = [&](uint64_t a, uint64_t b) {
         auto overlaps = [&](uint64_t x, uint64_t y) { return x < b && a < y; };
         if (overlaps(guest_base_, static_cast<uint64_t>(guest_base_) + main_size_)) return true;
+        if (low_heap_hi_ && overlaps(low_heap_lo_, low_heap_hi_)) return true;
         if (overlaps(kTrampolineBase, static_cast<uint64_t>(kTrampolineBase) + kTrampolineSpan)) return true;
         if (overlaps(kTebBase, static_cast<uint64_t>(kTebBase) + kTebSize)) return true;
         for (const auto& r : dynamic_regions_) {

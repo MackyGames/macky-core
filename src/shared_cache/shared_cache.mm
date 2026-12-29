@@ -36,7 +36,12 @@ namespace {
 
 Options g_options;
 std::atomic<bool> g_clean_exit{false};
-thread_local std::string g_last_send = "ninguno"; // last HTTP status / error, for the exit log
+// Last HTTP status / error of this thread, for the exit log. Never destroyed: ExitHook runs after the
+// main thread's thread_local objects are gone.
+std::string& LastSend() {
+    static thread_local std::string* s = new std::string("none");
+    return *s;
+}
 bool g_installed = false;
 
 NSURLSession* EphemeralSession(double timeout) {
@@ -59,7 +64,7 @@ void ExitHook() {
         std::fprintf(stderr, "[cache] chunks=%u sent=%u dropped=%u queued=%u pso+=%u dir+=%llu edges+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
         if (st.still_queued > 0 || st.dropped > 0)
-            std::fprintf(stderr, "[cache] queue not drained: reason=%s last_send=%s\n", *st.stop_reason ? st.stop_reason : "-", g_last_send.c_str());
+            std::fprintf(stderr, "[cache] queue not drained: reason=%s last_send=%s\n", *st.stop_reason ? st.stop_reason : "-", LastSend().c_str());
     }
 }
 
@@ -82,13 +87,14 @@ Sender HttpSender(const std::string& endpoint_url, const std::string& path) {
             [req setValue:@"macky-cache/1" forHTTPHeaderField:@"User-Agent"];
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
             __block SendResult result = SendResult::Retry;
+            __block std::string status = "no answer"; // the handler runs on another thread: LastSend() there is not ours
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             NSURLSessionDataTask* task = [session dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse* resp, NSError* err) {
                 if (err) {
-                    g_last_send = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
+                    status = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
                 } else if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
                     const NSInteger c = ((NSHTTPURLResponse*)resp).statusCode;
-                    g_last_send = "HTTP " + std::to_string((long)c);
+                    status = "HTTP " + std::to_string((long)c);
                     if (c >= 200 && c < 300) result = SendResult::Sent;
                     else if (c == 429 || c >= 500) result = SendResult::Retry;
                     else result = SendResult::Drop;
@@ -98,11 +104,11 @@ Sender HttpSender(const std::string& endpoint_url, const std::string& path) {
             [task resume];
             if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.5) * NSEC_PER_SEC))) != 0) {
                 [task cancel];
-                g_last_send = "timed out";
+                LastSend() = "timed out";
                 return SendResult::Retry;
             }
-            g_last_send += " en " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
-            if (result != SendResult::Retry && std::getenv("MACKY_CACHE_LOG")) std::fprintf(stderr, "[cache] envio: %s\n", g_last_send.c_str());
+            LastSend() = status + " in " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
+            if (result != SendResult::Retry && std::getenv("MACKY_CACHE_LOG")) std::fprintf(stderr, "[cache] send: %s\n", LastSend().c_str());
             return result;
         }
     };

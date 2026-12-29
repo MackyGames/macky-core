@@ -16,15 +16,23 @@ enum DiskImageLayout {
     }
 }
 
+/// The colors of that window for a game whose launcher counts on pictures of the player's copy: here there is none.
+struct DiskImageLook {
+    var backdrop: [Color], arrow: [Color]               // top to bottom
+    var well: Color, edge: Color                        // the place of an icon and its outline
+    /// Under the names. Finder writes them in black or in white, so it needs 4.5:1 with both: a luminance of 0.18.
+    var plate: Color
+}
+
 struct DiskImageBackground: View {
     typealias At = DiskImageLayout
     let skin: LauncherSkin
 
     var body: some View {
         ZStack {
-            Backdrop(skin: skin)
+            if let look = skin.diskImage { LinearGradient(colors: look.backdrop, startPoint: .top, endPoint: .bottom) } else { Backdrop(skin: skin) }
             if skin.stone != nil { Carved(.panel(frieze: skin.stone?.frieze == true)).padding(14) }
-            Logo(skin: skin, textSize: 40).foregroundStyle(skin.ink).frame(width: 330, height: 84).position(x: At.size.width / 2, y: 100)
+            Logo(skin: skin, textSize: 40).foregroundStyle(skin.ink).frame(width: 330, height: skin.stone == nil ? 140 : 84).position(x: At.size.width / 2, y: skin.stone == nil ? 90 : 100)
             place(At.app)
             place(At.applications)
             arrow.position(x: At.size.width / 2, y: At.app.y)
@@ -39,17 +47,19 @@ struct DiskImageBackground: View {
         Group {
             if skin.stone != nil { Carved(.well) } else {
                 let shape = RoundedRectangle(cornerRadius: skin.cardCorner)
-                shape.fill(skin.card).overlay { shape.stroke(skin.outline, lineWidth: 1) }
+                shape.fill(skin.diskImage?.well ?? skin.card).overlay { shape.stroke(skin.diskImage?.edge ?? skin.outline, lineWidth: 1) }
             }
         }
         .frame(width: At.well.width, height: At.well.height).position(x: at.x, y: at.y + 12)
-        RoundedRectangle(cornerRadius: 4).fill(Color(red: 0.49, green: 0.455, blue: 0.41))
+        RoundedRectangle(cornerRadius: 4).fill(skin.diskImage?.plate ?? Color(red: 0.49, green: 0.455, blue: 0.41))
             .frame(width: At.well.width - 16, height: 22).position(x: at.x, y: at.y + At.label)
     }
 
     @ViewBuilder private var arrow: some View {
         let shape = Image(systemName: "arrow.right").font(.system(size: 76, weight: .heavy))
-        if let stone = skin.stone { CutThrough(stone: stone, glow: 9, depth: 1.4) { shape } } else { shape.foregroundStyle(skin.accent) }
+        if let stone = skin.stone { CutThrough(stone: stone, glow: 9, depth: 1.4) { shape } } else {
+            shape.foregroundStyle(LinearGradient(colors: skin.diskImage?.arrow ?? [skin.accent], startPoint: .top, endPoint: .bottom))
+        }
     }
 }
 

@@ -598,6 +598,9 @@ void TestSteamClientValveImage() {
 
 // Registry the DRM reads, and the pid probe.
 void TestSteamRegistryAndProbe() {
+    using macky::steam_bridge::SteamLanguageName;
+    assert(SteamLanguageName("es") == "spanish" && SteamLanguageName("pt-BR") == "brazilian" && SteamLanguageName("ko") == "koreana");
+    assert(SteamLanguageName("zh-Hant") == "tchinese" && SteamLanguageName("en-GB") == "english" && SteamLanguageName("xx").empty());
     macky::Win32Registry::Instance().Clear();
     const uint32_t me = static_cast<uint32_t>(getpid());
     macky::steam_bridge::SeedGuestSteamRegistry(me, "C:\\Program Files (x86)\\Steam\\steamclient.dll");
