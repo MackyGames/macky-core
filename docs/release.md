@@ -31,6 +31,7 @@ Why this order: `kb get macos-games/app-signing-and-release#stapling-container-o
 - **No words.** It is one picture for every language; Finder writes the names of the app and of Applications.
 - **A plate under each name.** Finder chooses black or white and nobody can change it, so the plate is a gray with 4.5:1 against both.
 - **The icon is the game's.** An app without one gets a warning, never a made-up icon.
+- **The volume has its own icon:** the drive macOS shows for any disk image, untouched, with the app's icon on it and no shadow under that one. It shows on the desktop, in the sidebar and in the window's title. The downloaded `.dmg` file keeps the plain icon of macOS: one set on the file is lost when it is downloaded.
 - The window is written straight into `.DS_Store` (`tools/macky_cli/ds_store.py`), without asking Finder: no permission, no screen, no waiting. The alias to the picture is written by hand because the system's would carry the path of the `.dmg` on the Mac that made it.
 
 To see only the picture: `"<Name>.app/Contents/MacOS/<launcher>" --disk-image <folder>`.

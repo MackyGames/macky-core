@@ -1,6 +1,6 @@
 // The window of the .dmg a new player opens: the game's logo and two places with an arrow between them, drawn with the
-// game's own skin. `<launcher> --disk-image <folder>` leaves background.png and background@2x.png there and prints where
-// the icons go; tools/macky_cli/release.py makes the .dmg with them. No words: it is one picture for every language, and
+// game's own skin. `<launcher> --disk-image <folder>` leaves background.png, background@2x.png and volume.iconset there and
+// prints where the icons go; tools/macky_cli/release.py makes the .dmg with them. No words: it is one picture for every language, and
 // Finder already writes the names of the app and of the Applications folder in the player's own.
 import SwiftUI
 
@@ -53,6 +53,26 @@ struct DiskImageBackground: View {
     }
 }
 
+/// The icon of the mounted volume: the drive macOS gives every disk image, untouched, with the app's icon on it, so it
+/// reads as a disk first and as this game after. The drive is read from the Mac that makes the .dmg; it is not in the repo.
+struct VolumeIcon: View {
+    static let drive = "/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Removable.icns"
+    let drive: NSImage, app: NSImage
+    let side: CGFloat                                   // in points of the finished icon
+
+    var body: some View {
+        let icon = side * (side <= 32 ? 0.77 : 0.68)    // with the margin every icon has; bigger when small, or it cannot be told
+        ZStack {
+            Image(nsImage: drive).resizable().interpolation(.high)
+            // Only the tile: the shadow that macOS leaves around an app's icon stays out. It covers the arrow of the drive.
+            Image(nsImage: app).resizable().interpolation(.high).frame(width: icon, height: icon)
+                .mask { RoundedRectangle(cornerRadius: icon * 0.18, style: .continuous).frame(width: icon * 0.805, height: icon * 0.805) }
+                .offset(y: -side * 0.053)
+        }
+        .frame(width: side, height: side)
+    }
+}
+
 extension GameLauncher {
     func drawDiskImage(_ skin: LauncherSkin, to folder: String) -> Bool {
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
@@ -64,6 +84,16 @@ extension GameLauncher {
         }
         let window = DiskImageBackground(skin: skin)
         guard draw(window, 1, "background"), draw(window, 2, "background@2x") else { return false }
+        // Without one of the two the volume keeps the plain one.
+        if let app = Bundle.main.image(forResource: Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String ?? "AppIcon"),
+           let drive = NSImage(contentsOfFile: VolumeIcon.drive) {
+            try? FileManager.default.createDirectory(atPath: folder + "/volume.iconset", withIntermediateDirectories: true)
+            for side in [16, 32, 128, 256, 512] {
+                for (scale, end) in [(1, ""), (2, "@2x")] {
+                    guard draw(VolumeIcon(drive: drive, app: app, side: CGFloat(side)), CGFloat(scale), "volume.iconset/icon_\(side)x\(side)\(end)") else { return false }
+                }
+            }
+        }
         print(DiskImageLayout.json)
         return true
     }

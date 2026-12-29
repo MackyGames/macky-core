@@ -57,6 +57,8 @@ def art(app, info, folder):
     """The launcher draws the window of the .dmg with the game's skin. Returns where things go."""
     place = json.loads(call(app / "Contents/MacOS" / info["CFBundleExecutable"], "--disk-image", folder).strip().splitlines()[-1])
     call("tiffutil", "-cathidpicheck", folder / "background.png", folder / "background@2x.png", "-out", folder / "background.tiff")
+    if (folder / "volume.iconset").is_dir():
+        call("iconutil", "-c", "icns", folder / "volume.iconset", "-o", folder / "volume.icns")
     return place
 
 
@@ -130,7 +132,7 @@ def notarize(path, profile):
 
 # ---- The disk image ----
 
-def make_dmg(app, info, place, picture_file, out):
+def make_dmg(app, info, place, drawn, out):
     name = info["CFBundleName"]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -144,8 +146,8 @@ def make_dmg(app, info, place, picture_file, out):
             (volume / "Applications").symlink_to("/Applications")
             (volume / ".background").mkdir()
             picture = volume / ".background/background.tiff"
-            shutil.copyfile(picture_file, picture)
-            icon = icon_of(app, info)
+            shutil.copyfile(drawn / "background.tiff", picture)
+            icon = drawn / "volume.icns"  # a drive with the app's icon on it
             if icon.exists():
                 shutil.copyfile(icon, volume / ".VolumeIcon.icns")
                 call("xattr", "-wx", "com.apple.FinderInfo", "00" * 8 + "0400" + "00" * 22, volume)
@@ -192,7 +194,7 @@ def release(args, say):
             call(args.seed_tool, "app", app, "--out", out, "--key", args.key)
             made += [out / n for n in ("update.json", "update.json.sig", json.loads((out / "update.json").read_text())["zip"])]
         dmg = out / (source.stem.replace(" ", "-") + ".dmg")
-        make_dmg(app, info, place, Path(tmp) / "art/background.tiff", dmg)
+        make_dmg(app, info, place, Path(tmp) / "art", dmg)
         if args.identity != "-":
             call("codesign", "--force", "--sign", args.identity, "--timestamp", "-i", info["CFBundleIdentifier"] + ".dmg", dmg)
         if args.notary:
