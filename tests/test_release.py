@@ -74,6 +74,21 @@ class Refuses(unittest.TestCase):
         self.assertIn("*Pretend Game*", text)
 
 
+class Builder(unittest.TestCase):
+    def test_forget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, home = Path(tmp), Path("/Users/pretenduser")
+            (app / "program").write_bytes(b"\xcf\xfa\xed\xfe a /Users/pretenduser/src/a.mm\0 b")
+            size = (app / "program").stat().st_size
+            release.forget_builder(app, home)
+            data = (app / "program").read_bytes()
+            self.assertNotIn(b"pretenduser", data)
+            self.assertEqual(len(data), size)
+            (app / "notes.txt").write_text("by pretenduser")
+            with self.assertRaises(RuntimeError):
+                release.forget_builder(app, home)
+
+
 @unittest.skipUnless(MAC, "needs a Mac")
 class Whole(unittest.TestCase):
     def test_dmg(self):

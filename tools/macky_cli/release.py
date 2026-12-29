@@ -90,6 +90,49 @@ def newest_system(app):
     return worst
 
 
+def sdl_folder():
+    """Where tools/build_sdl.sh leaves SDL: beside the repos, the same for every worktree."""
+    if "MACKY_SDL_DIR" in os.environ:
+        return Path(os.environ["MACKY_SDL_DIR"])
+    git = subprocess.run(["git", "-C", common.repo_root(), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+    return Path(git or common.repo_root()).parent.parent / ".deps/sdl-macos26"
+
+
+def carry_sdl(app, folder):
+    """The build uses this Mac's SDL. A player's Mac has none, or is older: every program gets ours, inside the app."""
+    name, frameworks, uses = "libSDL2-2.0.0.dylib", app / "Contents/Frameworks", False
+    for path in filter(is_code, app.rglob("*")):
+        for line in call("otool", "-L", path).splitlines()[1:]:
+            library = line.split(" (")[0].strip()
+            if library.endswith("/" + name) and path.name != name:
+                uses = True
+                call("install_name_tool", "-change", library, "@executable_path/../Frameworks/" + name, path)
+    if not uses:
+        return
+    if not (folder / name).is_file():
+        raise RuntimeError("there is no SDL for players' Macs in %s: run tools/build_sdl.sh once" % folder)
+    frameworks.mkdir(exist_ok=True)
+    for old in frameworks.glob("libSDL*.dylib"):
+        old.unlink()
+    shutil.copyfile(folder / name, frameworks / name)
+    shutil.copyfile(folder / "libSDL3.0.dylib", frameworks / "libSDL3.dylib")  # SDL 2 opens it by this name, next to it
+    for new in frameworks.glob("libSDL*.dylib"):
+        new.chmod(0o755)
+
+
+def forget_builder(app, home):
+    """Compilers leave the path of every source inside, and with it the name of who built it. Same length, so nothing moves."""
+    old = str(home).encode()
+    new = (b"/build" + b"_" * len(old))[:len(old)]
+    for path in (p for p in app.rglob("*") if p.is_file() and not p.is_symlink()):
+        data = path.read_bytes()
+        if old in data and is_code(path):
+            data = data.replace(old, new)
+            path.write_bytes(data)
+        if home.name.encode() in data:
+            raise RuntimeError("%s has the name of the user of this Mac inside" % path.relative_to(app))
+
+
 def check(app, info, args):
     """What a player's copy cannot be missing. In a test it is only said; with --draft it stops."""
     out = []
@@ -197,6 +240,7 @@ def release(args, say):
         info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
         app = Path(tmp) / (info["CFBundleName"] + ".app")  # what Finder shows is the game's name, not the build's
         call("ditto", source, app)
+        carry_sdl(app, sdl_folder())
         problems = check(app, info, args)
         if problems and args.draft:
             raise RuntimeError("; ".join(problems))
@@ -208,6 +252,7 @@ def release(args, say):
             if args.draft:
                 raise RuntimeError(text)
             say("warning: " + text)
+        forget_builder(app, Path.home())
         sign(app, info, args.identity)
         say("signed: %s %s (%s)" % (info["CFBundleName"], info["CFBundleShortVersionString"], info["CFBundleVersion"]))
         if args.notary:

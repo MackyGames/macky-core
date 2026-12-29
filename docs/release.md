@@ -23,12 +23,14 @@ It leaves the draft of a pre-release `vX.Y.Z-beta.1` whose notes open with the n
 ## What it does, in order
 
 1. Works on a copy. The app that was built does not change.
-2. Checks what a player's copy cannot be missing: nothing inside asks for a newer macOS than the app says or opens a library that is only on this Mac, an icon for the app and one for the volume, an update address and the key that matches it. In a test it warns; with `--draft` it stops.
-3. Asks the launcher to draw the window of the `.dmg`.
-4. Signs from the inside out with Apple's hardened runtime. Only the programs in `MackyLocalCode` (`Info.plist`) get `disable-library-validation`: the ones that load the module made on the player's Mac, or Metal Shader Converter, which is not signed by any developer. An ad hoc signature gives it to all, because without a developer not even the app's own libraries would load.
-5. Notarizes the app and staples Apple's answer to it, so it opens without internet.
-6. Makes the `.zip`, `update.json` and its signature (`macky_seed app`), and the `.dmg`. The `.dmg` is signed, notarized and stapled too.
-7. With `--draft`, uploads them to a draft Release `vX.Y.Z`. A person reads it, tries the download on another Mac and publishes it.
+2. Puts SDL inside (`tools/build_sdl.sh` builds it once, for macOS 26, in `MackyGames/.deps/sdl-macos26`). The build uses Homebrew's, which only opens on this Mac or a newer macOS.
+3. Checks what a player's copy cannot be missing: nothing inside asks for a newer macOS than the app says or opens a library that is only on this Mac, an icon for the app and one for the volume, an update address and the key that matches it. In a test it warns; with `--draft` it stops.
+4. Asks the launcher to draw the window of the `.dmg`.
+5. Erases the paths of this Mac that compilers leave inside, because they carry the name of its user. If the name is still somewhere, it stops.
+6. Signs from the inside out with Apple's hardened runtime. Only the programs in `MackyLocalCode` (`Info.plist`) get `disable-library-validation`: the ones that load the module made on the player's Mac, or Metal Shader Converter, which is not signed by any developer. An ad hoc signature gives it to all, because without a developer not even the app's own libraries would load.
+7. Notarizes the app and staples Apple's answer to it, so it opens without internet.
+8. Makes the `.zip`, `update.json` and its signature (`macky_seed app`), and the `.dmg`. The `.dmg` is signed, notarized and stapled too.
+9. With `--draft`, uploads them to a draft Release `vX.Y.Z`. A person reads it, tries the download on another Mac and publishes it.
 
 Why this order: `kb get macos-games/app-signing-and-release#stapling-container-order-and-checks`.
 
