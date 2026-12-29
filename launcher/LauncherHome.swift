@@ -23,7 +23,7 @@ struct LauncherHome: View {
     }
     private var labels: [LauncherSection: String] {
         var all: [LauncherSection: String] = [.home: t("home"), .copy: t("step_copy"), .settings: t("settings")]
-        if !game.packs.isEmpty { all[.content] = t("packs") }
+        if !game.packs.isEmpty, !game.packsAtHome { all[.content] = t("packs") }
         return all
     }
 
@@ -69,17 +69,22 @@ struct LauncherHome: View {
             PanelPage(skin: skin, title: t("step_prepare"), subtitle: t("needed")) {
                 update
                 steps
-                game.picture(model.art, skin, model.prepared)
+                game.picture(model.art, skin, model.prepared).environment(\.isWorking, model.run.isWorking)
                 let more = (hasFailed ? [PanelAction(t("make_report")) { model.makeReport() }] : [])
                     + (game.playsUnprepared && !model.run.isWorking ? [PanelAction(t("play_slower")) { model.play(slower: true) }] : [])
                 if !more.isEmpty { actions(more) }
             }
         case .steamClosed: status(t("steam_sign_in_title"), t("steam_sign_in_text"), .waiting, "person.crop.circle.badge.questionmark")
         case .ready, .playing:
-            PanelPage(skin: skin, title: model.name, subtitle: game.packs.isEmpty ? t("all_ready") : installed.isEmpty ? t("only_base") : t("pack_count", installed.count)) {
+            PanelPage(skin: skin, title: model.name, subtitle: game.packsAtHome ? PackTablets.summary(model, model.ours) : game.packs.isEmpty ? t("all_ready") : installed.isEmpty ? t("only_base") : t("pack_count", installed.count)) {
                 update
-                game.picture(model.art, skin, 1)
-                if !installed.isEmpty { summary }
+                if game.packsAtHome { PackTablets(model: model, skin: skin, copy: model.ours) } else {
+                    game.picture(model.art, skin, 1)
+                    if !installed.isEmpty { summary }
+                }
+            }
+            .task {  // the store takes a moment to answer after it opens
+                while game.packsAtHome, model.ours?.packsUnknown == true, (try? await Task.sleep(for: .seconds(3))) != nil { await model.refresh() }
             }
         }
     }
@@ -250,14 +255,39 @@ struct FittingScroll<Content: View>: View {
     }
 }
 
+/// A picture that fills its place. `without`: how much of its top is left out (its title, when it has one), from 0 to 1.
+private struct Filling: View {
+    let image: NSImage
+    let without: Double
+    var body: some View {
+        GeometryReader { g in
+            let shown = image.size.height * (1 - without)
+            let scale = max(g.size.width / image.size.width, g.size.height / shown)
+            let w = image.size.width * scale, h = image.size.height * scale
+            Image(nsImage: image).resizable().interpolation(.high).frame(width: w, height: h)
+                .offset(x: (g.size.width - w) / 2, y: without > 0 ? -h * without : (g.size.height - h) / 2)
+        }
+    }
+}
+
 /// The game's picture, darkened, with one symbol: for games without characters of their own to explain a state.
 struct SymbolPicture: View {
     let skin: LauncherSkin
     let picture: NSImage?
     let symbol: String
+    var without = 0.0
     var body: some View {
+        if let stone = skin.stone, picture == nil {  // cut through the rock
+            ZStack {
+                Carved(.well)
+                CutThrough(stone: stone, glow: 14) { Image(systemName: symbol).font(.system(size: 72, weight: .semibold)) }
+            }
+            .accessibilityHidden(true)
+        } else { framed }
+    }
+    private var framed: some View {
         PanelPicture(skin: skin) {
-            Color.black.overlay { if let picture { Image(nsImage: picture).resizable().interpolation(.high).scaledToFill().opacity(0.35) } }
+            Color.black.overlay { if let picture { Filling(image: picture, without: without).opacity(0.35) } }
                 .overlay {
                     Image(systemName: symbol).font(.system(size: 64, weight: .semibold)).foregroundStyle(skin.accent)
                         .shadow(color: .black, radius: 6, y: 2)
@@ -273,6 +303,7 @@ struct GamePicture: View {
     let art: GameArt
     let name: String
     var done = 1.0
+    var without = 0.0
     var body: some View {
         PanelPicture(skin: skin) {
             Color.black.overlay { layer(done < 1 ? 0 : 1) }
@@ -286,6 +317,6 @@ struct GamePicture: View {
         .accessibilityHidden(true)
     }
     @ViewBuilder private func layer(_ saturation: Double) -> some View {
-        if let image = art(name, saturation: saturation) { Image(nsImage: image).resizable().interpolation(.high).scaledToFill() }
+        if let image = art(name, saturation: saturation) { Filling(image: image, without: without) }
     }
 }

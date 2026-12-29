@@ -194,7 +194,7 @@ struct LauncherWizard: View {
     private func foundScreen(_ back: PanelAction) -> Screen {
         guard let copy = model.original else { return say("checking", back: back) }
         var text = model.name(of: copy) + " · " + model.gigabytes(copy.bytes)
-        if copy.packs.isEmpty, !game.packs.isEmpty { text += " · " + t("only_base") }
+        if copy.packs.isEmpty, !game.packs.isEmpty, !game.packsAtHome { text += " · " + t("only_base") }
         let title = t("found_title")
         if copy.inPlace { return Screen(title: title, subtitle: text + ". " + t("steam_in_place"), back: back, next: act("go_on") { model.useInPlace() }) }
         if model.asksWhere { return Screen(title: title, subtitle: text, back: back, next: act("choose_place") { model.goToPlace() }) }
@@ -209,7 +209,7 @@ struct LauncherWizard: View {
         case .searching, .source, .noneFound: sources
         case .checking: busy(t("reading_copy")); thinking
         case .found:
-            if let packs = model.original?.packs, !packs.isEmpty { PackGrid(model: model, skin: skin, packs: game.packs.filter { packs.contains($0.id) }) } else { picture(1) }
+            if game.packsAtHome { PackTablets(model: model, skin: skin, copy: model.original) } else if let packs = model.original?.packs, !packs.isEmpty { PackGrid(model: model, skin: skin, packs: game.packs.filter { packs.contains($0.id) }) } else { picture(1) }
         case .steamWaiting: busy(t("looking_for_steam")); thinking
         case .steamDownloading: busy(t("waiting_for_steam")); thinking
         case .eaGuide: guide("ea"); thinking
@@ -227,7 +227,7 @@ struct LauncherWizard: View {
         }
     }
 
-    private func picture(_ done: Double) -> some View { game.picture(model.art, skin, done) }
+    private func picture(_ done: Double) -> some View { game.picture(model.art, skin, done).environment(\.isWorking, run.isWorking || step == .copying) }
     private var thinking: some View { let s = screen; return game.thinking(model.art, skin, s.mood, s.symbol) }
 
     @ViewBuilder private var preparation: some View {
@@ -261,7 +261,7 @@ struct LauncherWizard: View {
     // MARK: Where the copy is
 
     private var sources: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {  // the keyboard ring of one does not reach the next
             ForEach(game.sources, id: \.source) { source($0.source, ready: $0.ready) }
         }
         .disabled(step == .searching)

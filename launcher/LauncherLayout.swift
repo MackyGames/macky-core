@@ -39,88 +39,14 @@ struct LauncherSkin {
     var playGlyph: Color
     var danger: Color               // label of a button that deletes something
     var icon: (LauncherSection, Bool) -> LauncherIcon? = { _, _ in nil }
-    // For a skin made with the game's own pieces. Without them (no copy to read them from) everything above is drawn.
-    var pieces = SkinPieces()
+    var stone: StoneLook?           // everything carved in rock (LauncherStone.swift) instead of the shapes above; nil = drawn shapes
     var titleInk: [Color] = []      // of the page titles, top to bottom; empty = ink
     var centersTitles = false       // on the panel itself, between two flourishes, without a strip
-    var rim: Color?                 // thin line around the boxes; nil = only the outline
     var markInk: Color?             // on what is on, chosen or done; nil = onButton
-    var gloss = 0.6                 // white line inside the drawn buttons
-    var knob: [Color]?              // of the switches
     var tracking: CGFloat = 0       // space between letters
     var onMark: Color { markInk ?? onButton }
-    fileprivate var onChosen: Color { pieces.buttonMain == nil ? onMark : .white }  // the game's own is gold over black
+    fileprivate var onChosen: Color { stone == nil ? onMark : accent }  // on stone the light is around the letters, not under them
     var accent: Color { titleInk.first ?? on.first ?? ink }
-}
-
-/// A picture that stretches without deforming its corners. Sizes are in its own pixels.
-struct SkinPiece {
-    fileprivate let parts: [[CGImage?]]
-    fileprivate let columns: [CGFloat], rows: [CGFloat]
-    fileprivate let outset: CGFloat, scale: CGFloat?
-
-    /// `outset`: how far its glow or shadow goes out of the control. `scale` nil: as tall as the control.
-    init?(_ picture: NSImage?, left: CGFloat, top: CGFloat = 0, outset: CGFloat = 0, scale: CGFloat? = nil) {
-        guard let image = picture?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        guard w > 2 * left, h > 2 * top else { return nil }
-        columns = [left, w - 2 * left, left]; rows = [top, h - 2 * top, top]
-        self.outset = outset; self.scale = scale
-        var all: [[CGImage?]] = [], y: CGFloat = 0
-        for r in rows {
-            var row: [CGImage?] = [], x: CGFloat = 0
-            for c in columns { row.append(c > 0 && r > 0 ? image.cropping(to: .init(x: x, y: y, width: c, height: r)) : nil); x += c }
-            all.append(row); y += r
-        }
-        parts = all
-    }
-}
-
-struct SkinPieces {
-    var stone: NSImage?                         // the body of the panels, repeated
-    var corners: SkinPiece?                     // their frame: the four corners in one picture
-    var edgeAcross: NSImage?, edgeDown: NSImage?
-    var frameWidth: CGFloat = 9
-    var button: SkinPiece?, buttonFocus: SkinPiece?, buttonOff: SkinPiece?, buttonMain: SkinPiece?
-    var option: SkinPiece?, optionOn: SkinPiece?
-    var disc: NSImage?
-    var barFrame: SkinPiece?, barFill: NSImage?
-    var flourishLeft: NSImage?, flourishRight: NSImage?
-}
-
-private struct PieceView: View {
-    let piece: SkinPiece
-    var body: some View {
-        GeometryReader { g in
-            let whole = piece.rows.reduce(0, +), scale = piece.scale ?? g.size.height / (whole - 2 * piece.outset), out = piece.outset * scale
-            Canvas { context, size in
-                func cuts(_ n: [CGFloat], _ length: CGFloat) -> [CGFloat] { let end = min(n[0] * scale, length / 2); return [0, end, length - end, length] }
-                let x = cuts(piece.columns, size.width), y = cuts(piece.rows, size.height)
-                for r in 0..<3 { for c in 0..<3 {
-                    guard let part = piece.parts[r][c], x[c + 1] > x[c], y[r + 1] > y[r] else { continue }
-                    context.draw(Image(decorative: part, scale: 1).interpolation(.high), in: .init(x: x[c], y: y[r], width: x[c + 1] - x[c], height: y[r + 1] - y[r]))
-                } }
-            }
-            .frame(width: g.size.width + 2 * out, height: g.size.height + 2 * out).offset(x: -out, y: -out)
-        }
-        .allowsHitTesting(false).accessibilityHidden(true)
-    }
-}
-
-/// A strip of the frame, repeated along its side.
-private struct EdgeView: View {
-    let picture: NSImage, across: Bool, width: CGFloat
-    var body: some View {
-        Canvas { context, size in
-            let image = Image(nsImage: picture).interpolation(.high), length = width * (across ? picture.size.width / picture.size.height : picture.size.height / picture.size.width)
-            var at: CGFloat = 0
-            while at < (across ? size.width : size.height) {
-                context.draw(image, in: across ? .init(x: at, y: 0, width: length, height: width) : .init(x: 0, y: at, width: width, height: length))
-                at += length
-            }
-        }
-        .frame(width: across ? nil : width, height: across ? width : nil).clipped()
-    }
 }
 
 /// Icon of a section: art of the player's copy, or a symbol when there is no copy to read it from.
@@ -180,29 +106,19 @@ struct PanelBody: View {
     var glowAt = UnitPoint(x: 0.5, y: 0)
     var glowSize: CGFloat = 170
     var body: some View {
-        if let stone = skin.pieces.stone, let corners = skin.pieces.corners { carved(stone, corners) } else { molded }
+        if skin.stone != nil { slab } else { molded }
     }
 
-    /// Stone inside the game's own frame.
-    private func carved(_ stone: NSImage, _ corners: SkinPiece) -> some View {
-        let p = skin.pieces, corner = corners.columns[0] * (corners.scale ?? 1) - 1
-        return Rectangle().fill(down(skin.frame))
-            .overlay { Image(nsImage: stone).resizable(resizingMode: .tile).opacity(0.55).blendMode(.overlay) }
-            .overlay { if glows { RadialGradient(colors: [skin.glow, skin.glow.opacity(0)], center: glowAt, startRadius: 0, endRadius: glowSize) } }
-            .clipped()
-            .overlay {
-                ZStack {
-                    if let across = p.edgeAcross {
-                        VStack { EdgeView(picture: across, across: true, width: p.frameWidth); Spacer(minLength: 0); EdgeView(picture: across, across: true, width: p.frameWidth).scaleEffect(y: -1) }.padding(.horizontal, corner)
+    /// Cut from the wall behind it, so its veins depend on where it is.
+    private var slab: some View {
+        GeometryReader { g in
+            Carved(.panel(frieze: skin.stone?.frieze == true && glows && g.size.height > 300), at: g.frame(in: .global).origin)
+                .overlay {
+                    if glows {
+                        RadialGradient(colors: [skin.glow, skin.glow.opacity(0)], center: glowAt, startRadius: 0, endRadius: glowSize).padding(10).blendMode(.overlay)
                     }
-                    if let down = p.edgeDown {
-                        HStack { EdgeView(picture: down, across: false, width: p.frameWidth); Spacer(minLength: 0); EdgeView(picture: down, across: false, width: p.frameWidth).scaleEffect(x: -1) }.padding(.vertical, corner)
-                    }
-                    PieceView(piece: corners)
                 }
-            }
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.6), radius: 8, x: 0, y: 4)
+        }
     }
 
     private var molded: some View {
@@ -227,11 +143,12 @@ private struct Recess: View {
     let skin: LauncherSkin
     let fill: Color
     var corner: CGFloat
-    var body: some View {
+    var body: some View { if skin.stone != nil { Carved(.well) } else { drawn } }
+    @ViewBuilder private var drawn: some View {
         let shape = RoundedRectangle(cornerRadius: corner, style: .circular)
         shape.fill(fill.shadow(.inner(color: skin.outline.opacity(0.55), radius: 2, x: 1, y: 2)))
-            .overlay { shape.inset(by: 0.5).stroke(skin.rim ?? skin.outline, lineWidth: 1) }
-            .background { if skin.rim == nil { shape.fill(skin.bevelLight).offset(x: 0.5, y: 1.5) } }
+            .overlay { shape.inset(by: 0.5).stroke(skin.outline, lineWidth: 1) }
+            .background { shape.fill(skin.bevelLight).offset(x: 0.5, y: 1.5) }
     }
 }
 
@@ -275,8 +192,8 @@ struct LauncherLayout<Panel: View>: View {
 
     private var sidebar: some View {
         VStack(spacing: 9) {
-            logo.frame(height: 112).padding(.top, 14)
-            MainButton(skin: skin, action: action, label: actionLabel, perform: perform).padding(.top, 2).padding(.bottom, 8)
+            logo.frame(height: 112).padding(.top, 14 + band)
+            MainButton(skin: skin, action: action, label: actionLabel, perform: perform).padding(.top, 2).padding(.bottom, 14)
             ForEach(LauncherSection.allCases.filter { labels[$0] != nil }) { s in
                 Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { section = s } } label: {
                     HStack(spacing: 8) {
@@ -288,7 +205,7 @@ struct LauncherLayout<Panel: View>: View {
                 .accessibilityAddTraits(s == section ? .isSelected : [])
             }
             Spacer(minLength: 0)
-            Text(version).font(skin.text(11)).multilineTextAlignment(.center).padding(.bottom, 12)
+            Text(version).font(skin.text(11)).multilineTextAlignment(.center).padding(.bottom, band > 0 ? band + 22 : 12)
         }
         .padding(.horizontal, 14 + skin.bulge)
         .frame(maxHeight: .infinity)
@@ -304,12 +221,14 @@ struct LauncherLayout<Panel: View>: View {
     }
 
     private var logo: some View { Logo(skin: skin) }
+    private var band: CGFloat { skin.stone?.frieze == true ? 18 : 0 }  // what the frieze takes
 }
 
 struct Backdrop: View {
     let skin: LauncherSkin
     var body: some View {
         Color.clear
+            .overlay { if skin.stone != nil { Carved(.wall) } }
             .overlay { if let image = skin.backdrop { Image(nsImage: image).resizable().interpolation(.high).scaledToFill() } }
             .overlay { down(skin.backdropTint) }
             .clipped()
@@ -321,10 +240,13 @@ struct Logo: View {
     let skin: LauncherSkin
     var textSize: CGFloat = 28
     var body: some View {
-        if let image = skin.logo {
+        if let image = skin.logo, let stone = skin.stone {  // its outline, cut in the rock: its own colors were made for a light sky
+            CutThrough(stone: stone, glow: 5) { Image(nsImage: image).renderingMode(.template).resizable().interpolation(.high).scaledToFit() }
+                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isImage).accessibilityLabel(skin.title)
+        } else if let image = skin.logo {
             Image(nsImage: image).resizable().interpolation(.high).scaledToFit().accessibilityLabel(skin.title)
         } else {
-            Text(skin.title).font(skin.heading(textSize)).multilineTextAlignment(.center).minimumScaleFactor(0.5)
+            Text(skin.title).font(skin.heading(textSize)).foregroundStyle(skin.stone == nil ? AnyShapeStyle(.foreground) : skin.titleStyle).multilineTextAlignment(.center).minimumScaleFactor(0.5)
         }
     }
 }
@@ -382,9 +304,9 @@ struct WizardLayout<Panel: View>: View {
     @ViewBuilder var panel: () -> Panel
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: skin.stone == nil ? 8 : 12) {  // a slab casts a shadow on the next one
             HStack(spacing: 18) {
-                Logo(skin: skin).frame(width: 142, height: 76)
+                Logo(skin: skin, textSize: skin.stone == nil ? 28 : 21).frame(width: skin.stone != nil && skin.logo == nil ? 172 : 142, height: 76)
                 stepper
             }
             .padding(.horizontal, 20 + skin.bulge).padding(.vertical, 5 + skin.bulge)
@@ -418,10 +340,11 @@ struct WizardLayout<Panel: View>: View {
         HStack(alignment: .top, spacing: 0) {
             ForEach(steps.indices, id: \.self) { i in
                 VStack(spacing: 4) {
+                    if skin.stone != nil { StoneBadge(skin: skin, number: i + 1, state: i < current ? .done : i == current ? .now : .waiting, side: i == current ? 36 : 28).frame(height: 36) } else {
                     ZStack {
                         Circle().fill(down(i < current ? skin.on : i == current ? skin.buttonOn : skin.button))
-                        Circle().inset(by: 1.5).stroke(.white.opacity(skin.gloss), lineWidth: 1)
-                        Circle().strokeBorder(skin.rim ?? skin.outline, lineWidth: 1.5)
+                        Circle().inset(by: 1.5).stroke(.white.opacity(0.6), lineWidth: 1)
+                        Circle().strokeBorder(skin.outline, lineWidth: 1.5)
                         if i == current { Circle().inset(by: -1.5).stroke(skin.buttonOnEdge, lineWidth: 3) }
                         if i < current { Image(systemName: "checkmark").font(.system(size: 12, weight: .black)) }
                         else { Text(verbatim: "\(i + 1)").font(skin.heading(i == current ? 17 : 14)) }
@@ -429,15 +352,18 @@ struct WizardLayout<Panel: View>: View {
                     .foregroundStyle(i > current ? skin.onButton : skin.onMark)
                     .frame(width: i == current ? 36 : 28, height: i == current ? 36 : 28)
                     .frame(height: 36)
+                    }
                     Text(steps[i]).font(i == current ? skin.heading(14) : skin.text(13)).lineLimit(2).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .background(alignment: .top) {
                     if i > 0 {
                         GeometryReader { g in  // from the step before to this one
+                            if skin.stone != nil { Carved(.groove(lit: i <= current)).frame(width: max(0, g.size.width - 46), height: 7).offset(x: 23 - g.size.width / 2, y: 14.5) } else {
                             Capsule().fill(i <= current ? down(skin.on) : down([skin.off, skin.off]))
                                 .overlay { Capsule().strokeBorder(skin.outline, lineWidth: 1) }
                                 .frame(width: max(0, g.size.width - 46), height: 6).offset(x: 23 - g.size.width / 2, y: 15)
+                            }
                         }
                     }
                 }
@@ -537,9 +463,10 @@ private struct OptionStyle: ButtonStyle {
             configuration.label
                 .foregroundStyle(enabled ? skin.onButton : skin.ink)
                 .padding(.horizontal, 13).padding(.vertical, 8)
-                .frame(maxWidth: .infinity, minHeight: 54)
+                .frame(maxWidth: .infinity, minHeight: 50)
                 .background {
-                    if enabled { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner, isOption: true) }
+                    if enabled { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner) }
+                    else if skin.stone != nil { Carved(.flat) }
                     else { Recess(skin: skin, fill: skin.card, corner: skin.cardCorner) }
                 }
                 .contentShape(RoundedRectangle(cornerRadius: skin.cardCorner))
@@ -590,37 +517,42 @@ private struct MainButtonStyle: ButtonStyle {
         }
     }
 
+    @ViewBuilder private var glyph: some View {
+        if let stone = skin.stone { CutThrough(stone: stone) { Image(systemName: symbol).font(.system(size: 22, weight: .bold)) } }
+        else { Image(systemName: symbol).font(.system(size: 24, weight: .bold)).foregroundStyle(skin.playGlyph) }
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
-            VStack(spacing: 11) {
+            VStack(spacing: 10) {
                 ZStack {
-                    if let disc = skin.pieces.disc { Image(nsImage: disc).resizable().interpolation(.high).scaledToFit().scaleEffect(1.08) } else {
+                    if skin.stone != nil { Carved(.medallion) } else {
                         Circle().fill(down([skin.outline, skin.frame.last ?? skin.outline]))                 // socket
                         Circle().strokeBorder(down([skin.bevelDark, skin.bevelLight]), lineWidth: 1.5)
                     }
                     if case .working(let done) = action {
-                        if skin.pieces.disc == nil { Circle().inset(by: 6).fill(skin.strip) }
+                        if skin.stone == nil { Circle().inset(by: 5).fill(skin.strip) }
                         if let done {
                             ring(done)
-                            Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(20)).foregroundStyle(skin.ink)
+                            Text(done, format: .percent.precision(.fractionLength(0))).font(skin.heading(16)).foregroundStyle(skin.ink)
                         } else {
-                            Image(systemName: "ellipsis").font(.system(size: 26, weight: .bold)).foregroundStyle(skin.ink)
+                            Image(systemName: "ellipsis").font(.system(size: 20, weight: .bold)).foregroundStyle(skin.ink)
                         }
                     } else {
-                        if skin.pieces.disc == nil {
-                            Circle().inset(by: 6).fill(RadialGradient(colors: skin.play, center: .init(x: 0.5, y: 0.62), startRadius: 4, endRadius: 52))
-                            Circle().inset(by: 6).stroke(skin.outline, lineWidth: 1.5)
-                            Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 58, height: 30).offset(y: -22)  // gloss
+                        if skin.stone == nil {
+                            Circle().inset(by: 5).fill(RadialGradient(colors: skin.play, center: .init(x: 0.5, y: 0.62), startRadius: 3, endRadius: 39))
+                            Circle().inset(by: 5).stroke(skin.outline, lineWidth: 1.5)
+                            Ellipse().fill(down([.white.opacity(0.75), .white.opacity(0.05)])).frame(width: 43, height: 22).offset(y: -16)  // gloss
                         }
-                        Image(systemName: symbol).font(.system(size: 34, weight: .bold)).foregroundStyle(skin.pieces.disc == nil ? AnyShapeStyle(skin.playGlyph) : AnyShapeStyle(down(skin.play)))
-                            .offset(x: action == .play ? 3 : 0)
+                        glyph
+                            .offset(x: action == .play ? 1.2 : 0)  // its weight, not its box, in the center
                         if case .pause(let done?) = action { ring(done) }
                     }
                 }
-                .frame(width: 96, height: 96)
+                .frame(width: 72, height: 72)
                 .background { if focused { FocusRing(skin: skin, shape: Circle()) } }
                 .brightness(configuration.isPressed ? -0.08 : 0)
-                configuration.label.font(skin.heading(18)).foregroundStyle(skin.titleStyle)
+                configuration.label.font(skin.heading(16)).foregroundStyle(skin.titleStyle)
             }
             .contentShape(Rectangle())
         }
@@ -633,8 +565,10 @@ extension MainAction {
 }
 
 extension MainButtonStyle {
-    fileprivate func ring(_ done: Double) -> some View {
-        Circle().inset(by: 4.5).trim(from: 0, to: done).stroke(down(skin.on), style: .init(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(-90))
+    @ViewBuilder fileprivate func ring(_ done: Double) -> some View {
+        let part = Circle().inset(by: 4).trim(from: 0, to: done)
+        if skin.stone != nil { Carved(.ring).mask { part.stroke(style: .init(lineWidth: 16)).rotationEffect(.degrees(-90)) } }
+        else { part.stroke(down(skin.on), style: .init(lineWidth: 5, lineCap: .round)).rotationEffect(.degrees(-90)) }
     }
 }
 
@@ -650,19 +584,17 @@ private struct ButtonPlate: View {
     var selected = false
     var focused = false
     var corner: CGFloat
-    var isOption = false                // tall, with an explanation inside
+    var isMain = false                  // the one that goes on: chosen, but still to be pressed
     var body: some View {
-        let p = skin.pieces
-        if let plain = isOption ? p.option : p.button {
-            let on = isOption ? p.optionOn : p.buttonMain
-            PieceView(piece: selected ? on ?? plain : !isOption && focused ? p.buttonFocus ?? plain : plain)
-                .background { if focused, isOption || selected { FocusRing(skin: skin, shape: RoundedRectangle(cornerRadius: 4)) } }
+        if skin.stone != nil {
+            Carved(isMain ? .main : selected ? .chosen : .block)
+                .background { if focused { FocusRing(skin: skin, shape: RoundedRectangle(cornerRadius: corner)) } }
         } else { drawn }
     }
     @ViewBuilder private var drawn: some View {
         let shape = RoundedRectangle(cornerRadius: corner)
         shape.fill(down(selected ? skin.buttonOn : skin.button))
-            .overlay { shape.inset(by: 1.5).stroke(.white.opacity(skin.gloss), lineWidth: 1) }
+            .overlay { shape.inset(by: 1.5).stroke(.white.opacity(0.6), lineWidth: 1) }
             .overlay { shape.strokeBorder(skin.outline, lineWidth: 1.5) }
             .overlay { if selected { shape.inset(by: -1).stroke(skin.buttonOnEdge, lineWidth: 2) } }
             .background { if focused { FocusRing(skin: skin, shape: shape) } }
@@ -677,7 +609,7 @@ private struct SectionButtonStyle: ButtonStyle {
             configuration.label
                 .font(skin.heading(13)).foregroundStyle(selected ? skin.onChosen : skin.onButton)
                 .lineLimit(2).multilineTextAlignment(.leading).minimumScaleFactor(0.85)
-                .padding(.horizontal, skin.pieces.button == nil ? 9 : 14)
+                .padding(.horizontal, skin.stone == nil ? 9 : 14)
                 .frame(maxWidth: .infinity, minHeight: 40)
                 .background { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner) }
                 .brightness(configuration.isPressed ? -0.08 : 0)
@@ -695,12 +627,12 @@ struct PanelButtonStyle: ButtonStyle {
         WithFocus { focused in
             configuration.label
                 .font(skin.heading(isMain ? 15 : 13)).lineLimit(1)
-                .padding(.horizontal, (isMain ? 22 : 13) + (skin.pieces.button == nil ? 0 : 4)).frame(minHeight: isMain ? 36 : 30)
+                .padding(.horizontal, (isMain ? 22 : 13) + (skin.stone == nil ? 0 : 3)).frame(minHeight: isMain ? 36 : 30)
                 .foregroundStyle(configuration.role == .destructive ? skin.danger : !enabled ? skin.ink : isMain ? skin.onChosen : skin.onButton)
                 .opacity(enabled ? 1 : 0.75)
                 .background {
-                    if enabled { ButtonPlate(skin: skin, selected: isMain, focused: focused, corner: skin.cardCorner) }
-                    else if let off = skin.pieces.buttonOff { PieceView(piece: off).opacity(0.7) }
+                    if enabled { ButtonPlate(skin: skin, selected: isMain, focused: focused, corner: skin.cardCorner, isMain: isMain) }
+                    else if skin.stone != nil { Carved(.flat) }
                     else { RoundedRectangle(cornerRadius: skin.cardCorner).strokeBorder(skin.outline.opacity(0.6), lineWidth: 1) }  // flat: nothing to press
                 }
                 .brightness(configuration.isPressed ? -0.08 : 0)
@@ -786,7 +718,7 @@ private struct ChoiceStyle: ButtonStyle {
         WithFocus { focused in
             configuration.label
                 .font(skin.heading(13)).lineLimit(1).foregroundStyle(selected ? skin.onChosen : skin.onButton)
-                .padding(.horizontal, skin.pieces.button == nil ? 11 : 16).frame(minHeight: 30)
+                .padding(.horizontal, skin.stone == nil ? 11 : 17).frame(minHeight: 30)
                 .background { ButtonPlate(skin: skin, selected: selected, focused: focused, corner: skin.cardCorner) }
                 .brightness(configuration.isPressed ? -0.08 : 0)
                 .contentShape(RoundedRectangle(cornerRadius: skin.cardCorner))
@@ -812,14 +744,15 @@ private struct SwitchStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         WithFocus { focused in
             let shape = RoundedRectangle(cornerRadius: 14, style: .circular)
-            shape.fill(on ? AnyShapeStyle(down(skin.on)) : AnyShapeStyle(skin.off))
-                .overlay { shape.inset(by: 0.75).stroke(skin.rim ?? skin.outline, lineWidth: 1.5) }
+            shape.fill(skin.stone != nil ? AnyShapeStyle(.clear) : on ? AnyShapeStyle(down(skin.on)) : AnyShapeStyle(skin.off))
+                .overlay { if skin.stone != nil { Carved(.groove(lit: on)) } else { shape.inset(by: 0.75).stroke(skin.outline, lineWidth: 1.5) } }
                 .overlay(alignment: on ? .leading : .trailing) {
                     Image(systemName: on ? "checkmark" : "xmark").font(.system(size: 11, weight: .black))
                         .foregroundStyle(on ? skin.onMark : .white).padding(.horizontal, 9)
                 }
                 .overlay(alignment: on ? .trailing : .leading) {
-                    Circle().fill(down(skin.knob ?? [.white, skin.button.last ?? .white])).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) }
+                    if skin.stone != nil { Carved(.knob).frame(width: 28) }
+                    else { Circle().fill(down([.white, skin.button.last ?? .white])).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) } }
                 }
                 .frame(width: 54, height: 28)
                 .background { if focused { FocusRing(skin: skin, shape: shape) } }
@@ -831,19 +764,17 @@ private struct SwitchStyle: ButtonStyle {
 struct PanelProgressStyle: ProgressViewStyle {
     let skin: LauncherSkin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ViewBuilder private var fill: some View {
-        if let picture = skin.pieces.barFill { Image(nsImage: picture).resizable().interpolation(.high) } else { drawnFill }
-    }
     @ViewBuilder private var trough: some View {
-        if let frame = skin.pieces.barFrame { PieceView(piece: frame) } else { Recess(skin: skin, fill: skin.off, corner: 8) }
+        if skin.stone != nil { Carved(.groove(lit: false)) } else { Recess(skin: skin, fill: skin.off, corner: 8) }
     }
-    private var drawnFill: some View {
+    private var fill: some View {
         Capsule().fill(down(skin.on))
             .overlay(alignment: .top) { Capsule().fill(.white.opacity(0.55)).frame(height: 3).padding(.horizontal, 5).padding(.top, 2) }
     }
     func makeBody(configuration: Configuration) -> some View {
         trough
             .overlay(alignment: .leading) {
+                if skin.stone != nil { Carved(.groove(lit: true)).mask(alignment: .leading) { lit(configuration.fractionCompleted) } } else {
                 GeometryReader { g in
                     if let done = configuration.fractionCompleted {
                         fill.frame(width: max(g.size.height, g.size.width * done))
@@ -856,8 +787,24 @@ struct PanelProgressStyle: ProgressViewStyle {
                     }
                 }
                 .padding(2)
+                }
             }
             .frame(height: 16)
+    }
+    /// The groove is full of light behind the rock; this is how much of it is open.
+    private func lit(_ done: Double?) -> some View {
+        GeometryReader { g in
+            if let done {
+                Rectangle().frame(width: max(g.size.height, g.size.width * done) + 8).offset(x: -8).blur(radius: 1.5)
+            } else {
+                TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { t in
+                    let turn = reduceMotion ? 0.5 : (1 - cos(t.date.timeIntervalSinceReferenceDate * 2)) / 2
+                    LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: g.size.width * 0.4).offset(x: g.size.width * 0.6 * turn)
+                }
+            }
+        }
+        .padding(.vertical, -8)
     }
 }
 
@@ -867,7 +814,10 @@ struct PanelCheck: View {
     var body: some View {
         Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(skin.onMark)
             .frame(width: 18, height: 18)
-            .background { Circle().fill(down(skin.on)).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) } }
+            .background {
+                if skin.stone != nil { Carved(.bead) }
+                else { Circle().fill(down(skin.on)).overlay { Circle().strokeBorder(skin.outline, lineWidth: 1.5) } }
+            }
     }
 }
 
@@ -883,7 +833,7 @@ struct PanelPage<Content: View>: View {
         VStack(alignment: .leading, spacing: 13) {
             if skin.centersTitles {
                 VStack(spacing: 5) {
-                    HStack(spacing: 12) { flourish(skin.pieces.flourishLeft); name(25); flourish(skin.pieces.flourishRight) }
+                    HStack(spacing: 14) { line; name(25).layoutPriority(1); line }
                     if let subtitle { Text(subtitle).font(skin.text(13)).fixedSize(horizontal: false, vertical: true) }
                 }
                 .multilineTextAlignment(.center).frame(maxWidth: .infinity)
@@ -900,12 +850,16 @@ struct PanelPage<Content: View>: View {
         }
     }
     private func name(_ size: CGFloat) -> some View { Text(title).font(skin.heading(size)).foregroundStyle(skin.titleStyle).accessibilityAddTraits(.isHeader) }
-    @ViewBuilder private func flourish(_ picture: NSImage?) -> some View {
-        if let picture { Image(nsImage: picture).resizable().interpolation(.high).scaledToFit().frame(maxWidth: 84, maxHeight: 10).accessibilityHidden(true) }
-    }
+    @ViewBuilder private var line: some View { if skin.stone != nil { Carved(.line).frame(height: 4) } }  // chiseled at both sides
 }
 
-extension LauncherSkin { fileprivate var titleStyle: AnyShapeStyle { titleInk.isEmpty ? AnyShapeStyle(ink) : AnyShapeStyle(down(titleInk)) } }
+extension LauncherSkin {
+    fileprivate var titleStyle: AnyShapeStyle {
+        if titleInk.isEmpty { return AnyShapeStyle(ink) }
+        if stone == nil { return AnyShapeStyle(down(titleInk)) }
+        return AnyShapeStyle(down(titleInk).shadow(.inner(color: .black.opacity(0.4), radius: 0.5, x: 0.5, y: 0.7)).shadow(.drop(color: .black.opacity(0.8), radius: 1.4, x: -0.6, y: -0.8)))  // gilded letters, cut in
+    }
+}
 
 struct PanelCard<Content: View>: View {
     let skin: LauncherSkin
@@ -923,7 +877,7 @@ struct PanelCard<Content: View>: View {
 struct PanelDivider: View {
     let skin: LauncherSkin
     var body: some View {
-        VStack(spacing: 0) { (skin.rim?.opacity(0.45) ?? skin.outline.opacity(0.7)).frame(height: 1); if skin.rim == nil { skin.bevelLight.frame(height: 1) } }.accessibilityHidden(true)
+        VStack(spacing: 0) { if skin.stone != nil { Carved(.line).frame(height: 3) } else { skin.outline.opacity(0.7).frame(height: 1); skin.bevelLight.frame(height: 1) } }.accessibilityHidden(true)
     }
 }
 
@@ -931,12 +885,17 @@ struct PanelDivider: View {
 struct PanelPicture<Content: View>: View {
     let skin: LauncherSkin
     @ViewBuilder var content: () -> Content
-    var body: some View {
+    var body: some View { if skin.stone != nil { opening } else { framed } }
+    /// The slab is broken there, and it is seen through the hole.
+    private var opening: some View {
+        content().clipShape(Rectangle().inset(by: 3)).overlay { Carved(.opening) }.allowsHitTesting(false)
+    }
+    private var framed: some View {
         let shape = RoundedRectangle(cornerRadius: skin.cardCorner)
-        content().clipShape(shape)
-            .overlay { shape.strokeBorder(skin.rim ?? skin.outline, lineWidth: 1.5) }
+        return content().clipShape(shape)
+            .overlay { shape.strokeBorder(skin.outline, lineWidth: 1.5) }
             .overlay { shape.inset(by: 1.5).stroke(LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .center), lineWidth: 4).blur(radius: 2).clipShape(shape) }
-            .background { if skin.rim == nil { shape.fill(skin.bevelLight).offset(x: 0.5, y: 1.5) } }
+            .background { shape.fill(skin.bevelLight).offset(x: 0.5, y: 1.5) }
             .allowsHitTesting(false)  // clipping hides what a filled image overflows, but it would still take the clicks of its neighbors
     }
 }

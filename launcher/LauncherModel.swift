@@ -6,13 +6,14 @@ struct GameCopy: Equatable {
     var state: String, source: String, root: String, exe: String, origin: String
     var bytes: Int64
     var packs: [String]
+    var packsUnknown: Bool                    // the store has not said yet which ones the player has
     var installed: Bool, unfinished: Bool
     var inPlace: Bool                         // its store's own folder: played from there, never copied nor deleted
     var playable: Bool { installed || (inPlace && state == "ok") }
 
     init(_ line: HelperLine) {
         state = line.text("state"); source = line.text("source"); root = line.text("root"); exe = line.text("exe"); origin = line.text("origin")
-        bytes = line.number("bytes"); packs = line.list("packs")
+        bytes = line.number("bytes"); packs = line.list("packs"); packsUnknown = line.flag("packs_unknown")
         installed = line.flag("installed"); unfinished = line.flag("unfinished"); inPlace = line.flag("in_place")
     }
 }

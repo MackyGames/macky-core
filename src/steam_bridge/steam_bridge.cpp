@@ -256,6 +256,27 @@ bool LoadSteamClient(const std::string& path, ClientLibrary* out, std::string* e
     return true;
 }
 
+std::optional<std::vector<AppId_t>> OwnedApps(const std::vector<AppId_t>& ids, const Config& config) {
+    ClientLibrary library;
+    std::string error;
+    if (config.injected_library) library = *config.injected_library;
+    else if (!LoadSteamClient(ResolveClientPath(config), &library, &error)) return std::nullopt;
+    void* client = library.create_interface(kClientVersion, nullptr);
+    const auto pipe = client ? VCall<HSteamPipe>(client, kClientCreateSteamPipe) : HSteamPipe{0};
+    if (!pipe) return std::nullopt;
+    std::optional<std::vector<AppId_t>> owned;
+    if (const auto user = VCall<HSteamUser>(client, kClientConnectToGlobalUser, pipe)) {
+        if (void* apps = VCall<void*>(client, kClientGetISteamApps, user, pipe, kAppsVersion)) {
+            owned.emplace();
+            for (const AppId_t id : ids)
+                if (VCall<bool>(apps, kAppsBIsSubscribedApp, id)) owned->push_back(id);
+        }
+        VCall<void>(client, kClientReleaseUser, pipe, user);
+    }
+    VCall<bool>(client, kClientBReleaseSteamPipe, pipe);
+    return owned;
+}
+
 void Configure(const Config& config) {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
