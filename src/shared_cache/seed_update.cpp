@@ -245,6 +245,15 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     return res;
 }
 
+std::string ExpandSeedUrl(std::string url, const std::string& game_id, const std::string& exe_sha256) {
+    const std::pair<std::string, std::string> values[] = {
+        {"{game_id}", game_id}, {"{exe_sha256}", exe_sha256}, {"{exe_sha12}", exe_sha256.substr(0, 12)}};
+    for (const auto& [name, value] : values)
+        for (size_t p = 0; (p = url.find(name, p)) != std::string::npos; p += value.size()) url.replace(p, name.size(), value);
+    if (!url.empty() && url.back() != '/') url += '/';
+    return url;
+}
+
 Result Update(const Config& cfg, const HttpGet& get) {
     Result res;
     if (cfg.public_key_hex.empty() || cfg.base_url.empty()) { res.message = "seeds disabled"; return res; }

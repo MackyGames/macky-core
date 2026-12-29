@@ -178,6 +178,15 @@ int main() {
         assert(st.pso_lines == 0 && st.edges == 0 && st.addrs == 1);
     }
 
+    // The address: the release the daily import publishes (tag seed-<sha12>), and any other base URL.
+    {
+        const std::string exe = "94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0";
+        assert(seed::ExpandSeedUrl(seed::kGitHubSeedUrl, "sims2-mac", exe) == "https://github.com/MackyGames/sims2-mac/releases/download/seed-94ca5098cc5d/");
+        assert(seed::ExpandSeedUrl("http://localhost:8787/v1/seed/{game_id}/{exe_sha256}", "g", exe) == "http://localhost:8787/v1/seed/g/" + exe + "/");
+        assert(seed::ExpandSeedUrl("https://s.example/fixed/", "g", exe) == "https://s.example/fixed/");
+        assert(seed::ExpandSeedUrl("", "g", exe).empty());
+    }
+
     // Round trip with a fake getter (no network): Update downloads, verifies and applies; errors are kept quiet.
     {
         seed::Config c2 = cfg;

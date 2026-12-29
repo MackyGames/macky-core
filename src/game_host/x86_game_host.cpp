@@ -2,6 +2,7 @@
 
 #include "macky/dev_console.hpp"
 #include "macky/diag_export.hpp"
+#include "macky/seed_update.hpp"
 #include "macky/shared_cache.hpp"
 #include "macky/x86_hybrid.hpp"
 
@@ -89,10 +90,8 @@ void InstallSharedCache(const ServicesOptions& o, const std::string& coverage_di
     t.endpoint_url = o.cache_url;
     t.ask_consent = o.ask_consent;
     t.seed_public_key_hex = o.seed_public_key_hex;
-    // {game_id} and {exe_sha256} are filled in by Install once the exe hash is known.
-    t.seed_base_url = !o.semilla_url.empty() ? o.semilla_url
-                      : o.cache_url.empty()  ? ""
-                                             : o.cache_url + "/v1/seed/{game_id}/{exe_sha256}/";
+    // The placeholders are filled in by Install once the exe hash is known.
+    t.seed_base_url = !o.semilla_url.empty() ? o.semilla_url : o.cache_url.empty() ? "" : seed::kGitHubSeedUrl;
     shared_cache::Install(t);
 }
 

@@ -125,9 +125,7 @@ bool Install(const Options& options) {
         std::thread([sc, exe, cb]() mutable {
             sc.exe_sha256 = diag::Sha256File(exe);
             if (sc.exe_sha256.empty()) return;
-            for (const auto& [ph, val] : {std::pair<std::string, std::string>{"{game_id}", sc.game_id}, {"{exe_sha256}", sc.exe_sha256}})
-                for (size_t p; (p = sc.base_url.find(ph)) != std::string::npos;) sc.base_url.replace(p, ph.size(), val);
-            if (!sc.base_url.empty() && sc.base_url.back() != '/') sc.base_url += '/';
+            sc.base_url = seed::ExpandSeedUrl(sc.base_url, sc.game_id, sc.exe_sha256);
             seed::StartBackgroundUpdate(sc, cb);
         }).detach();
     }

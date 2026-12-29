@@ -135,7 +135,7 @@ The same script runs every day in macky-core's Actions, on ubuntu, for every gam
 
 No job uses a macOS runner (Esteban's decision). The x86 certifier checks the translator, not the imported data: `ctest` runs it on Esteban's Mac before the translator changes. The module itself is built on each player's Mac (`macky::prepare`) from the new coverage.
 
-Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MACKY_SEED_KEY`, `MACKY_BOT_PRIVATE_KEY`, and the variable `MACKY_BOT_APP_ID` (GitHub App `mackygames-bot`; its token opens and merges the PRs and publishes the releases). The app keeps downloading seeds from the Worker while the repos are private.
+Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MACKY_SEED_KEY`, `MACKY_BOT_PRIVATE_KEY`, and the variable `MACKY_BOT_APP_ID` (GitHub App `mackygames-bot`; its token opens and merges the PRs and publishes the releases). The games download their seed from that release.
 
 `data/exe_sha256.txt` takes one exe per line: `<sha256> [<edition> [<exe name>]]  # comment` (for example `94ca…cb0 dev-copy Sims2EP9.exe`). Edition and exe name are optional, without spaces; the old one-column lines still parse. `GAMES` only carries the hashes; `scripts/sync_games.py --list <repo>` shows the three columns.
 
@@ -143,10 +143,10 @@ Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET
 
 Format per game and exe (the same from every source): `version.json` (`format`, `game_id`, `exe_sha256`, monotonic `version`, `date`, `files{name: sha256}`), `version.json.sig` (Ed25519 over the exact bytes of `version.json`), `pso_manifest.tsv` (Direct3D 9), `pso_list_d3d12.tsv` (Direct3D 12), `exec.bin.gz`, `edges.txt.gz`; a package has only the files its game needs. The app (module `macky/seed_update.hpp`) downloads them at startup, in the background and with a short timeout, and applies them only if the signature verifies, the game and the exe match, the version is higher than the local one (a lower one is rejected as a rollback) and every sha256 matches; it idempotently merges the pipeline lines into `pso_user.tsv` or `pso_user_d3d12.tsv` and the coverage into the local map, and leaves `recompilar.flag` if there was new coverage (`on_seed` hook: the `.dylib` is recompiled to a new file and activated on the next launch, never hot). Without a network or on error it carries on with what it has.
 
-Sources (one base URL per game; changing source = changing the URL, same format and signature):
+Source (one base URL per game; changing source = changing the URL, same format and signature):
 
-- Today: `<worker>/v1/seed/<game_id>/<exe_sha256>/<file>` (R2, prefix `seeds/`).
-- When the repos are public: `https://github.com/MackyGames/<repo>/releases/download/seed-<sha12>/<archivo>` (one release per exe with a fixed tag, never *latest*; no API rate limit). The `cache-import` workflow already publishes there.
+- The games use `https://github.com/MackyGames/<repo>/releases/download/seed-<sha12>/<file>` (`seed::kGitHubSeedUrl`): one release per exe with a fixed tag, no API rate limit. The `cache-import` workflow publishes there.
+- For tests, with `semilla_url`: `<worker>/v1/seed/<game_id>/<exe_sha256>/<file>` (R2, prefix `seeds/`).
 
 Signing key (**the real one has not been generated**):
 
@@ -156,8 +156,9 @@ cmake --build build --target macky_seed       # the games do not build it by def
 build/macky_core/macky_seed keygen          # by default ~/Library/Application Support/MackyGames/keys/semilla.key
 # Paste the public key (64 hex) into kSeedPublicKeyHex in the game's src/main.cpp (or into its Options)
 build/macky_core/macky_seed public-key
-# First publication (R2): builds and signs from <repo>/data/ and uploads to seeds/
-tools/import_daily_cache.sh --game sims2-mac publish
+# By hand: builds and signs from <repo>/data/ and publishes the release the games read
+MACKY_PUBLICAR=release tools/import_daily_cache.sh --game sims2-mac publish
+# Without MACKY_PUBLICAR it uploads to seeds/ in R2, where only the Worker reads it
 #   equivalent to, for each exe in data/exe_sha256.txt:
 build/macky_core/macky_seed publish --game sims2-mac --sha256 <exe_sha256> --out /tmp/semilla
 for f in /tmp/semilla/*; do npx wrangler r2 object put macky-cache/seeds/sims2-mac/<exe_sha256>/$(basename $f) --file $f --remote; done

@@ -53,7 +53,7 @@ struct ServicesOptions {
     double frame_budget_ms = 0.0;  // the game's own present pace (0 = display refresh)
     std::string cache_url;         // "" = shared cache off
     bool ask_consent = true;       // false: the launcher asks about the shared cache, not the game
-    std::string semilla_url;       // "" = <cache_url>/v1/seed/{game_id}/{exe_sha256}/
+    std::string semilla_url;       // "" = the seed release of the game on GitHub (seed::kGitHubSeedUrl); off without cache_url
     std::string seed_public_key_hex;
     std::string known_pso_list;    // the pipeline list the app carries: never sent back
 };
