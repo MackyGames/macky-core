@@ -1558,7 +1558,7 @@ if(MACKY_BUILD_TESTS)
 
     # Python tests of the tools (registered only if the file exists).
     if(Python3_Interpreter_FOUND)
-        foreach(_py test_import_reports test_externas test_macky_cli test_ghidra_tools test_repo_kit)
+        foreach(_py test_import_reports test_externas test_macky_cli test_ghidra_tools test_repo_kit test_release)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")
                 string(REPLACE "test_" "" _py_name ${_py})
                 add_test(NAME ${_py_name}

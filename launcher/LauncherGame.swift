@@ -189,6 +189,10 @@ extension GameLauncher {
             Task { await shots(model, to: arguments[i + 1]); exit(model.missing.isEmpty ? 0 : 1) }
             app.run()
         }
+        if let i = arguments.firstIndex(of: "--disk-image"), i + 1 < arguments.count {  // LauncherDiskImage.swift
+            app.setActivationPolicy(.prohibited)
+            exit(drawDiskImage(skin(GameArt(), 1), to: arguments[i + 1]) ? 0 : 1)
+        }
         // An update asks the new version this before it takes the place of the old one (macky/app_update.hpp).
         if arguments.contains("--opens") {
             app.setActivationPolicy(.prohibited)
