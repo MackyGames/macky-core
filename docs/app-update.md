@@ -17,10 +17,30 @@ Sparkle was evaluated first (2026-12-27, from its documentation). It signs with 
 
 It does not start while the game is open or being prepared. The player's state is outside the app, so afterwards the step list repeats only what changed.
 
+## The version and the address
+
+Each game keeps two files, and `cmake/app_version.cmake` writes them into the app's `Info.plist`:
+
+| File | What |
+|---|---|
+| `version.txt` | `0.1.0`. `CFBundleVersion`, the number that is compared, comes from it: `major*1000000 + minor*1000 + patch` |
+| `resources/update.cfg` | `url=` (ends in `/`) and `key=` (public key, `macky_seed public-key`). **While `key` is empty the app has neither and looks for nothing** |
+
+`url` is `https://github.com/MackyGames/<repo>/releases/latest/download/`: the newest Release of the game's own repo. Therefore:
+
+- The newest Release must always be an app's, with its three files. Seeds go out with `--latest=false`, and a pre-release is never the newest.
+- The Release is a draft until its files are up. A Release without them leaves players without updates until the next one.
+- An app that was installed without the two keys never updates by itself: it is replaced by hand once.
+- **The private key signs every update there will be.** It is not the seeds' key, it stays outside the repos, and it needs a copy somewhere else: without it, installed apps accept nothing more.
+
 ## Publishing
 
-`macky_seed app "<Name>.app" --out <folder>` writes the three files; the folder goes to a public `https` address. The app looks there only if its `Info.plist` has `MackyUpdateURL` (ends in `/`) and `MackyUpdateKey` (public key, `macky_seed public-key`). `CFBundleVersion` must grow. The private key stays with the maintainers.
+`macky_seed app "<Name>.app" --out <folder> --key <file>` writes the three files from a signed app. Without `--key` it takes the seeds' key, which is the wrong one here.
 
-**Not decided:** where releases live. The repositories are private, so GitHub Releases would not reach a player. Until there is an address, no app has the two keys and nothing is looked for.
+## Signing with Apple's hardened runtime
 
-Test: `ctest -R app_update` (real bundles, pretend network).
+Notarization needs it, and with it macOS refuses what the player's Mac makes. The program that loads the translated module and Steam's library needs `com.apple.security.cs.disable-library-validation`. Tried on 2026-12-28 with ad hoc signatures (macOS 27.4): without it, The Sims 2's module and `steamclient.dylib` are refused; with it both load, and Age of Mythology's launcher, helper and `macky_recomp` start. **Not tried:** a game running that way, and a Developer ID.
+
+An app signed ad hoc can be updated to one signed by a developer; from then on only the same developer's is accepted.
+
+Tests: `ctest -R 'app_update|app_version'` (real bundles, pretend network). Tried on 2026-12-28 with copies of the Age of Mythology app and a local server: 0.1.0 to 0.2.0 with the download cut at half and continued; a 0.3.0 that does not open and a changed `update.json` were refused and 0.2.0 stayed.

@@ -594,7 +594,9 @@ endfunction()
 # macky::EnableNativeFullscreen). Written at configure time into the build folder and set as the
 # target's MACOSX_BUNDLE_INFO_PLIST, so the bundle has it from the first build, before any signing.
 # The game's own Info.plist does not repeat these keys. See cmake/game_info_plist.cmake.
+# A game with a version.txt also gets its version and its update address from cmake/app_version.cmake.
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/game_info_plist.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/app_version.cmake")
 set_property(GLOBAL PROPERTY MACKY_MACOS_MIN "${MACKY_MACOS_MIN}")
 function(macky_game_info_plist target)
     cmake_parse_arguments(ARG "" "CATEGORY" "" ${ARGN})
@@ -609,8 +611,18 @@ function(macky_game_info_plist target)
     endif()
     get_property(_min GLOBAL PROPERTY MACKY_MACOS_MIN)
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/${target}.Info.plist")
-    macky_write_game_info_plist("${_src}" "${_out}" "${ARG_CATEGORY}" "${_min}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_src}")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
+        file(READ "${_src}" _plist)
+        set(_src "${CMAKE_CURRENT_BINARY_DIR}/${target}.version.plist")
+        file(WRITE "${_src}" "${_plist}")
+        macky_write_app_version("${_src}" "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/update.cfg")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/update.cfg")
+        endif()
+    endif()
+    macky_write_game_info_plist("${_src}" "${_out}" "${ARG_CATEGORY}" "${_min}")
     set_target_properties(${target} PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${_out}")
 endfunction()
 
@@ -622,6 +634,8 @@ if(MACKY_BUILD_TESTS)
         -DMACKY_CORE_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DMACKY_MACOS_MIN=${MACKY_MACOS_MIN}
         -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/test_game_info_plist
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_game_info_plist.cmake)
+    add_test(NAME app_version COMMAND ${CMAKE_COMMAND} -DMACKY_CORE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+        -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/test_app_version -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_version.cmake)
 
     add_executable(test_win32_vfs
         tests/test_win32_vfs.cpp
