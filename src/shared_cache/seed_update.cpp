@@ -1,8 +1,10 @@
 #include "macky/seed_update.hpp"
 
 #include "macky/ed25519.hpp"
-#include "macky/pipeline_key.hpp"
 #include "state.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +21,7 @@ namespace {
 
 constexpr size_t kMaxCoverage = 64u << 20;
 const std::regex kShaRe("^[0-9a-f]{64}$");
-const std::set<std::string> kAllowedFiles = {kPsoFile, kExecFile, kEdgesFile};
+const std::set<std::string> kAllowedFiles = {kPsoFile, kPsoD3D12File, kExecFile, kEdgesFile};
 
 // ---- minimal strict JSON reader: objects, strings (no escapes), unsigned integers ----
 struct Reader {
@@ -150,18 +152,15 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     }
 
     // Validate content before touching anything.
-    std::vector<std::string> pso;
-    if (m.files.count(kPsoFile)) {
-        const std::string& text = files.at(kPsoFile);
-        size_t lines = 0;
+    std::vector<std::pair<const PsoFormat*, std::vector<std::string>>> pso;
+    for (const PsoFormat& format : PsoFormats()) {
+        if (!m.files.count(format.seed_file)) continue;
+        const std::string& text = files.at(format.seed_file);
         std::istringstream is(text);
-        for (std::string l; std::getline(is, l);) {
-            if (l.empty() || l[0] == '#') continue;
-            ++lines;
-            PipelineKey k;
-            if (!ParsePipelineKey(l, &k)) return Reject("invalid P2 line in the seed");
-        }
-        pso = NormalizedPsoLines(text);
+        std::string normal;
+        for (std::string l; std::getline(is, l);)
+            if (!l.empty() && l[0] != '#' && !format.normalize(l, &normal)) return Reject(std::string("invalid pipeline line in ") + format.seed_file);
+        pso.push_back({&format, NormalizedPsoLines(format, text)});
     }
     std::string bits, edges_text;
     std::vector<std::string> edges;
@@ -185,26 +184,28 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
 
     // Apply. PSO: append the lines the local list lacks (the list only grows) and mark them as known,
     // so the shared cache never uploads what came from a seed.
-    if (!pso.empty() && !cfg.shader_cache_dir.empty()) {
+    for (const auto& [format, lines] : pso) {
+        if (lines.empty() || cfg.shader_cache_dir.empty()) continue;
+        const fs::path p = fs::path(cfg.shader_cache_dir) / format->user_file;
         std::string existing;
-        ReadFile(fs::path(cfg.shader_cache_dir) / "pso_user.tsv", &existing);
+        ReadFile(p, &existing);
         std::unordered_set<std::string> have;
-        for (const std::string& l : NormalizedPsoLines(existing)) have.insert(l);
+        for (const std::string& l : NormalizedPsoLines(*format, existing)) have.insert(l);
         std::string add;
         std::vector<uint64_t> hashes;
-        for (const std::string& l : pso) {
+        for (const std::string& l : lines) {
             hashes.push_back(Fnv64(l));
             if (have.insert(l).second) { add += l + "\n"; ++res.pso_added; }
         }
         if (!add.empty()) {
             std::error_code ec;
             fs::create_directories(cfg.shader_cache_dir, ec);
-            const fs::path p = fs::path(cfg.shader_cache_dir) / "pso_user.tsv";
             const bool torn = !existing.empty() && existing.back() != '\n';
-            std::ofstream f(p, std::ios::app | std::ios::binary);
-            if (existing.empty()) f << "# macky pipeline list v1: one pipeline per line, append-only (never trimmed)\n";
-            if (torn) f << '\n';
-            f << add;
+            add = (existing.empty() ? format->user_header : torn ? "\n" : "") + add;
+            // One write: the game may be adding its own lines to this file (D3D12PsoList::Add does the same).
+            const int fd = ::open(p.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+            if (fd < 0 || ::write(fd, add.data(), add.size()) != static_cast<ssize_t>(add.size())) res.pso_added = 0;
+            if (fd >= 0) ::close(fd);
         }
         AppendSentPso(cfg.state_dir, hashes);
     }
@@ -263,18 +264,19 @@ Result Update(const Config& cfg, const HttpGet& get) {
 
 std::map<std::string, std::string> BuildPackage(const std::string& game_id, const std::string& exe_sha256, uint64_t version, const std::string& date,
                                                 const std::string& pso_text, const std::string& exec_bin, const std::string& edges_text,
-                                                const std::string& seed_hex, std::string* error) {
+                                                const std::string& seed_hex, std::string* error, const std::string& pso_d3d12_text) {
     std::map<std::string, std::string> out;
     auto fail = [&](const char* e) { if (error) *error = e; return std::map<std::string, std::string>{}; };
     ed25519::Seed seed;
     if (!ed25519::FromHex(seed_hex, seed.data(), 32)) return fail("invalid private key (64 hex)");
     if (!std::regex_match(exe_sha256, kShaRe) || game_id.empty() || version == 0) return fail("invalid publishing data");
     std::map<std::string, std::string> files;
-    const auto psos = NormalizedPsoLines(pso_text);
-    if (!psos.empty()) {
-        std::string t = "# macky pipeline list v1: seed\n";
-        for (const auto& l : psos) t += l + "\n";
-        files[kPsoFile] = t;
+    for (const PsoFormat& format : PsoFormats()) {
+        const auto lines = NormalizedPsoLines(format, format.seed_file == std::string(kPsoFile) ? pso_text : pso_d3d12_text);
+        if (lines.empty()) continue;
+        std::string t = format.seed_header;
+        for (const auto& l : lines) t += l + "\n";
+        files[format.seed_file] = t;
     }
     if (!exec_bin.empty()) {
         std::string gz;

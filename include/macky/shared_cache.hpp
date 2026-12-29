@@ -1,7 +1,7 @@
 // Opt-in shared build cache, generic for every MackyGames game (like dev_console / diag_export):
 // on a clean exit, with the user's consent, the game sends the DELTA of what it learned since the
-// last upload to the shared-cache Worker (infra/cache-worker): new pipeline lines (P2, hashes
-// and state) and new code coverage (instruction offsets and arrival edges). Nothing else: no game
+// last upload to the shared-cache Worker (infra/cache-worker): new pipeline lines (P2 of Direct3D 9 or
+// D1 of Direct3D 12, hashes and state) and new code coverage (instruction offsets and arrival edges). Nothing else: no game
 // files, no paths, no IP stored, only a random anonymous install id.
 //
 // A game turns it on with one Options struct and two calls:
@@ -33,7 +33,8 @@ struct Options {
     std::string app_version;      // empty: CFBundleShortVersionString
     std::string exe_path;         // the game's executable: its SHA-256 selects the coverage map
     std::string state_dir;        // ~/Library/Application Support/MackyGames/<Game>: cache_compartida.cfg + cache_compartida/
-    std::string shader_cache_dir; // folder with pso_user.tsv
+    std::string shader_cache_dir; // folder with pso_user.tsv (Direct3D 9) or pso_user_d3d12.tsv (Direct3D 12)
+    std::string known_pso_list;   // the list the app carries, in either format: its lines are never sent ("" = none)
     std::string coverage_dir;     // folder with exec.bin + edges.txt (empty: no coverage)
     std::string endpoint_url;     // Worker base URL ("" = sharing disabled: no prompt, no menu item, no sends)
     // Signed seed downloads (seed_update.hpp). Independent of consent: it only asks for files.
@@ -85,7 +86,7 @@ struct RunStats {
 RunStats RunUpload(const Options& options, const std::string& sha256, const Sender& sender);
 
 // ---- pieces (public for tests) ----
-// Builds one chunk from what pso_user.tsv / coverage hold beyond the "already sent" state and
+// Builds one chunk from what the pipeline lists / coverage hold beyond the "already sent" state and
 // writes it to the queue. false: nothing new (or error).
 bool BuildChunk(const Options& options, const std::string& sha256, RunStats* stats);
 std::vector<std::string> QueuedFiles(const std::string& state_dir); // oldest first
@@ -102,6 +103,6 @@ bool Install(const Options& options);
 // The game ended on its own or the user quit normally: allow the exit upload. A crash never does.
 void MarkCleanExit();
 // The real HTTP sender (NSURLSession, short timeout).
-Sender HttpSender(const std::string& endpoint_url);
+Sender HttpSender(const std::string& endpoint_url, const std::string& path = "/v1/upload");
 
 }  // namespace macky::shared_cache

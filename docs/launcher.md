@@ -70,10 +70,11 @@ The launcher and the game are two programs, and macOS cannot share a window betw
 | `scan`, `check <folder>` | `{"result":"copy","state","source","root","exe","bytes","packs","in_place","installed","unfinished","origin"}`; `packs_unknown` when the store has not said which ones the player has (`steam_bridge::OwnedApps`); `scan` also `{"result":"steam","has_library","downloaded"}`. `state`: `ok`, `not_the_game`, `incomplete`, `updating`, `too_old`, `too_new`, `unsupported`, `not_for_players` |
 | `steps`, `prepare`, `install_tools` | the list of steps, above |
 | `play [slower]` | becomes the game. Exit 75 or 76 (`helper::PlayRefused`): it did not start |
-| `settings`, `set <key> <value>` | `{"result":"settings","root","state_dir","setup","language","language_choice","log","surround","fullscreen","share","share_asked"}`; only what the game supports |
+| `settings`, `set <key> <value>` | `{"result":"settings","root","state_dir","setup","language","language_choice","log","surround","fullscreen","share","share_asked","reports","last_report"}`; only what the game supports |
 | `art <root> [language]` | `{"result":"picture","name","png"}`, `{"result":"font","name","data"}` |
 | `texts <folder>` | `helper::Texts` |
 | `report <log> <zip>` | `helper::Report`: the log without names, paths or the query of any address |
+| `failure <crash\|step> <where> <code> [<log> [<detail>]]`, `send_reports` | `reports::Command` (`macky/reports.hpp`), only for a game with `.reports`: `{"result":"reports","sent","refused","waiting","last_report"}` |
 | `update_check`, `update` | [app-update.md](app-update.md) |
 | `copy <root> <dest> <source>`, `remove <dest>`, `unpack <zip> <folder>` | only when the copy is installed by us |
 
@@ -86,5 +87,5 @@ The launcher and the game are two programs, and macOS cannot share a window betw
 - The game is installed in `<disk>/Library/Application Support/MackyGames/<Game>/Game` (the player's own Library on this Mac's disk): `GamePlace` in `LauncherHelper.swift`. A launcher never makes up another place. A Steam copy stays in Steam's folder.
 - Offer only what works. A setting that the game does not read is not shown.
 - The original copy is never changed and uninstalling never touches it, nor the saved games. It asks first.
-- Nothing is sent alone. The failure report is a `.zip` on the Desktop, without the user name or paths.
+- Nothing is sent without the player's yes. *Make report* leaves a `.zip` on the Desktop, without the user name or paths. *Send failure reports* is off until the player turns it on in *Settings*, and it is never tied to *Share data to load faster*.
 - Motion stops with Reduce Motion, every control has a name for VoiceOver, and focus is drawn on the control that has the keyboard.

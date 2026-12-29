@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <vector>
 
@@ -208,7 +210,37 @@ static void CutAddresses(std::string& l) {
     }
 }
 
-std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name, size_t max_lines) {
+// Numbers that point to a person, a Mac or a network. This Mac's own address (127.x, ::1) says nothing.
+static void CutNumbers(std::string& l) {
+    static const std::regex mac("(^|[^0-9A-Za-z:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\\2[0-9A-Fa-f]{2}){4}(?![0-9A-Za-z:-])");
+    static const std::regex ip4("(^|[^0-9A-Za-z.])(?!127\\.|0\\.0\\.0\\.0)(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?![0-9A-Za-z]|\\.[0-9])");
+    static const std::regex ip6("(^|[^0-9A-Za-z:_])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?=[0-9A-Fa-f]{0,3}[0-9])[0-9A-Fa-f]{3,4}:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*)(?![0-9A-Za-z:_])");
+    static const std::regex steam("(^|[^0-9])7656119[0-9]{10}(?![0-9])|\\[U:1:[0-9]+\\]");
+    if (l.find(':') != std::string::npos || l.find('-') != std::string::npos) l = std::regex_replace(l, mac, "$1<mac>");
+    if (l.find('.') != std::string::npos) l = std::regex_replace(l, ip4, "$1<ip>");
+    if (l.find("::") != std::string::npos || std::count(l.begin(), l.end(), ':') >= 7) l = std::regex_replace(l, ip6, "$1<ip>");
+    if (l.find("7656119") != std::string::npos || l.find("[U:1:") != std::string::npos) l = std::regex_replace(l, steam, "$1<steam id>");
+}
+
+// `name` as a whole word, in any case: "Ana" goes and "analysis" stays.
+static void CutName(std::string& l, const std::string& name) {
+    const auto low = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) >= 0x80; };
+    for (size_t at = 0; at + name.size() <= l.size();) {
+        const size_t end = at + name.size();
+        if (std::equal(name.begin(), name.end(), l.begin() + static_cast<std::ptrdiff_t>(at), [&](char a, char b) { return low(a) == low(b); }) &&
+            (at == 0 || !word(l[at - 1])) && (end == l.size() || !word(l[end]))) {
+            l.replace(at, name.size(), "<name>");
+            at += 6;
+        } else ++at;
+    }
+}
+
+std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name, size_t max_lines,
+                        const std::vector<std::string>& given) {
+    // The longest first: "Mac-de-Maria" would not be found once "Maria" is gone.
+    std::vector<std::string> names = given;
+    std::stable_sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
     // Keep the last max_lines lines first (cheaper), cap absurdly long ones.
     std::vector<std::string> lines;
     std::istringstream is(text);
@@ -226,11 +258,22 @@ std::string SanitizeLog(const std::string& text, const std::string& home_dir, co
         if (user_name.size() >= 3) ReplaceAll(l, user_name, "<usuario>");
         ReplaceEmails(l);
         CutAddresses(l);
+        ReplaceSegment(l, "/var/folders/", "/var/folders/<this Mac>", "\"' \t\r");
+        for (const std::string& name : names) if (name.size() >= 3) CutName(l, name);
+        CutNumbers(l);
         out += l;
         out += '\n';
     }
     return out;
 }
+
+MacInfo ThisMac() {
+    uint64_t bytes = 0;
+    size_t n = sizeof bytes;
+    ::sysctlbyname("hw.memsize", &bytes, &n, nullptr, 0);
+    return {SysctlString("hw.model"), SysctlString("machdep.cpu.brand_string"), SysctlString("kern.osproductversion"), static_cast<unsigned>(bytes >> 30)};
+}
+std::string CoreVersion() { return MACKY_CORE_VERSION; }
 
 BundleResult BuildBundle(const Options& o, const std::string& dir) {
     BundleResult r;
@@ -284,7 +327,7 @@ BundleResult BuildBundle(const Options& o, const std::string& dir) {
     }
     if (log.empty() && !o.log_path.empty()) ReadFile(o.log_path, &log);
     if (!log.empty()) {
-        if (WriteFile(fs::path(dir) / "log.txt", SanitizeLog(log, home, user, o.log_max_lines))) {
+        if (WriteFile(fs::path(dir) / "log.txt", SanitizeLog(log, home, user, o.log_max_lines, PrivateNames()))) {
             r.has_log = true;
             r.files.push_back("log.txt");
         }

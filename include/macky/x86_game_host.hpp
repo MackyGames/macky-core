@@ -55,7 +55,11 @@ struct ServicesOptions {
     bool ask_consent = true;       // false: the launcher asks about the shared cache, not the game
     std::string semilla_url;       // "" = <cache_url>/v1/seed/{game_id}/{exe_sha256}/
     std::string seed_public_key_hex;
+    std::string known_pso_list;    // the pipeline list the app carries: never sent back
 };
+
+// The opt-in shared cache with these options (macky/shared_cache.hpp). Both Install...Services call it.
+void InstallSharedCache(const ServicesOptions& o, const std::string& coverage_dir);
 
 // Dev console (View > Consola de desarrollo, probing `active`), Help > "Enviar datos de rendimiento…" and the
 // opt-in shared cache. Call once on the main thread after SDL_Init, before the game runs.

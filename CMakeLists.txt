@@ -221,6 +221,7 @@ add_library(macky_core STATIC
     src/install/copy_check.cpp
     src/install/launcher_helper.cpp
     src/install/app_update.mm
+    src/reports/reports.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -398,7 +399,8 @@ target_sources(macky_core PRIVATE
 )
 set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 # ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
-target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp
+target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_key.cpp
+    src/render_core/frontends/d3d12/d3d12_pso_list.cpp
     src/render_core/frontends/d3d12/dxil_prep_converter.cpp
     src/render_core/frontends/d3d12/graphics_step.cpp)
 # ---- end d3d12-msc ----
@@ -592,7 +594,9 @@ endfunction()
 # macky::EnableNativeFullscreen). Written at configure time into the build folder and set as the
 # target's MACOSX_BUNDLE_INFO_PLIST, so the bundle has it from the first build, before any signing.
 # The game's own Info.plist does not repeat these keys. See cmake/game_info_plist.cmake.
+# A game with a version.txt also gets its version and its update address from cmake/app_version.cmake.
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/game_info_plist.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/app_version.cmake")
 set_property(GLOBAL PROPERTY MACKY_MACOS_MIN "${MACKY_MACOS_MIN}")
 function(macky_game_info_plist target)
     cmake_parse_arguments(ARG "" "CATEGORY" "" ${ARGN})
@@ -607,8 +611,18 @@ function(macky_game_info_plist target)
     endif()
     get_property(_min GLOBAL PROPERTY MACKY_MACOS_MIN)
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/${target}.Info.plist")
-    macky_write_game_info_plist("${_src}" "${_out}" "${ARG_CATEGORY}" "${_min}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_src}")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
+        file(READ "${_src}" _plist)
+        set(_src "${CMAKE_CURRENT_BINARY_DIR}/${target}.version.plist")
+        file(WRITE "${_src}" "${_plist}")
+        macky_write_app_version("${_src}" "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/update.cfg")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/update.cfg")
+        endif()
+    endif()
+    macky_write_game_info_plist("${_src}" "${_out}" "${ARG_CATEGORY}" "${_min}")
     set_target_properties(${target} PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${_out}")
 endfunction()
 
@@ -620,6 +634,8 @@ if(MACKY_BUILD_TESTS)
         -DMACKY_CORE_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DMACKY_MACOS_MIN=${MACKY_MACOS_MIN}
         -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/test_game_info_plist
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_game_info_plist.cmake)
+    add_test(NAME app_version COMMAND ${CMAKE_COMMAND} -DMACKY_CORE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+        -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/test_app_version -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_version.cmake)
 
     add_executable(test_win32_vfs
         tests/test_win32_vfs.cpp
@@ -1499,6 +1515,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_launcher_helper PRIVATE macky_core)
     target_compile_options(test_launcher_helper PRIVATE -UNDEBUG)
     add_test(NAME launcher_helper COMMAND test_launcher_helper)
+    add_executable(test_reports tests/test_reports.cpp)
+    target_link_libraries(test_reports PRIVATE macky_core)
+    target_compile_options(test_reports PRIVATE -UNDEBUG)
+    add_test(NAME reports COMMAND test_reports)
     # The wizard's logic (launcher/LauncherPrepare.swift) against a pretend helper.
     find_program(MACKY_SWIFTC swiftc)
     if(MACKY_SWIFTC)
@@ -1538,7 +1558,7 @@ if(MACKY_BUILD_TESTS)
 
     # Python tests of the tools (registered only if the file exists).
     if(Python3_Interpreter_FOUND)
-        foreach(_py test_externas test_macky_cli test_ghidra_tools test_repo_kit)
+        foreach(_py test_import_reports test_externas test_macky_cli test_ghidra_tools test_repo_kit)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")
                 string(REPLACE "test_" "" _py_name ${_py})
                 add_test(NAME ${_py_name}
