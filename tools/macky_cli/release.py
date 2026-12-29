@@ -185,6 +185,11 @@ def release(args, say):
         for problem in problems:
             say("warning: " + problem)
         place = art(app, info, Path(tmp) / "art")
+        if not (Path(tmp) / "art/volume.icns").exists():  # the rule of every game (AGENTS.md, Rules for this repo)
+            text = "the volume has no icon of its own: the launcher drew none"
+            if args.draft:
+                raise RuntimeError(text)
+            say("warning: " + text)
         sign(app, info, args.identity)
         say("signed: %s %s (%s)" % (info["CFBundleName"], info["CFBundleShortVersionString"], info["CFBundleVersion"]))
         if args.notary:

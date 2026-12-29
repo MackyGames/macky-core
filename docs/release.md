@@ -15,7 +15,7 @@ tools/macky release "<Name>.app" --out <folder> --identity "Developer ID Applica
 ## What it does, in order
 
 1. Works on a copy. The app that was built does not change.
-2. Checks what a player's copy cannot be missing: nothing inside asks for a newer macOS than the app says or opens a library that is only on this Mac, an icon, an update address and the key that matches it. In a test it warns; with `--draft` it stops.
+2. Checks what a player's copy cannot be missing: nothing inside asks for a newer macOS than the app says or opens a library that is only on this Mac, an icon for the app and one for the volume, an update address and the key that matches it. In a test it warns; with `--draft` it stops.
 3. Asks the launcher to draw the window of the `.dmg`.
 4. Signs from the inside out with Apple's hardened runtime. Only the programs in `MackyLocalCode` (`Info.plist`) get `disable-library-validation`: the ones that load the module made on the player's Mac, or Metal Shader Converter, which is not signed by any developer. An ad hoc signature gives it to all, because without a developer not even the app's own libraries would load.
 5. Notarizes the app and staples Apple's answer to it, so it opens without internet.
@@ -26,7 +26,7 @@ Why this order: `kb get macos-games/app-signing-and-release#stapling-container-o
 
 ## The window of the .dmg
 
-`launcher/LauncherDiskImage.swift` draws it with the game's own `LauncherSkin`: its material, its logo, two places and an arrow. **No game makes a picture by hand**, and the positions of the icons come from the same file.
+`launcher/LauncherDiskImage.swift` draws it with the game's own `LauncherSkin`: its material, its logo, two places and an arrow. **It is the rule for every game and it is automatic: no game makes a picture by hand**, and the positions of the icons come from the same file.
 
 - **No words.** It is one picture for every language; Finder writes the names of the app and of Applications.
 - **A plate under each name.** Finder chooses black or white and nobody can change it, so the plate is a gray with 4.5:1 against both.

@@ -27,6 +27,8 @@ int main(int n, char **a) {
     char c[4096];
     snprintf(c, sizeof c, "mkdir -p '%s' && cp '%s/small.png' '%s/background.png' && cp '%s/big.png' '%s/background@2x.png'", a[2], ART, a[2], ART, a[2]);
     if (system(c)) return 1;
+    snprintf(c, sizeof c, "mkdir -p '%s/volume.iconset' && cp '%s/icon.png' '%s/volume.iconset/icon_128x128.png'", a[2], ART, a[2]);
+    if (WITH_ICON && system(c)) return 1;
     puts("{\\"size\\": [66, 42], \\"icon\\": 64, \\"text\\": 13, \\"app\\": [17, 26], \\"applications\\": [49, 26]}");
 }
 """
@@ -76,9 +78,9 @@ class Whole(unittest.TestCase):
                 (app / "Contents" / folder).mkdir(parents=True)
             picture = tmp / "one.ppm"
             picture.write_bytes(b"P6 66 42 255\n" + b"\x60" * (66 * 42 * 3))
-            for name, w, h in (("small", 66, 42), ("big", 132, 84)):
+            for name, w, h in (("small", 66, 42), ("big", 132, 84), ("icon", 128, 128)):
                 subprocess.run(["sips", "-s", "format", "png", "-z", str(h), str(w), picture, "--out", tmp / (name + ".png")], check=True, capture_output=True)
-            (tmp / "l.c").write_text('#define ART "%s"\n%s' % (tmp, LAUNCHER))
+            (tmp / "l.c").write_text('#define ART "%s"\n#define WITH_ICON 1\n%s' % (tmp, LAUNCHER))
             for to in ("MacOS/Launcher", "Helpers/loads", "Helpers/plain"):
                 subprocess.run(["clang", "-mmacosx-version-min=26.0", tmp / "l.c", "-o", app / "Contents" / to], check=True, capture_output=True)
             (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
@@ -88,6 +90,7 @@ class Whole(unittest.TestCase):
             made = release.release(options(app, tmp / "out"), said.append)
             self.assertEqual([f.name for f in made], ["Pretend-Game.dmg"])
             self.assertIn("warning: the app has no icon", said)
+            self.assertFalse([line for line in said if "volume" in line])
             self.assertFalse((app / "Contents/_CodeSignature").exists(), "the app that was given changed")
             volume = tmp / "volume"
             volume.mkdir()
@@ -95,6 +98,9 @@ class Whole(unittest.TestCase):
             try:
                 self.assertEqual(os.readlink(volume / "Applications"), "/Applications")
                 self.assertTrue((volume / ".background/background.tiff").is_file())
+                self.assertTrue((volume / ".VolumeIcon.icns").is_file())
+                info = subprocess.run(["xattr", "-px", "com.apple.FinderInfo", volume], check=True, capture_output=True, text=True).stdout
+                self.assertEqual(bytes.fromhex(info)[8:10], b"\x04\x00", "Finder would not look at the volume's icon")
                 self.assertIn((".", "icvp"), ds_store.parse((volume / ".DS_Store").read_bytes()))
                 subprocess.run(["codesign", "--verify", "--deep", "--strict", volume / app.name], check=True, capture_output=True)
                 flags = subprocess.run(["codesign", "-dv", volume / app.name], capture_output=True, text=True).stderr
