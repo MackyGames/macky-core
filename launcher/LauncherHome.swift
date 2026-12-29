@@ -194,45 +194,46 @@ struct LauncherHome: View {
 
     private var settings: some View {
         PanelPage(skin: skin, title: t("settings"), subtitle: t("settings_text")) {
-            PanelCard(skin: skin) {
-                if game.settings.contains(.fullscreen) {
-                    PanelRow(skin: skin, title: t("open_in"), detail: t("open_in_detail")) {
-                        PanelChoice(skin: skin, label: t("open_in"), options: [(true, t("full_screen")), (false, t("window"))],
-                                    selection: Binding(get: { model.fullscreen }, set: { model.setFullscreen($0) }))
-                    }
-                    PanelDivider(skin: skin)
-                }
-                PanelRow(skin: skin, title: t("language"), detail: t(game.languageIsTheGames ? "language_detail" : "language_app_detail")) { LanguagePicker(model: model, skin: skin) }
-                if game.settings.contains(.surround) {
-                    PanelDivider(skin: skin)
-                    toggle("surround", model.surround) { model.setSurround($0) }
-                }
-                if game.settings.contains(.share) {
-                    PanelDivider(skin: skin)
-                    toggle("share", model.share) { model.setShare($0) }
-                }
-                PanelDivider(skin: skin)
-                PanelRow(skin: skin, title: t("log_row"), detail: t("log_detail")) {
-                    HStack(spacing: 10) {
-                        Button(t("make_report")) { model.makeReport() }.disabled(!model.keepsLog)
-                        Toggle(t("log_row"), isOn: Binding(get: { model.keepsLog }, set: { model.setLog($0) })).labelsHidden()
-                    }
-                }
-                ReportRow(model: model, skin: skin)
-                if game.settings.contains(.reports) {
-                    PanelDivider(skin: skin)
-                    PanelRow(skin: skin, title: t("reports_row"), detail: t("reports_detail")) {
-                        HStack(spacing: 10) {
-                            if !model.lastReport.isEmpty { Button(t("reports_last")) { model.openFolder(model.lastReport) } }
-                            Toggle(t("reports_row"), isOn: Binding(get: { model.sendsReports }, set: { model.setReports($0) })).labelsHidden()
-                        }
-                    }
-                }
-            }
+            PanelCard(skin: skin) { FittingScroll { VStack(alignment: .leading, spacing: 0) { settingRows } } }  // long languages do not fit
             HStack(spacing: 9) {
                 Text(t("in_game")).font(skin.text(12))
                 Spacer(minLength: 0)
                 Button(t("legal")) { model.showsLegal = true }
+            }
+        }
+    }
+    @ViewBuilder private var settingRows: some View {
+        if game.settings.contains(.fullscreen) {
+            PanelRow(skin: skin, title: t("open_in"), detail: t("open_in_detail")) {
+                PanelChoice(skin: skin, label: t("open_in"), options: [(true, t("full_screen")), (false, t("window"))],
+                            selection: Binding(get: { model.fullscreen }, set: { model.setFullscreen($0) }))
+            }
+            PanelDivider(skin: skin)
+        }
+        PanelRow(skin: skin, title: t("language"), detail: t(game.languageIsTheGames ? "language_detail" : "language_app_detail")) { LanguagePicker(model: model, skin: skin) }
+        if game.settings.contains(.surround) {
+            PanelDivider(skin: skin)
+            toggle("surround", model.surround) { model.setSurround($0) }
+        }
+        if game.settings.contains(.share) {
+            PanelDivider(skin: skin)
+            toggle("share", model.share) { model.setShare($0) }
+        }
+        PanelDivider(skin: skin)
+        PanelRow(skin: skin, title: t("log_row"), detail: t("log_detail")) {
+            HStack(spacing: 10) {
+                Button(t("make_report")) { model.makeReport() }.disabled(!model.keepsLog)
+                Toggle(t("log_row"), isOn: Binding(get: { model.keepsLog }, set: { model.setLog($0) })).labelsHidden()
+            }
+        }
+        ReportRow(model: model, skin: skin)
+        if game.settings.contains(.reports) {
+            PanelDivider(skin: skin)
+            PanelRow(skin: skin, title: t("reports_row"), detail: t("reports_detail")) {
+                HStack(spacing: 10) {
+                    if !model.lastReport.isEmpty { Button(t("reports_last")) { model.openFolder(model.lastReport) } }
+                    Toggle(t("reports_row"), isOn: Binding(get: { model.sendsReports }, set: { model.setReports($0) })).labelsHidden()
+                }
             }
         }
     }
