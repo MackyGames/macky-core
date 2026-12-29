@@ -123,7 +123,7 @@ GitHub's macOS runners have no Metal 4, so `ctest` never runs in Actions; the ch
 | `checks.yml` (reusable) | gitleaks on the new commits, forbidden files (tracked-but-ignored, > 2 MB, `.dylib`, game data, keys; `allow-paths` for fixtures), conventional PR title, actionlint + zizmor. Every repo calls it from its own `checks.yml`, pinned by SHA |
 | `full-build.yml` (reusable) | macOS compile-only job, only on PRs with the `full-build` label. Game repos need `MACKY_BOT_APP_ID` / `MACKY_BOT_PRIVATE_KEY` to check out macky-core; without them it says so and skips |
 | `ci.yml` | macky-core: `checks.yml` + locale parity (`tools/ci/check_locale.py`) + seed tools built on Linux (`tools/ci/build_seed_tools.sh`) with the importer and repo-kit tests + cache-worker tests + osv-scanner |
-| `pr-labeler.yml` | area labels from changed paths (`.github/labeler.yml`), `pull_request_target`, no PR code checked out |
+| `pr-labeler.yml` | area labels from changed paths (`.github/labeler.yml`), `pull_request`, no PR code checked out |
 | `cache-import.yml` | global daily shared-cache import (see `infra/cache-worker/README.md`) |
 | `daily-health.yml` | read-only look at the 18 repos (kit present, main green, stuck import PRs, old PRs); keeps one issue "Daily health check" open while something is wrong |
 | `weekly-security.yml` | gitleaks over the whole history and osv-scanner over the lockfiles of the 18 repos; keeps one issue "Weekly security review" |
