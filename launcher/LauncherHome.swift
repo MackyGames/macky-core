@@ -63,8 +63,11 @@ struct LauncherHome: View {
             status(t("gone_title"), t("gone_text"), .missing, "folder.badge.questionmark",
                    [PanelAction(t("pick_folder")) { model.locate() }, PanelAction(t("install_again")) { model.reinstall() }])
         case .crashed:
-            status(t("crashed_title"), t("crashed_text"), .missing, "exclamationmark.triangle.fill",
-                   model.keepsLog ? [PanelAction(t("make_report")) { model.section = .settings; model.makeReport() }] : [])
+            // The way to the option, never a window that asks (ux/dark-patterns#nagging). "…": it does not send anything yet.
+            let reports = game.settings.contains(.reports)
+            status(t("crashed_title"), t(reports && model.sendsReports ? "crashed_reported" : "crashed_text"), .missing, "exclamationmark.triangle.fill",
+                   (reports && !model.sendsReports ? [PanelAction(t("reports_row") + "…") { model.section = .settings }] : [])
+                   + (model.keepsLog ? [PanelAction(t("make_report")) { model.section = .settings; model.makeReport() }] : []))
         case _ where !model.run.isReady && model.stage != .playing:
             PanelPage(skin: skin, title: t("step_prepare"), subtitle: t("needed")) {
                 update
@@ -216,6 +219,15 @@ struct LauncherHome: View {
                     }
                 }
                 ReportRow(model: model, skin: skin)
+                if game.settings.contains(.reports) {
+                    PanelDivider(skin: skin)
+                    PanelRow(skin: skin, title: t("reports_row"), detail: t("reports_detail")) {
+                        HStack(spacing: 10) {
+                            if !model.lastReport.isEmpty { Button(t("reports_last")) { model.openFolder(model.lastReport) } }
+                            Toggle(t("reports_row"), isOn: Binding(get: { model.sendsReports }, set: { model.setReports($0) })).labelsHidden()
+                        }
+                    }
+                }
             }
             HStack(spacing: 9) {
                 Text(t("in_game")).font(skin.text(12))

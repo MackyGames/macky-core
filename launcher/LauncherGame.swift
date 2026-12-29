@@ -23,7 +23,7 @@ enum GameSource: String, CaseIterable {
 }
 
 /// A setting that not every game reads. Language, failure log and legal notice are in all of them.
-enum GameSetting { case fullscreen, surround, share }
+enum GameSetting { case fullscreen, surround, share, reports }
 
 /// An expansion or another product inside the copy. `group`: the text of its heading.
 struct GamePack: Identifiable {
