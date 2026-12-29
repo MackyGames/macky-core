@@ -67,6 +67,8 @@ struct HelperProgress {
     private(set) var share = false
     private(set) var shareAsked = true
     private(set) var keepsLog = true
+    private(set) var sendsReports = false      // failures go to us on their own, only with the player's yes
+    private(set) var lastReport = ""           // file with what was sent last
     private(set) var root = ""
     private(set) var state = ""
     private var setupDone = false
@@ -165,12 +167,14 @@ struct HelperProgress {
         fullscreen = line.flag("fullscreen"); surround = line.flag("surround"); share = line.flag("share"); shareAsked = line.flag("share_asked")
         keepsLog = line.flag("log"); root = line.text("root"); state = line.text("state_dir"); setupDone = line.flag("setup")
         language = line.text("language"); languageChoice = line.text("language_choice")
+        sendsReports = line.flag("reports"); lastReport = line.text("last_report")
     }
     private func set(_ key: String, _ value: String) async { await ask(["set", key, value], read) }
 
     func setFullscreen(_ on: Bool) { fullscreen = on; Task { await set("fullscreen", on ? "1" : "0") } }
     func setSurround(_ on: Bool) { surround = on; Task { await set("surround", on ? "1" : "0") } }
     func setShare(_ on: Bool) { share = on; shareAsked = true; Task { await set("share", on ? "1" : "0") }; if step == .share { step = .done } }
+    func setReports(_ on: Bool) { sendsReports = on; Task { await set("reports", on ? "1" : "0") } }
     func setLog(_ on: Bool) { keepsLog = on; if !on { report = nil }; Task { await set("log", on ? "1" : "0") } }
     func setLanguage(_ code: String) {
         languageChoice = code
@@ -223,6 +227,7 @@ struct HelperProgress {
         await refresh()
         if !root.isEmpty || setupDone { await run.look() }
         Task { await update.look() }
+        sendReports()
         if setupDone {
             page = .launcher                      // also when its disk or its folder is not there
         } else if let ours, ours.playable {
@@ -480,7 +485,10 @@ struct HelperProgress {
     /// The preparation ended, stopped or began another part.
     private func prepared(_ run: PrepareRun) {
         AccessibilityNotification.Announcement(run.failure(text) ?? run.explanation(text)).post()
-        if case .failed = run.phase { failures += 1; section = .home }
+        if case .failed(let code, let detail) = run.phase {
+            failures += 1; section = .home
+            if !Self.playersTurn.contains(code) { tellFailure(["step", run.current.isEmpty ? "prepare" : run.current, code, "", detail]) }
+        }
         guard run.isReady else { return }
         failures = 0
         NSApp.requestUserAttention(.informationalRequest)
@@ -518,7 +526,7 @@ struct HelperProgress {
         now.standardOutput = output; now.standardError = output
         now.environment = ProcessInfo.processInfo.environment.merging(window?.environment ?? [:]) { $1 }
         now.terminationHandler = { _ in Task { @MainActor [self] in await self.ended() } }
-        do { try now.run() } catch { stage = .crashed; return }
+        do { try now.run() } catch { stage = .crashed; tellFailure(["crash", "play", "cannot_start"]); return }
         process = now
         stage = .playing
         window?.follow(now)  // the helper becomes the game, so it keeps this process
@@ -526,9 +534,10 @@ struct HelperProgress {
     }
     private func ended() async {
         // 75, 76: the helper did not start the game (macky/launcher_helper.hpp, PlayRefused). After that, it is the game's own end.
-        let status = process.map { $0.terminationReason == .uncaughtSignal ? -1 : $0.terminationStatus } ?? 0
+        let signal = process?.terminationReason == .uncaughtSignal, status = process?.terminationStatus ?? 0
         process = nil
-        stage = [0, 75, 76].contains(status) ? .ready : .crashed
+        stage = !signal && [0, 75, 76].contains(status) ? .ready : .crashed
+        if stage == .crashed { tellFailure(["crash", "play", "\(signal ? "signal" : "exit")_\(status)", keepsLog ? game.log.path : ""]) }
         window?.stop()
         NSApp.setActivationPolicy(.regular)
         NSApp.windows.first { $0.contentView is NSHostingView<GameRoot> }?.makeKeyAndOrderFront(nil)
@@ -577,6 +586,19 @@ struct HelperProgress {
     func reinstall() { Task { await set("setup", "0"); await set("root", ""); ours = nil; original = nil; page = .wizard; search() } }
 
     // MARK: Report
+
+    /// What the player has to solve, not us: nothing failed.
+    static let playersTurn: Set<String> = ["tools_missing", "store_closed", "no_space"]
+    /// Only with "Send failure reports" on, and the helper checks it again (macky/reports.hpp).
+    private func tellFailure(_ what: [String]) {
+        guard game.settings.contains(.reports), sendsReports else { return }
+        Task { await ask(["failure"] + what) { if $0.text("result") == "reports" { lastReport = $0.text("last_report") } } }
+    }
+    /// What could not be sent the last time.
+    private func sendReports() {
+        guard game.settings.contains(.reports), sendsReports else { return }
+        Task { await ask(["send_reports"]) { if $0.text("result") == "reports" { lastReport = $0.text("last_report") } } }
+    }
 
     func makeReport() {
         Task {

@@ -67,3 +67,7 @@ What to watch closely: technical terms left in English on purpose (shaders, pipe
 ## New keys: the expansions at home (2026-12-28)
 
 4 `macky.launcher.*` texts (`packs_owned`, `pack_on`, `pack_off`, `packs_ask_store`), in the 27 languages, translated by Claude from English, **all to review**. Check: that `pack_on` and `pack_off` agree with the word for "expansion" and fit under a tablet 180 pt wide, and that `packs_owned` reads well with any two numbers (`pl`, `ru`, `cs`).
+
+## New keys: failure reports (2026-12-28)
+
+`macky.launcher.reports_row`, `reports_detail`, `reports_last` and `crashed_reported`, in the 27 languages, and `log_detail` without its second sentence ("Nothing is sent by itself"), which is no longer always true. Written by Claude, **all to review**. The Spanish text was approved by Esteban.

@@ -142,7 +142,7 @@ int Report(steps::Writer& out, const diag::Options& o, const std::string& zip) {
     fs::create_directories(dir, ec);
     std::ifstream in(o.log_path, std::ios::binary);
     const char* user = std::getenv("USER");
-    std::ofstream(dir / "log.txt") << diag::SanitizeLog(std::string((std::istreambuf_iterator<char>(in)), {}), game::HomeDir(), user ? user : "", o.log_max_lines);
+    std::ofstream(dir / "log.txt") << diag::SanitizeLog(std::string((std::istreambuf_iterator<char>(in)), {}), game::HomeDir(), user ? user : "", o.log_max_lines, diag::PrivateNames());
     std::ofstream info(dir / "info.txt");
     info << "app=" << o.app_name << "\ngpu=" << diag::DefaultGpuName() << "\n";
     for (const auto& [k, v] : o.extra_info) info << k << "=" << v << "\n";

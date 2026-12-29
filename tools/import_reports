@@ -1,0 +1,184 @@
+#!/usr/bin/env -S python3 -I
+"""import_reports: failure reports of the players who chose to help -> one issue per failure in the game's repo.
+
+    tools/import_reports --game sims2-mac                 what it would do (dry run)
+    tools/import_reports --game sims2-mac --apply         opens or updates the issues, deletes what expired
+    tools/import_reports --game sims2-mac --show <id>     the reports of one failure with their logs, on this screen only
+
+The Worker (infra/cache-worker/src/reports.ts) keeps them in reports/<game>/<day>/ for 30 days. Two reports are the
+same failure when the app version, what failed, its code and the address are the same. An issue only has counts, Mac
+models and versions: the logs and the random ids never leave the bucket. Everything is counted again from the bucket
+every day, so nothing has to be remembered between runs. A closed issue stays closed. Guide: docs/reports.md.
+
+Bucket source, as in import_friend_data: --r2-dir FOLDER (a local copy) or R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and
+R2_SECRET_ACCESS_KEY in the environment. Issues go through `gh`. Standard library only.
+"""
+import argparse
+import collections
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+KEEP_DAYS = 30
+LABEL = "player-report"
+KEY_RE = re.compile(r"^reports/([a-z0-9][a-z0-9._-]{0,63})/(\d{4}-\d\d-\d\d)/([0-9a-f]{32})-[0-9a-f]{16}\.json\.gz$")
+MARK_RE = re.compile(r"<!-- macky-report:([0-9a-f]{12}) first=(\d{4}-\d\d-\d\d) -->")
+# The same fields as REPORT_FIELDS in reports.ts, checked again: this text goes into an issue.
+FIELDS = {
+    "exe_sha256": r"([0-9a-f]{64})?", "app_version": r"[A-Za-z0-9._+-]{1,32}", "core_version": r"[A-Za-z0-9._+-]{1,40}",
+    "report_id": r"[0-9a-f]{32}", "mac_model": r"[A-Za-z0-9,]{1,32}", "chip": r"[A-Za-z0-9 ]{1,40}", "macos": r"[A-Za-z0-9.]{1,16}",
+    "kind": r"crash|step", "where": r"[A-Za-z0-9_-]{1,40}", "code": r"[A-Za-z0-9_-]{1,40}", "at": r"[0-9a-f]{0,16}",
+}
+
+
+def shared():
+    """import_friend_data has no .py: it is a command."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "import_friend_data")
+    loader = importlib.machinery.SourceFileLoader("import_friend_data", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("import_friend_data", loader))
+    loader.exec_module(module)
+    return module
+
+
+def parse(data, key, game, gunzip):
+    """The report in one object of the bucket, or None if it is not one."""
+    m = KEY_RE.match(key)
+    try:
+        r = json.loads(gunzip(data, 1 << 20) if data[:2] == b"\x1f\x8b" else data)
+    except Exception:  # damaged: whatever the reason, it is not a report
+        return None
+    if not m or m.group(1) != game or not isinstance(r, dict) or r.get("game_id") != game or not isinstance(r.get("log"), str):
+        return None
+    if not all(isinstance(r.get(k), str) and re.fullmatch(p, r[k]) for k, p in FIELDS.items()) or type(r.get("memory_gb")) is not int:
+        return None
+    r["day"] = m.group(2)
+    return r
+
+
+def signature(game, r):
+    return hashlib.sha256("|".join([game, r["app_version"], r["kind"], r["where"], r["code"], r["at"]]).encode()).hexdigest()[:12]
+
+
+def title(r):
+    what = "the game ended: " + r["code"] if r["kind"] == "crash" else "the step %s failed: %s" % (r["where"], r["code"])
+    return "Player report: %s%s (%s)" % (what, " at 0x" + r["at"] if r["at"] else "", r["app_version"])
+
+
+def body(game, sig, reports, first):
+    def macs(field):
+        """How many Macs, not how many reports: one that fails ten times counts once."""
+        seen = collections.defaultdict(set)
+        for r in reports:
+            seen[field(r)].add(r["report_id"])
+        return ", ".join("%s (%d)" % (k, len(v)) for k, v in sorted(seen.items(), key=lambda e: (-len(e[1]), e[0])))
+    rows = [
+        ("Macs, last %d days" % KEEP_DAYS, str(len({r["report_id"] for r in reports}))),
+        ("Reports, last %d days" % KEEP_DAYS, str(len(reports))),
+        ("First seen", first), ("Last seen", max(r["day"] for r in reports)),
+        ("Models", macs(lambda r: "%s, %s, %d GB" % (r["mac_model"], r["chip"], r["memory_gb"]))),
+        ("macOS", macs(lambda r: r["macos"])), ("macky-core", macs(lambda r: r["core_version"])),
+        ("Executable", macs(lambda r: r["exe_sha256"][:12] or "not there yet")),
+    ]
+    return "<!-- macky-report:%s first=%s -->\n%s\n\n| | |\n|---|---|\n%s\n\nLogs, on your Mac: `macky-core/tools/import_reports --game %s --show %s`. " \
+           "The daily import keeps this text up to date; write in the comments.\n" % (
+               sig, first, "Sent by players who chose to help.", "\n".join("| %s | %s |" % r for r in rows), game, sig)
+
+
+class GitHub:
+    def __init__(self, repo):
+        self.repo = repo
+
+    def gh(self, *args, text=None):
+        r = subprocess.run(["gh"] + list(args) + ["-R", self.repo], input=text, capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise SystemExit("gh %s: %s" % (" ".join(args[:2]), r.stderr.strip()[:300]))
+        return r.stdout
+
+    def issues(self):
+        return json.loads(self.gh("issue", "list", "--state", "all", "--label", LABEL, "--limit", "1000", "--json", "number,body"))
+
+    def create(self, name, text):
+        self.gh("label", "create", LABEL, "--force", "--color", "B60205", "--description", "Failures sent by players who chose to help")
+        self.gh("issue", "create", "--title", name, "--label", LABEL, "--body-file", "-", text=text)
+
+    def update(self, number, text):
+        self.gh("issue", "edit", str(number), "--body-file", "-", text=text)
+
+
+def run(args, tools, github, today=None):
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    oldest = (today - datetime.timedelta(days=KEEP_DAYS)).isoformat()
+    lst, get, delete = tools.r2_backend(args, "reports/" + args.game)
+    failures, expired, damaged = collections.defaultdict(list), [], 0
+    for key in lst():
+        m = KEY_RE.match(key)
+        if m and m.group(2) < oldest:
+            expired.append(key)
+            continue
+        r = parse(get(key), key, args.game, tools.gunzip_limited)
+        if r is None:
+            damaged += 1
+        else:
+            failures[signature(args.game, r)].append(r)
+
+    if args.show:
+        if os.environ.get("GITHUB_ACTIONS"):
+            raise SystemExit("--show prints players' logs: never in a workflow")
+        for r in sorted(failures.get(args.show, []), key=lambda r: r["day"]):
+            print("== %s  %s  %s, %s, %d GB  macOS %s\n%s" % (r["day"], title(r), r["mac_model"], r["chip"], r["memory_gb"], r["macos"], r["log"]))
+        return 0 if args.show in failures else 1
+
+    known = {}
+    for i in github.issues() if github else []:
+        m = MARK_RE.search(i["body"] or "")
+        if m:
+            known.setdefault(m.group(1), (i["number"], m.group(2), i["body"]))
+    opened = updated = 0
+    for sig, reports in sorted(failures.items()):
+        number, first, old = known.get(sig, (None, "9999", ""))
+        text = body(args.game, sig, reports, min([first] + [r["day"] for r in reports]))
+        if number is None:
+            opened += 1
+        elif old.replace("\r\n", "\n").strip() != text.strip():
+            updated += 1
+        else:
+            continue
+        print("%s %s: %s" % ("open" if number is None else "update #%d" % number, sig, title(reports[0])))
+        if args.apply:
+            github.create(title(reports[0]), text) if number is None else github.update(number, text)
+        elif args.verbose:
+            print(text)
+    if args.apply:
+        for key in expired:
+            delete(key)
+    print("%s: %d reports, %d failures, %d issues to open, %d to update, %d expired, %d damaged%s" % (
+        args.game, sum(map(len, failures.values())), len(failures), opened, updated, len(expired), damaged, "" if args.apply else " (dry run)"))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--game", required=True)
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--show", metavar="ID")
+    p.add_argument("--verbose", action="store_true", help="dry run: also print the text of each issue")
+    p.add_argument("--no-github", action="store_true", help="dry run without looking at the issues that exist")
+    p.add_argument("--owner", default="MackyGames")
+    p.add_argument("--bucket", default="macky-cache")
+    p.add_argument("--r2-dir")
+    args = p.parse_args(argv)
+    args.keys = None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", args.game) or (args.apply and args.no_github):
+        p.error("bad --game, or --apply with --no-github")
+    return run(args, shared(), None if args.no_github or args.show else GitHub("%s/%s" % (args.owner, args.game)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

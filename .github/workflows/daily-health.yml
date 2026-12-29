@@ -56,7 +56,7 @@ jobs:
             n="$(gh pr list -R "MackyGames/$r" --state open --json updatedAt --jq '[.[] | select((now - (.updatedAt | fromdateiso8601)) > 1209600)] | length' 2>/dev/null || echo 0)"
             [ "$n" = 0 ] || problem "$r: $n open PRs without activity for 14 days"
           done
-          for w in cache-import weekly-security; do
+          for w in cache-import report-import weekly-security; do
             c="$(gh run list -R MackyGames/macky-core --workflow "$w.yml" --limit 1 --json conclusion,url --jq '.[] | select(.conclusion == "failure") | .url' 2>/dev/null || true)"
             [ -z "$c" ] || problem "macky-core: last $w run failed: $c"
           done

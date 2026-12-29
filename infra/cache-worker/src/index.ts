@@ -3,6 +3,8 @@
 // strictly and stores it in R2. GET /v1/health. Neither the IP nor any personal data is stored.
 // The error texts of the responses are part of the API and stay as they are.
 import { Invalid, Upload, validateCoverage, validateShape } from "./validate";
+import { gzip, json, num, sha256Hex } from "./http";
+import { handleReport } from "./reports";
 
 export interface Env {
   BUCKET: R2Bucket;
@@ -12,19 +14,13 @@ export interface Env {
   MAX_UPLOAD_BYTES?: string;
   DAILY_UPLOADS_PER_INSTALL?: string;
   MAX_TOTAL_BYTES?: string;
+  MAX_REPORT_BYTES?: string;
+  DAILY_REPORTS_PER_INSTALL?: string;
+  MAX_REPORTS_TOTAL_BYTES?: string;
 }
 
 const CONTROL_KEY = "_control/total.json";
 const RECOUNT_AFTER_MS = 10 * 60 * 1000;
-
-function json(status: number, body: Record<string, unknown>, extra: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...extra } });
-}
-
-function num(v: string | undefined, def: number): number {
-  const n = v === undefined ? NaN : Number(v);
-  return Number.isFinite(n) && n > 0 ? n : def;
-}
 
 function allowedGames(env: Env): Record<string, string[]> {
   try {
@@ -33,17 +29,6 @@ function allowedGames(env: Env): Record<string, string[]> {
   } catch {
     return {};
   }
-}
-
-async function sha256Hex(data: Uint8Array | string): Promise<string> {
-  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
-  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function gzip(text: string): Promise<Uint8Array> {
-  const cs = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
-  return new Uint8Array(await new Response(cs).arrayBuffer());
 }
 
 // Stored bytes (without _control/): recounted with a list every 10 min, so what the importer
@@ -156,6 +141,10 @@ export default {
     if (url.pathname === "/v1/upload") {
       if (request.method !== "POST") return json(405, { error: "metodo no permitido" }, { allow: "POST" });
       return handleUpload(request, env);
+    }
+    if (url.pathname === "/v1/report") {
+      if (request.method !== "POST") return json(405, { error: "metodo no permitido" }, { allow: "POST" });
+      return handleReport(request, env, allowedGames(env));
     }
     if (url.pathname.startsWith("/v1/seed/")) {
       if (request.method !== "GET") return json(405, { error: "metodo no permitido" }, { allow: "GET" });

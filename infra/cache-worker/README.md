@@ -30,6 +30,7 @@ It is stored in R2 under the key `<game_id>/<exe_sha256>/<YYYY-MM-DD>/<install_i
 |---|---|
 | `GET /v1/health` | `{"ok":true}` |
 | `POST /v1/upload` | Strict JSON (`v`, `game_id`, `exe_sha256`, `app_version`, `install_id`, `pso[]`, `cov{image_size,addrs,edges}`); unknown fields → 400 |
+| `POST /v1/report` | A failure report, only from players who turned that on (another choice, another id): [docs/reports.md](../../docs/reports.md) |
 | `GET /v1/seed/<game_id>/<exe_sha256>/<file>` | serves `seeds/…` from R2: `version.json`, `version.json.sig`, `pso_manifest.tsv`, `pso_list_d3d12.tsv`, `exec.bin.gz`, `edges.txt.gz` |
 
 `/v1/upload` responses: 200 `ok` or `duplicate`; 400 invalid; 403 game or exe not on the list; 413 too large; 429 rate limit; 507 bucket full.
@@ -51,6 +52,12 @@ The importer already deletes what has been merged (`--delete-pending`). As a bac
 npx wrangler r2 bucket lifecycle add macky-cache caducar-sims2-mac sims2-mac/ --expire-days 30
 ```
 (one rule per game).
+
+Failure reports do need theirs, because 30 days is what the player is told:
+
+```bash
+npx wrangler r2 bucket lifecycle add macky-cache expire-reports reports/ --expire-days 30
+```
 
 ## Local development (does not touch the account)
 

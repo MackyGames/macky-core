@@ -45,6 +45,7 @@ echo '{"result":"ready"}'
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
         let text: LauncherText = { key, values in ([key] + values).joined(separator: " ") }
 
+        check(GameModel.playersTurn.contains("tools_missing") && !GameModel.playersTurn.contains("build_failed"), "what the player solves is not a failure to report")
         let run = PrepareRun(helper: helper)
         last = run
         var said: [String] = []

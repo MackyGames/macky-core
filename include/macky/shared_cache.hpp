@@ -103,6 +103,6 @@ bool Install(const Options& options);
 // The game ended on its own or the user quit normally: allow the exit upload. A crash never does.
 void MarkCleanExit();
 // The real HTTP sender (NSURLSession, short timeout).
-Sender HttpSender(const std::string& endpoint_url);
+Sender HttpSender(const std::string& endpoint_url, const std::string& path = "/v1/upload");
 
 }  // namespace macky::shared_cache

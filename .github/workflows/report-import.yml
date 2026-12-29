@@ -1,0 +1,82 @@
+# Failure reports of the players who chose to help (docs/reports.md): once a day, from the bucket to one issue per
+# failure in each game's repo. Apart from cache-import on purpose: a failure in one never stops the other.
+#
+# Issues have counts, Mac models and versions. The logs never leave the bucket, and nothing here prints them.
+# Secrets: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, MACKY_BOT_PRIVATE_KEY; variable MACKY_BOT_APP_ID.
+name: report-import
+
+on:
+  schedule:
+    - cron: "47 10 * * *"
+  workflow_dispatch:
+    inputs:
+      game:
+        description: Only this game (empty = every game in GAMES)
+        type: string
+        default: ""
+      dry_run:
+        description: Only say what it would do
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: report-import
+  cancel-in-progress: false
+
+jobs:
+  games:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        env:
+          ONLY: ${{ inputs.game }}
+        run: |
+          list="$(python3 -I infra/cache-worker/scripts/sync_games.py --matrix)"
+          if [ -n "$ONLY" ]; then
+            list="$(printf '%s' "$list" | ONLY="$ONLY" python3 -I -c 'import json,os,sys; g=json.load(sys.stdin); o=os.environ["ONLY"]; print(json.dumps([o] if o in g else []))')"
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  issues:
+    needs: games
+    if: needs.games.outputs.list != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.list) }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: ${{ matrix.game }}
+          permission-issues: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: One issue per failure
+        env:
+          GAME: ${{ matrix.game }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then tools/import_reports --game "$GAME"; else tools/import_reports --game "$GAME" --apply; fi

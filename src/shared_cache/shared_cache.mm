@@ -65,10 +65,10 @@ void ExitHook() {
 
 }  // namespace
 
-Sender HttpSender(const std::string& endpoint_url) {
+Sender HttpSender(const std::string& endpoint_url, const std::string& path) {
     std::string base = endpoint_url;
     while (!base.empty() && base.back() == '/') base.pop_back();
-    const std::string url = base + "/v1/upload";
+    const std::string url = base + path;
     // One session for the whole batch: keep-alive, so TLS is negotiated once (a send cost ~1.2 s with a new session each time).
     NSURLSession* session = EphemeralSession(30.0);
     return [url, session](const std::string& body, double timeout) {
