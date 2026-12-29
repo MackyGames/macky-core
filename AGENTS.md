@@ -29,6 +29,7 @@ C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static reco
 |---|---|
 | What is missing or what comes next | The [macky-core](https://github.com/orgs/MackyGames/projects/2) Project (repo `MackyGames/macky-core`): each task is a sub-issue of an epic; rules in *The board is GitHub Projects* of the root `AGENTS.md` |
 | Start the port of a new game (skeleton of `main()`, Sims 2 practices) | [docs/game-recipe.md](docs/game-recipe.md) |
+| Sign an app, make its `.dmg` and leave a draft Release | [docs/release.md](docs/release.md) |
 | The app of a game or the store updates itself | [docs/app-update.md](docs/app-update.md) |
 | The launcher of a game (all of it is in core; the game declares its options and its skin), the list of steps, helper lines | [docs/launcher.md](docs/launcher.md) |
 | Architecture, CPU translation and phases | [PLAN.md](PLAN.md) |

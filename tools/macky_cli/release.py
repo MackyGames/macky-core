@@ -1,0 +1,213 @@
+"""macky release: from a built .app to what a player downloads. Guide: docs/release.md.
+
+One order for every game: a copy of the app is signed inside out, notarized and stapled; from that same app come the .zip of the updater and the .dmg of a new player. Nothing is published here:
+--draft leaves a draft that only the maintainers see.
+"""
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from . import common, ds_store
+
+HELP = "Signs a built .app and makes its .dmg (new players) and its .zip (updates); --draft uploads them as a draft release."
+TITLE_BAR = 32  # Finder's bounds count it, the picture starts under it
+LOCAL_CODE = {"com.apple.security.cs.disable-library-validation": True}
+
+
+def configure(p):
+    p.add_argument("app", help="the built .app; it is copied, never changed")
+    p.add_argument("--out", required=True, metavar="FOLDER")
+    p.add_argument("--key", metavar="FILE", help="private key of the updates (macky_seed keygen); without it there is no .zip")
+    p.add_argument("--identity", default="-", help="'Developer ID Application: …'; by default ad hoc, only for tests")
+    p.add_argument("--notary", metavar="PROFILE", help="keychain profile saved with `notarytool store-credentials`")
+    p.add_argument("--seed-tool", default=os.path.join(common.repo_root(), "build", "macky_seed"), help="path of macky_seed (by default, build/macky_seed)")
+    p.add_argument("--draft", metavar="OWNER/REPO", help="upload it there as a draft (publishing it stays by hand)")
+
+
+
+def call(*command, text=True, **more):
+    r = subprocess.run([str(c) for c in command], capture_output=True, text=text, **more)
+    if r.returncode:
+        raise RuntimeError("%s failed: %s" % (Path(str(command[0])).name, ((r.stderr or r.stdout) if text else "").strip()[-600:]))
+    return r.stdout
+
+
+# ---- The app ----
+
+def is_code(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    with open(path, "rb") as f:
+        return f.read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+
+def is_program(path):
+    with open(path, "rb") as f:
+        head = f.read(16)
+    return head[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(head[12:16], "little") == 2
+
+
+def art(app, info, folder):
+    """The launcher draws the window of the .dmg with the game's skin. Returns where things go."""
+    place = json.loads(call(app / "Contents/MacOS" / info["CFBundleExecutable"], "--disk-image", folder).strip().splitlines()[-1])
+    call("tiffutil", "-cathidpicheck", folder / "background.png", folder / "background@2x.png", "-out", folder / "background.tiff")
+    return place
+
+
+def icon_of(app, info):
+    return app / "Contents/Resources" / (info.get("CFBundleIconFile", "AppIcon").removesuffix(".icns") + ".icns")
+
+
+def newest_system(app):
+    """The newest macOS that something inside asks for, and what asks for it."""
+    worst = ((0, 0), "")
+    for path in filter(is_code, app.rglob("*")):
+        for line in call("vtool", "-show-build", path).splitlines():
+            if line.split()[:1] == ["minos"]:
+                worst = max(worst, (tuple(int(n) for n in line.split()[1].split(".")[:2]), path.name))
+    return worst
+
+
+def check(app, info, args):
+    """What a player's copy cannot be missing. In a test it is only said; with --draft it stops."""
+    out = []
+    wanted = tuple(int(n) for n in info["LSMinimumSystemVersion"].split(".")[:2])
+    system, who = newest_system(app)
+    if system > wanted:
+        out.append("%s needs macOS %d.%d and the app says %d.%d" % (who, *system, *wanted))
+    if not icon_of(app, info).exists():
+        out.append("the app has no icon")
+    if not info.get("MackyUpdateKey"):
+        out.append("the app does not look for updates (resources/update.cfg has no key)")
+    elif args.key and call(args.seed_tool, "public-key", args.key).strip() != info["MackyUpdateKey"]:
+        out.append("--key is not the one of the app's MackyUpdateKey: no installed app would accept this update")
+    if args.draft and info.get("MackyUpdateURL") != "https://github.com/%s/releases/latest/download/" % args.draft:
+        out.append("the app looks for updates in another place: %s" % info.get("MackyUpdateURL"))
+    return out
+
+
+def sign(app, info, identity):
+    """Inside out, never --deep. Only the programs named in MackyLocalCode may load what is made on the player's Mac."""
+    local = set(info.get("MackyLocalCode", []))
+    time = ["--timestamp"] if identity != "-" else []
+    code = sorted(filter(is_code, app.rglob("*")), key=lambda p: (is_program(p), -len(p.parts)))
+    main = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    with tempfile.NamedTemporaryFile(suffix=".plist") as rights:
+        rights.write(plistlib.dumps(LOCAL_CODE))
+        rights.flush()
+        for path in [*(p for p in code if p != main), app]:
+            name = info["CFBundleExecutable"] if path == app else path.name
+            options = ["-o", "runtime"] if path == app or is_program(path) else []
+            if options and (name in local or identity == "-"):  # ad hoc has no team: not even its own libraries would load
+                options += ["--entitlements", rights.name]
+            call("codesign", "--force", "--sign", identity, *time, *options, *([] if path == app else ["-i", "%s.%s" % (info["CFBundleIdentifier"], path.stem)]), path)
+    call("codesign", "--verify", "--deep", "--strict", app)
+
+
+def notarize(path, profile):
+    """Sends it to Apple, waits, and staples the answer. What is sent is the .dmg, or the app inside a .zip."""
+    with tempfile.TemporaryDirectory() as tmp:
+        sent = path
+        if path.suffix == ".app":
+            sent = Path(tmp) / "app.zip"
+            call("ditto", "-c", "-k", "--keepParent", path, sent)
+        answer = json.loads(call("xcrun", "notarytool", "submit", sent, "-p", profile, "--wait", "--output-format", "json"))
+        if answer.get("status") != "Accepted":
+            log = call("xcrun", "notarytool", "log", answer["id"], "-p", profile)
+            raise RuntimeError("Apple did not accept %s:\n%s" % (path.name, log))
+    call("xcrun", "stapler", "staple", path)
+
+
+# ---- The disk image ----
+
+def make_dmg(app, info, place, picture_file, out):
+    name = info["CFBundleName"]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        size = sum(f.stat().st_size for f in app.rglob("*") if f.is_file() and not f.is_symlink())
+        call("hdiutil", "create", "-size", "%dm" % (size * 1.1 / 1048576 + 24), "-fs", "HFS+", "-volname", name, tmp / "work.dmg")
+        volume = tmp / "volume"
+        volume.mkdir()
+        call("hdiutil", "attach", tmp / "work.dmg", "-nobrowse", "-noautoopen", "-mountpoint", volume)
+        try:
+            call("ditto", app, volume / app.name)
+            (volume / "Applications").symlink_to("/Applications")
+            (volume / ".background").mkdir()
+            picture = volume / ".background/background.tiff"
+            shutil.copyfile(picture_file, picture)
+            icon = icon_of(app, info)
+            if icon.exists():
+                shutil.copyfile(icon, volume / ".VolumeIcon.icns")
+                call("xattr", "-wx", "com.apple.FinderInfo", "00" * 8 + "0400" + "00" * 22, volume)
+            root, folder, file = volume.stat(), picture.parent.stat(), picture.stat()
+            link = ds_store.alias(name, ".background", picture.name, int(root.st_birthtime), folder.st_ino, file.st_ino, int(file.st_birthtime))
+            w, h = place["size"]
+            (volume / ".DS_Store").write_bytes(ds_store.build(ds_store.records(
+                (240, 160, w, h + TITLE_BAR), place["icon"], place["text"], link, {app.name: place["app"], "Applications": place["applications"]})))
+            shutil.rmtree(volume / ".fseventsd", ignore_errors=True)
+        finally:
+            call("hdiutil", "detach", volume)
+        out.unlink(missing_ok=True)
+        call("hdiutil", "convert", tmp / "work.dmg", "-format", "UDZO", "-imagekey", "zlib-level=9", "-o", out)
+
+
+# ---- All of it ----
+
+def release(args, say):
+    if args.draft and not (args.key and args.notary):
+        raise RuntimeError("--draft needs --key and --notary: what a player downloads is always notarized and can update itself")
+    if args.notary and args.identity == "-":
+        raise RuntimeError("--notary needs --identity: Apple does not take an app without a developer")
+    source, out = Path(common.expand(args.app)), Path(common.expand(args.out))
+    if not (source / "Contents/Info.plist").is_file():
+        raise RuntimeError("%s is not an app" % source)
+    out.mkdir(parents=True, exist_ok=True)
+    made = []
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / source.name
+        call("ditto", source, app)
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        problems = check(app, info, args)
+        if problems and args.draft:
+            raise RuntimeError("; ".join(problems))
+        for problem in problems:
+            say("warning: " + problem)
+        place = art(app, info, Path(tmp) / "art")
+        sign(app, info, args.identity)
+        say("signed: %s %s (%s)" % (info["CFBundleName"], info["CFBundleShortVersionString"], info["CFBundleVersion"]))
+        if args.notary:
+            notarize(app, args.notary)
+            say("notarized: the app")
+        if args.key:
+            call(args.seed_tool, "app", app, "--out", out, "--key", args.key)
+            made += [out / n for n in ("update.json", "update.json.sig", json.loads((out / "update.json").read_text())["zip"])]
+        dmg = out / (source.stem.replace(" ", "-") + ".dmg")
+        make_dmg(app, info, place, Path(tmp) / "art/background.tiff", dmg)
+        if args.identity != "-":
+            call("codesign", "--force", "--sign", args.identity, "--timestamp", "-i", info["CFBundleIdentifier"] + ".dmg", dmg)
+        if args.notary:
+            notarize(dmg, args.notary)
+            call("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", dmg)
+            say("notarized: the .dmg")
+        made.append(dmg)
+    for f in made:
+        say("%s  %.1f MB  sha256 %s" % (f.name, f.stat().st_size / 1e6, hashlib.sha256(f.read_bytes()).hexdigest()))
+    if args.draft:
+        tag = "v" + info["CFBundleShortVersionString"]
+        say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--generate-notes", *made).strip())
+    return made
+
+
+def run(args):
+    try:
+        release(args, lambda line: print(line, flush=True))
+    except (RuntimeError, OSError, ValueError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
+    return 0
