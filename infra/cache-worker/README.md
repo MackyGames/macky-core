@@ -2,7 +2,7 @@
 
 MackyGames' **single, multi-game** Cloudflare Worker: it receives the **opt-in** **shared cache** (the pipelines your Mac already compiled and the coverage of the code that runs natively), stores it in R2 and serves the signed seed back. It serves every game in the org: the only things that change per game are the allow list (`GAMES` in `wrangler.toml`) and the data in its repo.
 
-**Status: nothing deployed.** Neither the bucket nor the Worker exists in the account. Everything here runs locally (miniflare) until the commands in [Deploy](#deploy) are authorized.
+**Status: deployed** at `https://macky-cache.mackygames.workers.dev` (`/v1/health` answered on 2026-12-28). A change here, a new game in `GAMES` included, reaches players only after another `wrangler deploy`, which Esteban authorizes; until then everything runs locally (miniflare). **Deploy before the app that needs it goes out:** an upload the Worker rejects with 400 or 403 is not sent again.
 
 ## What is sent (and what is not)
 
@@ -13,6 +13,7 @@ When **the game closes normally**, and only if the person chose "Share" once (na
 | `game_id`, `exe_sha256`, app version | `sims2-mac`, hash of the `.exe` |
 | `install_id`: 32 random hex digits, created on the Mac, unrelated to any person or machine | `cbf47a13…` |
 | **New** `P2` pipeline lines: hashes of the D3D9 bytecode and fixed state (blend, formats) | `P2\tfc97a041…` |
+| **New** `D1` pipeline lines, the same for a Direct3D 12 game (Age of Mythology: Retold): hashes of the DXIL and of the root signature, and fixed state. What the app already carries (`known_pso_list`) is not sent | `D1\tg\t2c772227…` |
 | **New** coverage: offsets of executed instructions and `call/br/ret from to` edges, compressed | varint + gzip + base64 |
 
 **Not sent:** game files or bytes, paths, user name, logs, Mac model, GPU, macOS version, IP (the Worker uses it for an instant in memory for rate limiting and does not store it), or anything that identifies the person. Each upload weighs at most 256 KB. Lines and coverage already sent are not repeated (the app keeps count in `~/Library/Application Support/MackyGames/<Game>/cache_compartida/`).
@@ -30,14 +31,14 @@ It is stored in R2 under the key `<game_id>/<exe_sha256>/<YYYY-MM-DD>/<install_i
 | `GET /v1/health` | `{"ok":true}` |
 | `POST /v1/upload` | Strict JSON (`v`, `game_id`, `exe_sha256`, `app_version`, `install_id`, `pso[]`, `cov{image_size,addrs,edges}`); unknown fields → 400 |
 | `POST /v1/report` | A failure report, only from players who turned that on (another choice, another id): [docs/reports.md](../../docs/reports.md) |
-| `GET /v1/seed/<game_id>/<exe_sha256>/<file>` | serves `seeds/…` from R2: `version.json`, `version.json.sig`, `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz` |
+| `GET /v1/seed/<game_id>/<exe_sha256>/<file>` | serves `seeds/…` from R2: `version.json`, `version.json.sig`, `pso_manifest.tsv`, `pso_list_d3d12.tsv`, `exec.bin.gz`, `edges.txt.gz` |
 
 `/v1/upload` responses: 200 `ok` or `duplicate`; 400 invalid; 403 game or exe not on the list; 413 too large; 429 rate limit; 507 bucket full.
 
 ### Limits and validation
 
-- Size: 256 KB per upload (`MAX_UPLOAD_BYTES`); ≤ 800 P2 lines (≤ 600 bytes each), ≤ 100,000 addresses and ≤ 20,000 edges; decompression limited to 1 MB per stream (gzip bomb protection).
-- Each `P2` line: same validation as `macky::ParsePipelineKey` (version, 20 fields, ranges, 32-bit FNV-1a). Addresses must be increasing and fall within `image_size`; each edge must match `^(br|call|icall|ijmp|ret) hex hex$`.
+- Size: 256 KB per upload (`MAX_UPLOAD_BYTES`); ≤ 800 pipeline lines (`P2` ≤ 600 bytes each, `D1` ≤ 2,400), ≤ 100,000 addresses and ≤ 20,000 edges; decompression limited to 1 MB per stream (gzip bomb protection).
+- Each `P2` line: same validation as `macky::ParsePipelineKey` (version, 20 fields, ranges, 32-bit FNV-1a). Each `D1` line: same validation as `macky::d3d12::ParseShareablePsoLine` (exact text of a normalized key, every enum, flag and count in range, 64-bit FNV-1a); change both together. Addresses must be increasing and fall within `image_size`; each edge must match `^(br|call|icall|ijmp|ret) hex hex$`.
 - `game_id` → list of valid `exe_sha256` values in `GAMES`. `scripts/sync_games.py` regenerates it from each game repo's `data/exe_sha256.txt` (game_id = name of the repo folder).
 - Rate: **Rate Limiting binding** (`RL_IP` 30/min, `RL_INSTALL` 6/min). It was chosen because it is available on every plan and requires creating nothing (free KV only has 1000 writes a day and is eventually consistent). It counts per location, so it stops bursts but is not exact; the exact cap is `DAILY_UPLOADS_PER_INSTALL` (20 a day per `install_id`, counted with R2's `list`). The IP is only passed to the binding.
 - Dedupe: same install and same content on the same day → same key → `duplicate`.
@@ -72,7 +73,7 @@ Versions pinned in `package.json` (`package-lock.json` included). There are no s
 
 ## Deploy
 
-None of this has been run. Each command needs explicit permission from the account owner (with `npx wrangler login` already done):
+The bucket and the Worker exist already: an update is steps 0, 2 and 3. Each command needs explicit permission from the account owner (with `npx wrangler login` already done):
 
 ```bash
 cd macky-core/infra/cache-worker
@@ -102,7 +103,7 @@ security add-generic-password -s macky-r2-secret-access-key -a "$USER" -w '<secr
 ```bash
 # Preview (writes nothing); with R2_* in the environment or in the keychain
 macky-core/tools/import_friend_data --from-r2 --game sims2-mac
-# Apply to the game's repo (data/pso_manifest.tsv and data/coverage/<sha256>/)
+# Apply to the game's repo (data/pso_manifest.tsv, data/pso_list_d3d12.tsv and data/coverage/<sha256>/)
 macky-core/tools/import_friend_data --from-r2 --game sims2-mac --apply
 # Delete from the bucket what has already been merged (frees the cap)
 macky-core/tools/import_friend_data --from-r2 --game sims2-mac --delete-pending
@@ -140,7 +141,7 @@ Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET
 
 ## Signed seeds
 
-Format per game and exe (the same from every source): `version.json` (`format`, `game_id`, `exe_sha256`, monotonic `version`, `date`, `files{name: sha256}`), `version.json.sig` (Ed25519 over the exact bytes of `version.json`), `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz`. The app (module `macky/seed_update.hpp`) downloads them at startup, in the background and with a short timeout, and applies them only if the signature verifies, the game and the exe match, the version is higher than the local one (a lower one is rejected as a rollback) and every sha256 matches; it idempotently merges the P2 lines into `pso_user.tsv` and the coverage into the local map, and leaves `recompilar.flag` if there was new coverage (`on_seed` hook: the `.dylib` is recompiled to a new file and activated on the next launch, never hot). Without a network or on error it carries on with what it has.
+Format per game and exe (the same from every source): `version.json` (`format`, `game_id`, `exe_sha256`, monotonic `version`, `date`, `files{name: sha256}`), `version.json.sig` (Ed25519 over the exact bytes of `version.json`), `pso_manifest.tsv` (Direct3D 9), `pso_list_d3d12.tsv` (Direct3D 12), `exec.bin.gz`, `edges.txt.gz`; a package has only the files its game needs. The app (module `macky/seed_update.hpp`) downloads them at startup, in the background and with a short timeout, and applies them only if the signature verifies, the game and the exe match, the version is higher than the local one (a lower one is rejected as a rollback) and every sha256 matches; it idempotently merges the pipeline lines into `pso_user.tsv` or `pso_user_d3d12.tsv` and the coverage into the local map, and leaves `recompilar.flag` if there was new coverage (`on_seed` hook: the `.dylib` is recompiled to a new file and activated on the next launch, never hot). Without a network or on error it carries on with what it has.
 
 Sources (one base URL per game; changing source = changing the URL, same format and signature):
 

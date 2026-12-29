@@ -1,5 +1,5 @@
 // MackyGames' multi-game shared-cache Worker (opt-in).
-// POST /v1/upload takes a small delta (new P2 pipelines and new coverage), validates it
+// POST /v1/upload takes a small delta (new P2 or D1 pipelines and new coverage), validates it
 // strictly and stores it in R2. GET /v1/health. Neither the IP nor any personal data is stored.
 // The error texts of the responses are part of the API and stay as they are.
 import { Invalid, Upload, validateCoverage, validateShape } from "./validate";
@@ -114,7 +114,7 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
   return json(200, { status: "ok" });
 }
 
-const SEED_FILES = new Set(["version.json", "version.json.sig", "pso_manifest.tsv", "exec.bin.gz", "edges.txt.gz"]);
+const SEED_FILES = new Set(["version.json", "version.json.sig", "pso_manifest.tsv", "pso_list_d3d12.tsv", "exec.bin.gz", "edges.txt.gz"]);
 
 // GET /v1/seed/<game_id>/<exe_sha256>/<file>: serves the signed seed package the daily task published
 // under seeds/ in R2. Public, read only, no data about the caller is kept.

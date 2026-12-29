@@ -3,6 +3,7 @@
 #include "macky/window_layer.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/close_flow.hpp"
+#include "macky/shared_cache.hpp"
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_files.hpp"
@@ -5970,6 +5971,15 @@ void TestAomRetoldPrologue() {
         services.app_name = "Age of Mythology: Retold";
         services.exe_path = path;
         if (const char* sc = std::getenv("MACKY_X64_SHADER_CACHE")) services.shader_cache_dir = sc;
+        // The launcher says where the player's answer is, the Worker and the list the app carries. The launcher asks, not the game.
+        if (const char* state = std::getenv("MACKY_X64_AOM_STATE"); state && *state) {
+            const auto env = [](const char* name) { const char* v = std::getenv(name); return std::string(v ? v : ""); };
+            services.state_dir = state;
+            services.ask_consent = false;
+            services.cache_url = env("MACKY_X64_CACHE_URL");
+            services.seed_public_key_hex = env("MACKY_X64_SEED_KEY");
+            services.known_pso_list = env("MACKY_X64_PSO_LIST");
+        }
         macky::game::InstallX64Services(services, ex, &guest_started);
         macky::boot_screen::ApplyBundleDockIcon();
         auto to_host = [&](int cx, int cy, uint32_t* id, float* wx, float* wy) {
@@ -6222,6 +6232,10 @@ void TestAomRetoldPrologue() {
         close_flow.CloseDialog();
         sdl_host.Drain();
         guest_thread.join();
+        // The player closed it or the game ended by itself: what it learned may be sent (with a yes). A game that stops with an
+        // error while it is played sends nothing.
+        if (close_flow.UserQuit() || r.reason == X64StopReason::HostStop || (r.reason == X64StopReason::ExitRequested && r.exit_code == 0))
+            macky::shared_cache::MarkCleanExit();
         loading.overlay.reset();
         if (loading.window) SDL_DestroyWindow(loading.window);
         guest_started.store(false);

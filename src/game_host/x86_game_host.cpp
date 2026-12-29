@@ -77,6 +77,25 @@ std::string X86RunSummary(const X86HybridExecutor& ex, const HybridRunResult& r,
     return os.str();
 }
 
+void InstallSharedCache(const ServicesOptions& o, const std::string& coverage_dir) {
+    shared_cache::Options t;
+    t.game_id = o.game_id;
+    t.app_name = o.app_name;
+    t.exe_path = o.exe_path;
+    t.state_dir = o.state_dir;
+    t.shader_cache_dir = o.shader_cache_dir;
+    t.coverage_dir = coverage_dir;
+    t.known_pso_list = o.known_pso_list;
+    t.endpoint_url = o.cache_url;
+    t.ask_consent = o.ask_consent;
+    t.seed_public_key_hex = o.seed_public_key_hex;
+    // {game_id} and {exe_sha256} are filled in by Install once the exe hash is known.
+    t.seed_base_url = !o.semilla_url.empty() ? o.semilla_url
+                      : o.cache_url.empty()  ? ""
+                                             : o.cache_url + "/v1/seed/{game_id}/{exe_sha256}/";
+    shared_cache::Install(t);
+}
+
 void InstallX86Services(const ServicesOptions& o, const std::atomic<X86HybridExecutor*>* active) {
     const char* cov_env = std::getenv("MACKY_COVERAGE");
     const std::string coverage = (cov_env && *cov_env) ? cov_env : o.coverage_dir;
@@ -109,23 +128,7 @@ void InstallX86Services(const ServicesOptions& o, const std::atomic<X86HybridExe
         dg.extra_info = {{"game", o.game_id}};
         diag::Install(dg);
     }
-    {
-        shared_cache::Options t;
-        t.game_id = o.game_id;
-        t.app_name = o.app_name;
-        t.exe_path = o.exe_path;
-        t.state_dir = o.state_dir;
-        t.shader_cache_dir = o.shader_cache_dir;
-        t.coverage_dir = coverage;
-        t.endpoint_url = o.cache_url;
-        t.ask_consent = o.ask_consent;
-        t.seed_public_key_hex = o.seed_public_key_hex;
-        // {game_id} and {exe_sha256} are filled in by Install once the exe hash is known.
-        t.seed_base_url = !o.semilla_url.empty() ? o.semilla_url
-                          : o.cache_url.empty()  ? ""
-                                                 : o.cache_url + "/v1/seed/{game_id}/{exe_sha256}/";
-        shared_cache::Install(t);
-    }
+    InstallSharedCache(o, coverage);
 }
 
 } // namespace macky::game
