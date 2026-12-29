@@ -108,7 +108,44 @@ static void TestD3D12Upload(const fs::path& root) {
     assert(RunUpload(o, sha, capture).chunks_built == 0 && sends == 1);
 }
 
+// The upload runs from an atexit hook registered at start. Whatever it uses must outlive every static made
+// after that: a seed applied while playing used the edge checker first, and closing the game crashed.
+fs::path g_exit_root;
+void UploadAtExit() {
+    Options o;
+    o.game_id = "juego-x";
+    o.state_dir = (g_exit_root / "state").string();
+    o.shader_cache_dir = (g_exit_root / "shaders").string();
+    o.coverage_dir = (g_exit_root / "cov").string();
+    o.endpoint_url = "https://t.example";
+    const RunStats st = RunUpload(o, std::string(64, 'e'), [](const std::string&, double) { return SendResult::Sent; });
+    std::error_code ec;
+    fs::remove_all(g_exit_root, ec);
+    if (st.edges != 1 || st.sent != 1) { std::cerr << "shared_cache: upload at exit sent " << st.edges << " edges\n"; std::_Exit(1); }
+}
+
+void PrepareUploadAtExit() {
+    g_exit_root = fs::temp_directory_path() / ("macky_shared_cache_exit_" + std::to_string(::getpid()));
+    std::atexit(UploadAtExit);
+    WriteConsent((g_exit_root / "state").string(), true);
+    std::string bits(64, '\0'), edges;
+    bits[0] = char(1);
+    for (int i = 1; i <= 2000; ++i) edges += "call 401000 " + std::to_string(i) + "\n";
+    Put(g_exit_root / "cov" / "exec.bin", bits);
+    Put(g_exit_root / "cov" / "edges.txt", edges);
+    Options o;
+    o.game_id = "juego-x";
+    o.state_dir = (g_exit_root / "state").string();
+    o.shader_cache_dir = (g_exit_root / "shaders").string();
+    o.coverage_dir = (g_exit_root / "cov").string();
+    o.endpoint_url = "https://t.example";
+    assert(RunUpload(o, std::string(64, 'e'), [](const std::string&, double) { return SendResult::Sent; }).edges == 2000);
+    // Lines that only look like edges stay out; one good one is left for the upload at exit.
+    Put(g_exit_root / "cov" / "edges.txt", edges + "jmp 1 2\nbr 1\nbr 1 2 3\nbr 123456789 1\nbr 1 G\nbr  1 2\nbr 1 2 \nret 5 6\n");
+}
+
 int main() {
+    PrepareUploadAtExit();
     TestShareableD3D12Lines();
     const fs::path root = fs::temp_directory_path() / ("macky_shared_cache_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
