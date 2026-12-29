@@ -56,9 +56,16 @@ BundleResult BuildBundle(const Options& options, const std::string& dir);
 BundleResult BuildZip(const Options& options, const std::string& zip_path);
 
 // Removes what identifies the person from log text: /Users/<name> -> ~, the home folder and the
-// user name, /Volumes/<name> -> /Volumes/<volume>, e-mail addresses, and the query of every address. Keeps the last `max_lines`.
+// user name, /Volumes/<name> -> /Volumes/<volume>, e-mail addresses, the query of every address, IP and MAC addresses,
+// Steam ids, this Mac's folder in /var/folders and each of `names` as a whole word. Keeps the last `max_lines`.
 std::string SanitizeLog(const std::string& text, const std::string& home_dir, const std::string& user_name,
-                        size_t max_lines);
+                        size_t max_lines, const std::vector<std::string>& names = {});
+// The person's full name, each of its words, and the names of this Mac, for `names`. Defined in diag_export.mm.
+std::vector<std::string> PrivateNames();
+
+struct MacInfo { std::string model, chip, macos; unsigned memory_gb = 0; };  // "Mac16,1", "Apple M4 Pro", "27.4", 24
+MacInfo ThisMac();
+std::string CoreVersion();  // the macky-core build id
 
 // Lowercase hex SHA-256 of a file ("" if it cannot be read).
 std::string Sha256File(const std::string& path);

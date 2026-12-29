@@ -37,6 +37,7 @@ C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static reco
 | Design of DirectX on Metal | [docs/directx-arquitectura.md](docs/directx-arquitectura.md) and [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md) |
 | Preparing a clone, analyzing an `.exe`, summarizing a log, reading a function or running tests with little output | [tools/README.md](tools/README.md): `tools/prepare.sh` and `tools/macky` |
 | Measuring performance | [docs/medicion.md](docs/medicion.md) |
+| Failure reports that players choose to send, and the issues they become | [docs/reports.md](docs/reports.md) |
 | A symptom that may already have shown up in another game | [docs/sintomas.md](docs/sintomas.md) |
 | Delegating to an expert | [agents/README.md](agents/README.md): 18 agents, one per folder (`agents/<name>/SKILL.md`). **Single source** for Claude Code (subagents, through `.claude/agents` → `agents/` and `~/.claude/agents/macky`) and Antigravity (skills, through `.agents/skills.json` and `~/.gemini/config/skills.json`) |
 | Code from a reference project (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp, MacBox, nativeps5, MetalHorizon, daisy, Longshot) | `referentes/<name>/`, read-only clones outside git. `tools/references.sh` clones or updates them (add a new repo to its list). Mechanisms are studied and cited; code from there is never compiled or copied |

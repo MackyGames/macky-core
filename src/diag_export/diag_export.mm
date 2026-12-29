@@ -8,6 +8,8 @@
 #include "macky/diag_export.hpp"
 #include "macky/locale.hpp"
 
+#include <unistd.h>
+
 #include <ctime>
 
 namespace macky::diag {
@@ -20,6 +22,23 @@ std::string DefaultGpuName() {
 std::string BundleVersion() {
     NSString* v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     return v ? std::string(v.UTF8String) : std::string();
+}
+
+std::vector<std::string> PrivateNames() {
+    std::vector<std::string> names;
+    const auto add = [&](NSString* s) { if (s.length >= 3) names.emplace_back(s.UTF8String); };
+    // The longest first, so a full name leaves one mark and not three.
+    NSString* full = NSFullUserName();
+    add(NSHost.currentHost.localizedName);
+    char host[256] = "";
+    if (::gethostname(host, sizeof host - 1) == 0) {
+        NSString* h = [NSString stringWithUTF8String:host];
+        add(h);
+        add([h componentsSeparatedByString:@"."].firstObject);
+    }
+    add(full);
+    for (NSString* word in [full componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) add(word);
+    return names;
 }
 
 }  // namespace macky::diag

@@ -221,6 +221,7 @@ add_library(macky_core STATIC
     src/install/copy_check.cpp
     src/install/launcher_helper.cpp
     src/install/app_update.mm
+    src/reports/reports.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -1499,6 +1500,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_launcher_helper PRIVATE macky_core)
     target_compile_options(test_launcher_helper PRIVATE -UNDEBUG)
     add_test(NAME launcher_helper COMMAND test_launcher_helper)
+    add_executable(test_reports tests/test_reports.cpp)
+    target_link_libraries(test_reports PRIVATE macky_core)
+    target_compile_options(test_reports PRIVATE -UNDEBUG)
+    add_test(NAME reports COMMAND test_reports)
     # The wizard's logic (launcher/LauncherPrepare.swift) against a pretend helper.
     find_program(MACKY_SWIFTC swiftc)
     if(MACKY_SWIFTC)
@@ -1538,7 +1543,7 @@ if(MACKY_BUILD_TESTS)
 
     # Python tests of the tools (registered only if the file exists).
     if(Python3_Interpreter_FOUND)
-        foreach(_py test_externas test_macky_cli test_ghidra_tools test_repo_kit)
+        foreach(_py test_import_reports test_externas test_macky_cli test_ghidra_tools test_repo_kit)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")
                 string(REPLACE "test_" "" _py_name ${_py})
                 add_test(NAME ${_py_name}
