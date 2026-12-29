@@ -149,7 +149,9 @@ jobs:
         run: |
           python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
           import glob, json
-          rs = [json.load(open(p)) for p in glob.glob("results/*/result.json")]
+          # download-artifact skips the per-artifact folder when only one matches (a single game).
+          rs = [json.load(open(p)) for p in glob.glob("results/**/result.json", recursive=True)]
+          assert rs, "no import result was downloaded"
           prs = [r["game"] for r in rs if r["changed"] and r["pr"]]
           print("prs=" + json.dumps(prs))
           print("coverage=" + ("true" if any(r["coverage"] for r in rs if r["changed"]) else "false"))
