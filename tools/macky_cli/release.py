@@ -81,6 +81,10 @@ def check(app, info, args):
     system, who = newest_system(app)
     if system > wanted:
         out.append("%s needs macOS %d.%d and the app says %d.%d" % (who, *system, *wanted))
+    for path in filter(is_code, app.rglob("*")):
+        away = [l.split()[0] for l in call("otool", "-L", path).splitlines()[1:] if l.strip().startswith(("/opt/", "/usr/local/", "/Users/"))]
+        if away and is_program(path):
+            out.append("%s opens libraries that only this Mac has: %s" % (path.name, ", ".join(away)))
     if not icon_of(app, info).exists():
         out.append("the app has no icon")
     if not info.get("MackyUpdateKey"):
