@@ -2,10 +2,12 @@
 #
 # For every game in GAMES (infra/cache-worker/wrangler.toml):
 #   import   (ubuntu)  objects from R2 -> data/ of the game -> PR chore/cache-import-<date> in the game repo
-#   certify  (macOS)   only when some coverage changed: builds macky_recomp and runs the x86 certifier
 #   merge    (ubuntu)  waits for the game PR's checks and merges it (Esteban's decision: the only
 #                      auto-merge in the org), saves the import state and clears the imported objects
 #   publish  (ubuntu)  signs the seed and publishes it as a release per exe, tag seed-<sha12>
+#
+# No macOS runner here (Esteban's decision): the x86 certifier does not read the imported data, it checks
+# the translator, and ctest runs it on Esteban's Mac before the translator changes.
 #
 # The app keeps downloading seeds from the Worker while the repos are private.
 # Secrets (macky-core only): R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, MACKY_SEED_KEY
@@ -139,7 +141,6 @@ jobs:
     permissions: {}
     outputs:
       prs: ${{ steps.c.outputs.prs }}
-      coverage: ${{ steps.c.outputs.coverage }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -154,39 +155,12 @@ jobs:
           assert rs, "no import result was downloaded"
           prs = [r["game"] for r in rs if r["changed"] and r["pr"]]
           print("prs=" + json.dumps(prs))
-          print("coverage=" + ("true" if any(r["coverage"] for r in rs if r["changed"]) else "false"))
           PY
           cat "$GITHUB_OUTPUT"
 
-  certify:
-    # Coverage changed: the translator is checked before the new coverage lands. Hosted runners have no
-    # game exe, so the module itself is built on each player's Mac (macky::prepare) from this coverage.
-    needs: collect
-    if: needs.collect.outputs.coverage == 'true'
-    runs-on: macos-26
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build macky_recomp and the certifier
-        run: |
-          command -v ninja >/dev/null || brew install ninja
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMACKY_BUILD_TOOLS=ON -DMACKY_BUILD_TESTS=ON
-          cmake --build build --target macky_recomp x86_certify -j "$(sysctl -n hw.ncpu)"
-      - name: Run the x86 certifier
-        run: |
-          set +e
-          build/x86_certify --known tools/x86_certify_known.txt
-          rc=$?
-          if [ "$rc" = 77 ]; then echo "::warning::no Rosetta on this runner: certifier skipped"; exit 0; fi
-          exit "$rc"
-
   merge:
-    needs: [collect, certify]
-    if: always() && needs.collect.result == 'success' && needs.collect.outputs.prs != '[]' && (needs.certify.result == 'success' || needs.certify.result == 'skipped')
+    needs: collect
+    if: always() && needs.collect.result == 'success' && needs.collect.outputs.prs != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
