@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace macky_lifted {
@@ -684,8 +685,11 @@ private:
         uint32_t record = 0;       // EXCEPTION_RECORD (guest VA)
         uint32_t context = 0;      // CONTEXT captured at the call: NtContinue restores it
         uint32_t dispatcher = 0;   // DispatcherContext dword
+        uint32_t sentinel = 0;     // ntdll-style guard EXCEPTION_REGISTRATION_RECORD on the stack
+        uint32_t nested_frame = 0; // NestedRegistration from ExceptionNestedException
         uint32_t target_frame = 0; // RtlUnwind's TargetFrame (0: exit unwind)
         uint32_t ret_va = 0;       // the import's return address (== CONTEXT.Eip as captured)
+        std::shared_ptr<std::unordered_set<uint32_t>> visited; // cycle guard for fs:[0] walk
     };
     void RegisterSehShims();
     // RemoveDirectory{A,W} over the VFS. Registered after RegisterKernelMiscShims, which still
@@ -693,10 +697,12 @@ private:
     void RegisterFileMutationShims();
     void RegisterChangeNotificationShims(); // after RegisterSyncShims: replaces the misc stubs
     void SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node);
-    void SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition);
+    void SehAfterHandler(HybridCpuState& cpu, SehWalk w, uint32_t node, uint32_t disposition);
     void SehResume(HybridCpuState& cpu, const SehWalk& w); // NtContinue(CONTEXT)
     void SehFail(const std::string& why);                  // ends the run with `why`
     uint32_t seh_fail_tramp_ = 0;
+    uint32_t seh_nested_tramp_ = 0;
+    uint32_t seh_collided_tramp_ = 0;
     std::string seh_fail_msg_;
     // Set when an SEH resume or unwind ran under lifted frames: the nested interpreter then
     // checks whether the guest left the innermost native frame (catch block above it) and, if

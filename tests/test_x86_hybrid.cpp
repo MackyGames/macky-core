@@ -1369,6 +1369,206 @@ void TestSehUnhandled() {
 }
 
 /**
+ * Nested C++ exceptions as MSVC's __CxxFrameHandler3 (_UnwindNestedFrames 0xe5c3d8 +
+ * _JumpToContinuation 0xe5c3a1) runs them in Sims 2 (MackyGames/macky-core#184):
+ * outer -> middle -> inner -> throw E1 -> inner catch(...) { throw; } ->
+ * middle catch(E1&) { throw E2; } -> outer catch(E2&).
+ * Without an ntdll-style nested-exception sentinel on fs:[0], _UnwindNestedFrames saves
+ * fs:[0] == inner_frame before RtlUnwind(inner_frame) and writes inner_frame->Next =
+ * inner_frame, causing SehStep to loop infinitely on `throw;`.
+ */
+void TestSehNestedCxxExceptions() {
+    std::vector<uint8_t> code;
+    auto va_now = [&]() { return 0x00401000u + static_cast<uint32_t>(code.size()); };
+    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    auto emit32 = [&](uint32_t v) { PushU32(code, v); };
+    auto patch32 = [&](size_t off, uint32_t v) { std::memcpy(code.data() + off, &v, 4); };
+
+    // Reserve slots for forward references (imm32 / rel32).
+    const uint32_t outer_fn = va_now();
+    emit({0x55, 0x89, 0xE5, 0x56});                         // push ebp; mov ebp, esp; push esi
+    emit({0x68}); const size_t p_outer_h = code.size(); emit32(0); // push outer_handler
+    emit({0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00});       // push dword ptr fs:[0]
+    emit({0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00});       // mov dword ptr fs:[0], esp
+    emit({0x89, 0x25}); emit32(0x00402040u);                // mov [0x402040], esp
+    emit({0x89, 0x2D}); emit32(0x00402044u);                // mov [0x402044], ebp
+    emit({0xE8}); const size_t p_call_mid = code.size(); emit32(0); // call middle_fn
+    emit({0xB8}); emit32(0x0000DEADu);                      // mov eax, 0xDEAD (unreachable)
+    emit({0x59, 0x59, 0x5E, 0x5D, 0xC3});                   // pop ecx; pop ecx; pop esi; pop ebp; ret
+
+    const uint32_t outer_cont = va_now();
+    emit({0x8B, 0x04, 0x24});                               // mov eax, [esp]
+    emit({0x64, 0xA3, 0x00, 0x00, 0x00, 0x00});             // mov dword ptr fs:[0], eax
+    emit({0x83, 0xC4, 0x08});                               // add esp, 8
+    emit({0x64, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00});       // mov ecx, dword ptr fs:[0]
+    emit({0x89, 0x0D}); emit32(0x00402054u);                // mov [0x402054], ecx
+    emit({0xB8}); emit32(0x0000600Du);                      // mov eax, 0x600D
+    emit({0x5E, 0x5D, 0xC3});                               // pop esi; pop ebp; ret
+
+    const uint32_t middle_fn = va_now();
+    patch32(p_call_mid, middle_fn - (0x00401000u + static_cast<uint32_t>(p_call_mid) + 4u));
+    emit({0x55, 0x89, 0xE5});                               // push ebp; mov ebp, esp
+    emit({0x68}); const size_t p_mid_h = code.size(); emit32(0); // push middle_handler
+    emit({0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00});       // push dword ptr fs:[0]
+    emit({0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00});       // mov dword ptr fs:[0], esp
+    emit({0xE8}); const size_t p_call_in = code.size(); emit32(0); // call inner_fn
+    emit({0xB8}); emit32(0x0000DEADu);                      // mov eax, 0xDEAD
+    emit({0xC9, 0xC3});                                     // leave; ret
+
+    const uint32_t inner_fn = va_now();
+    patch32(p_call_in, inner_fn - (0x00401000u + static_cast<uint32_t>(p_call_in) + 4u));
+    emit({0x55, 0x89, 0xE5});                               // push ebp; mov ebp, esp
+    emit({0x68}); const size_t p_in_h = code.size(); emit32(0); // push inner_handler
+    emit({0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00});       // push dword ptr fs:[0]
+    emit({0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00});       // mov dword ptr fs:[0], esp
+    emit({0x68}); emit32(0x00402020u);                      // push E1 params
+    emit({0x6A, 0x03, 0x6A, 0x01});                         // push 3; push 1 (NONCONTINUABLE)
+    emit({0x68, 0x63, 0x73, 0x6D, 0xE0});                   // push 0xE06D7363
+    emit({0xFF, 0x15}); emit32(0x00403060u);                // call [RaiseException]
+    emit({0xB8}); emit32(0x0000DEADu);
+    emit({0xC9, 0xC3});
+
+    // _UnwindNestedFrames(pFrame, pExcept) mirroring 0xe5c3d8 in Sims2EP9.exe
+    const uint32_t unwind_nested = va_now();
+    emit({0x55, 0x89, 0xE5, 0x53, 0x56, 0x57});             // push ebp; mov ebp, esp; push ebx; esi; edi
+    emit({0x64, 0x8B, 0x35, 0x00, 0x00, 0x00, 0x00});       // mov esi, dword ptr fs:[0]
+    emit({0x6A, 0x00, 0xFF, 0x75, 0x0C, 0x6A, 0x00, 0xFF, 0x75, 0x08}); // push 0, pExcept, 0, pFrame
+    emit({0xFF, 0x15}); emit32(0x00403064u);                // call [RtlUnwind]
+    emit({0x8B, 0x45, 0x0C, 0x83, 0x60, 0x04, 0xFD});       // mov eax, [ebp+12]; and dword ptr [eax+4], -3
+    emit({0x64, 0x8B, 0x3D, 0x00, 0x00, 0x00, 0x00});       // mov edi, dword ptr fs:[0]
+    emit({0x89, 0x3E});                                     // mov [esi], edi
+    emit({0x64, 0x89, 0x35, 0x00, 0x00, 0x00, 0x00});       // mov dword ptr fs:[0], esi
+    emit({0x5F, 0x5E, 0x5B, 0x5D, 0xC2, 0x08, 0x00});       // pop edi; esi; ebx; ebp; ret 8
+
+    // outer_handler: catches E2
+    const uint32_t outer_handler = va_now();
+    patch32(p_outer_h, outer_handler);
+    emit({0x55, 0x89, 0xE5, 0x8B, 0x45, 0x08});             // push ebp; mov ebp, esp; mov eax, [ebp+8]
+    emit({0xF7, 0x40, 0x04, 0x06, 0x00, 0x00, 0x00});       // test dword ptr [eax+4], 6
+    emit({0x74, 0x07, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3}); // jz +7; mov eax, 1; pop ebp; ret
+    emit({0x8B, 0x48, 0x18, 0x89, 0x0D}); emit32(0x0040201Cu); // mov ecx, [eax+0x18]; mov [0x40201C], ecx
+    emit({0xFF, 0x05}); emit32(0x00402050u);                // inc dword ptr [0x402050]
+    emit({0x50, 0xFF, 0x75, 0x0C, 0xE8});                   // push eax; push [ebp+12]; call unwind_nested
+    emit32(unwind_nested - (va_now() + 4u));
+    // _JumpToContinuation(outer_cont, frame) mirroring 0xe5c3a1
+    emit({0x64, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00});       // mov ebx, dword ptr fs:[0]
+    emit({0x8B, 0x03, 0x64, 0xA3, 0x00, 0x00, 0x00, 0x00}); // mov eax, [ebx]; mov fs:[0], eax
+    emit({0x8B, 0x25}); emit32(0x00402040u);                // mov esp, [0x402040]
+    emit({0x8B, 0x2D}); emit32(0x00402044u);                // mov ebp, [0x402044]
+    emit({0xB8}); emit32(outer_cont);                       // mov eax, outer_cont
+    emit({0xFF, 0xE0});                                     // jmp eax
+
+    // middle_handler: catches E1 (when not EXCEPTION_NESTED_CALL), then throws E2
+    const uint32_t middle_handler = va_now();
+    patch32(p_mid_h, middle_handler);
+    emit({0x55, 0x89, 0xE5, 0x8B, 0x45, 0x08});
+    emit({0xF7, 0x40, 0x04, 0x06, 0x00, 0x00, 0x00});       // test flags, 6
+    emit({0x74, 0x0D, 0xFF, 0x05}); emit32(0x0040200Cu);    // jz +13; inc [0x40200C] (middle_unwind)
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+    emit({0xF7, 0x40, 0x04, 0x10, 0x00, 0x00, 0x00});       // test flags, 0x10 (EXCEPTION_NESTED_CALL)
+    emit({0x74, 0x0D, 0xFF, 0x05}); emit32(0x00402010u);    // jz +13; inc [0x402010] (middle_nested_seen)
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+    emit({0x8B, 0x48, 0x18, 0x89, 0x0D}); emit32(0x00402014u); // mov [0x402014], ExceptionInformation[1]
+    emit({0xFF, 0x05}); emit32(0x00402018u);                // inc [0x402018] (middle_catch_entered)
+    emit({0x50, 0xFF, 0x75, 0x0C, 0xE8});
+    emit32(unwind_nested - (va_now() + 4u));
+    emit({0x68}); emit32(0x00402030u);                      // push E2 params
+    emit({0x6A, 0x03, 0x6A, 0x01, 0x68, 0x63, 0x73, 0x6D, 0xE0});
+    emit({0xFF, 0x15}); emit32(0x00403060u);                // call [RaiseException] (throw E2)
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+
+    // inner_handler: catches E1 in catch(...), rethrows via `throw;`
+    const uint32_t inner_handler = va_now();
+    patch32(p_in_h, inner_handler);
+    emit({0x55, 0x89, 0xE5, 0x8B, 0x45, 0x08});
+    emit({0xF7, 0x40, 0x04, 0x06, 0x00, 0x00, 0x00});       // test flags, 6
+    emit({0x74, 0x0D, 0xFF, 0x05}); emit32(0x00402000u);    // jz +13; inc [0x402000] (inner_unwind)
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+    emit({0xF7, 0x40, 0x04, 0x10, 0x00, 0x00, 0x00});       // test flags, 0x10 (EXCEPTION_NESTED_CALL)
+    emit({0x74, 0x0D, 0xFF, 0x05}); emit32(0x00402008u);    // jz +13; inc [0x402008] (inner_nested_seen)
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+    emit({0xFF, 0x05}); emit32(0x00402004u);                // inc [0x402004] (inner_catch_entered)
+    emit({0x50, 0xFF, 0x75, 0x0C, 0xE8});
+    emit32(unwind_nested - (va_now() + 4u));
+    emit({0x68}); emit32(0x00402020u);                      // push E1 params (`throw;`)
+    emit({0x6A, 0x03, 0x6A, 0x01, 0x68, 0x63, 0x73, 0x6D, 0xE0});
+    emit({0xFF, 0x15}); emit32(0x00403060u);                // call [RaiseException]
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xC3});
+
+    (void)outer_fn;
+    assert(code.size() <= 0x200u);
+    auto bytes = BuildImportPe32(code, {"RaiseException", "RtlUnwind"});
+    // .data 0x402020: E1 params (obj = 0x402060), 0x402030: E2 params (obj = 0x402070)
+    WriteU32(bytes, 0x600 + 0x20, 0x19930520u);
+    WriteU32(bytes, 0x600 + 0x24, 0x00402060u);
+    WriteU32(bytes, 0x600 + 0x28, 0u);
+    WriteU32(bytes, 0x600 + 0x30, 0x19930520u);
+    WriteU32(bytes, 0x600 + 0x34, 0x00402070u);
+    WriteU32(bytes, 0x600 + 0x38, 0u);
+
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] SEH nested: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    assert(res.exit_eax == 0x600Du);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    assert(rd(0x00402004u) == 1u);          // inner catch(...) entered once
+    assert(rd(0x00402008u) == 1u);          // inner handler saw EXCEPTION_NESTED_CALL on `throw;`
+    assert(rd(0x00402000u) == 1u);          // inner frame unwound once when middle caught E1
+    assert(rd(0x00402018u) == 1u);          // middle catch(E1&) entered once (after EXCEPTION_NESTED_CALL cleared)
+    assert(rd(0x00402014u) == 0x00402060u); // middle caught E1
+    assert(rd(0x00402010u) == 1u);          // middle handler saw EXCEPTION_NESTED_CALL on `throw E2;`
+    assert(rd(0x0040200Cu) == 1u);          // middle frame unwound once when outer caught E2
+    assert(rd(0x00402050u) == 1u);          // outer catch(E2&) entered once
+    assert(rd(0x0040201Cu) == 0x00402070u); // outer caught E2
+    assert(rd(0x00402054u) == 0xFFFFFFFFu); // sentinel and all frames unlinked cleanly
+    std::cout << "[test_x86_hybrid] SEH: nested C++ exceptions (throw -> rethrow -> throw E2 -> outer catch) OK.\n";
+}
+
+/**
+ * A cyclic or out-of-order fs:[0] SEH chain must fail cleanly instead of looping infinitely.
+ */
+void TestSehCycleGuard() {
+    // 0x402000: nodeA { Next = 0x402008, Handler = 0x401030 }
+    // 0x402008: nodeB { Next = 0x402000, Handler = 0x401030 } -> cycle!
+    std::vector<uint8_t> code;
+    auto va_now = [&]() { return 0x00401000u + static_cast<uint32_t>(code.size()); };
+    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    auto emit32 = [&](uint32_t v) { PushU32(code, v); };
+    auto patch32 = [&](size_t off, uint32_t v) { std::memcpy(code.data() + off, &v, 4); };
+
+    emit({0xB8}); emit32(0x00402000u);                      // mov eax, nodeA
+    emit({0x64, 0xA3, 0x00, 0x00, 0x00, 0x00});             // mov dword ptr fs:[0], eax
+    emit({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00});             // push 0, 0, 0
+    emit({0x68, 0x63, 0x73, 0x6D, 0xE0});                   // push 0xE06D7363
+    emit({0xFF, 0x15}); emit32(0x00403060u);                // call [RaiseException]
+    emit({0xC3});
+
+    const uint32_t handler_va = va_now();
+    emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});             // mov eax, 1 (ExceptionContinueSearch); ret
+    (void)patch32;
+
+    auto bytes = BuildImportPe32(code, {"RaiseException"});
+    WriteU32(bytes, 0x600 + 0x00, 0x00402008u);
+    WriteU32(bytes, 0x600 + 0x04, handler_va);
+    WriteU32(bytes, 0x600 + 0x08, 0x00402000u);
+    WriteU32(bytes, 0x600 + 0x0C, handler_va);
+
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    assert(!res.halted_cleanly);
+    assert(res.error.find("__macky_seh_unhandled") != std::string::npos);
+    assert(res.steps_executed < 50000u); // stopped immediately by cycle guard, not step cap
+    std::cout << "[test_x86_hybrid] SEH: cyclic fs:[0] chain stops cleanly OK.\n";
+}
+
+/**
  * FindFirstFileA/FindNextFileA, CreateDirectoryA and CopyFileA through the x86 shims on a VFS
  * game root. FindFirstFile: case-insensitive "*.sc4" (._e.sc4, a.SC4, b.sc4; not c.txt, not AppleDouble
  * "._d.sc4"), NTFS name order (N001 before N002 though created after), FILE_ATTRIBUTE_ARCHIVE
@@ -2993,6 +3193,8 @@ int main() {
     TestInterpFromLiftedDirectNativeJump();
     TestSehContinueExecution();
     TestSehUnhandled();
+    TestSehNestedCxxExceptions();
+    TestSehCycleGuard();
     TestFindAndCopyFiles();
     TestSaveFileMutations();
     TestReadFileDirectAndOverlapped();
