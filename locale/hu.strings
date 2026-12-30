@@ -97,6 +97,17 @@ macky.close.body = Lehet, hogy még dolgozik, vagy a saját mentési kérdését
 macky.close.wait = Várakozás tovább
 macky.close.force = Kilépés mentés nélkül
 
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Mégse
+macky.dialog.abort = Megszakítás
+macky.dialog.retry = Újra
+macky.dialog.ignore = Kihagyás
+macky.dialog.yes = Igen
+macky.dialog.no = Nem
+macky.dialog.try_again = Újrapróbálás
+macky.dialog.continue = Tovább
+
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Saját példány
 macky.launcher.step_tools = Apple-eszközök

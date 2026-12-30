@@ -34,7 +34,7 @@ static int RunAlertOnMain(NSString* text, NSString* caption, const MsgBoxSpec& s
     // then the rest in Windows order.
     std::vector<int> ids;
     auto add = [&](size_t i) {
-        NSButton* b = [alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label]];
+        NSButton* b = [alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label.c_str()]];
         b.keyEquivalent = (i == spec.default_index) ? @"\r" : @"";
         if (spec.buttons[i].destructive) b.hasDestructiveAction = YES;
         if (spec.buttons[i].id == spec.escape_id && i != spec.default_index) b.keyEquivalent = @"\033";
@@ -104,7 +104,7 @@ NativeAlertSession::NativeAlertSession(const std::string& text, const std::strin
         d.target = [[MackyAlertTarget alloc] init];
         d.target.ids = &d.ids;
         auto add = [&](size_t i) {
-            NSButton* b = [d.alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label]];
+            NSButton* b = [d.alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label.c_str()]];
             b.keyEquivalent = (i == spec.default_index) ? @"\r" : @"";
             if (spec.buttons[i].destructive) b.hasDestructiveAction = YES;
             b.tag = static_cast<NSInteger>(d.ids.size());

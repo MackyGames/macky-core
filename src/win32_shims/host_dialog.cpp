@@ -1,4 +1,5 @@
 #include "macky/host_dialog.hpp"
+#include "macky/locale.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -9,9 +10,11 @@ namespace macky {
 
 MsgBoxSpec DecodeMessageBoxType(uint32_t t) {
     MsgBoxSpec s;
-    const MsgBoxButton ok{kIdOk, "OK"}, cancel{kIdCancel, "Cancelar"}, abort_{kIdAbort, "Anular"},
-        retry{kIdRetry, "Reintentar"}, ignore{kIdIgnore, "Omitir"}, yes{kIdYes, "Sí"}, no{kIdNo, "No"},
-        tryagain{kIdTryAgain, "Intentar de nuevo"}, cont{kIdContinue, "Continuar"};
+    const MsgBoxButton ok{kIdOk, L("macky.dialog.ok")}, cancel{kIdCancel, L("macky.dialog.cancel")},
+        abort_{kIdAbort, L("macky.dialog.abort")}, retry{kIdRetry, L("macky.dialog.retry")},
+        ignore{kIdIgnore, L("macky.dialog.ignore")}, yes{kIdYes, L("macky.dialog.yes")},
+        no{kIdNo, L("macky.dialog.no")}, tryagain{kIdTryAgain, L("macky.dialog.try_again")},
+        cont{kIdContinue, L("macky.dialog.continue")};
     switch (t & 0xFu) {
         case 1: s.buttons = {ok, cancel}; s.escape_id = kIdCancel; break;
         case 2: s.buttons = {abort_, retry, ignore}; s.escape_id = 0; break;

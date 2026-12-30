@@ -97,6 +97,17 @@ macky.close.body = เกมอาจยังไม่ว่างหรือ�
 macky.close.wait = รอต่อไป
 macky.close.force = ปิดโดยไม่บันทึก
 
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = ตกลง
+macky.dialog.cancel = ยกเลิก
+macky.dialog.abort = หยุด
+macky.dialog.retry = ลองอีกครั้ง
+macky.dialog.ignore = ไม่สนใจ
+macky.dialog.yes = ใช่
+macky.dialog.no = ไม่ใช่
+macky.dialog.try_again = ลองอีกครั้ง
+macky.dialog.continue = ต่อไป
+
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = เกมของคุณ
 macky.launcher.step_tools = เครื่องมือของ Apple

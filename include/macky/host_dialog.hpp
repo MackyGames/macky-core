@@ -27,7 +27,7 @@ enum class MsgBoxIcon { None, Error, Question, Warning, Info };
 
 struct MsgBoxButton {
     int id = kIdOk;
-    const char* label = "OK";  // Spanish UI label shown on the Mac dialog
+    std::string label = "OK";  // localized label (macky::L) shown on the Mac dialog
     bool destructive = false;  // styled as a destructive action (red) on the Mac dialog
 };
 

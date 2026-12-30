@@ -96,6 +96,17 @@ macky.close.title = Το {0} δεν ανταποκρίθηκε στο αίτημ
 macky.close.body = Ίσως είναι ακόμα απασχολημένο ή εμφανίζει το δικό του μήνυμα αποθήκευσης. Αν τερματίσεις τώρα, ό,τι δεν έχεις αποθηκεύσει θα χαθεί.
 macky.close.wait = Συνέχιση αναμονής
 macky.close.force = Τερματισμός χωρίς αποθήκευση
+
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Ακύρωση
+macky.dialog.abort = Διακοπή
+macky.dialog.retry = Επανάληψη
+macky.dialog.ignore = Αγνόηση
+macky.dialog.yes = Ναι
+macky.dialog.no = Όχι
+macky.dialog.try_again = Δοκιμή ξανά
+macky.dialog.continue = Συνέχεια
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Το αντίγραφό σου
 macky.launcher.step_tools = Εργαλεία της Apple

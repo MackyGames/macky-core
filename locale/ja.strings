@@ -97,6 +97,17 @@ macky.close.body = まだ処理中か、ゲーム自身の保存確認を表示�
 macky.close.wait = 待ち続ける
 macky.close.force = 保存せずに終了
 
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = キャンセル
+macky.dialog.abort = 中止
+macky.dialog.retry = 再試行
+macky.dialog.ignore = 無視
+macky.dialog.yes = はい
+macky.dialog.no = いいえ
+macky.dialog.try_again = もう一度試す
+macky.dialog.continue = 続ける
+
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = ゲームのコピー
 macky.launcher.step_tools = Appleのツール

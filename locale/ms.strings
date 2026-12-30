@@ -96,6 +96,17 @@ macky.close.title = {0} tidak menjawab permintaan untuk ditutup
 macky.close.body = Ia mungkin masih sibuk atau memaparkan gesaan simpannya sendiri. Jika anda keluar sekarang, apa-apa yang belum disimpan akan hilang.
 macky.close.wait = Terus tunggu
 macky.close.force = Keluar tanpa menyimpan
+
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Batal
+macky.dialog.abort = Hentikan
+macky.dialog.retry = Cuba lagi
+macky.dialog.ignore = Abaikan
+macky.dialog.yes = Ya
+macky.dialog.no = Tidak
+macky.dialog.try_again = Cuba sekali lagi
+macky.dialog.continue = Teruskan
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Salinan anda
 macky.launcher.step_tools = Alatan Apple
