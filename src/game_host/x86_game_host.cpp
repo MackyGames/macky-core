@@ -60,8 +60,8 @@ guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::fu
     };
     gh.state = [exec_now](const std::string& name) -> int {
         auto* ex = exec_now();
-        if (name == "juego") return ex ? 1 : 0;
-        if (name == "dibujando") return ex && ex->PresentCountersNow().drawn_presents > 0 ? 1 : 0;
+        if (name == "game" || name == "juego") return ex ? 1 : 0;
+        if (name == "drawing" || name == "dibujando") return ex && ex->PresentCountersNow().drawn_presents > 0 ? 1 : 0;
         return -1;
     };
     gh.request_frame = [exec_now](guion::FrameCallback cb) {

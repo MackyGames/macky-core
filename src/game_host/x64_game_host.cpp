@@ -115,7 +115,7 @@ guion::Hooks X64GuionHooks(std::function<X64HybridExecutor*()> exec_now, ClientT
         return true;
     };
     gh.state = [exec_now](const std::string& name) -> int {
-        if (name == "juego") return exec_now() ? 1 : 0;
+        if (name == "game" || name == "juego") return exec_now() ? 1 : 0;
         return -1;
     };
     gh.quit = std::move(quit);

@@ -12,31 +12,33 @@
 // Off unless MACKY_GUION=<path> is set: FromEnv() returns null and nothing runs (no thread, no pipe).
 //
 // Format (one step per line, '#' starts a comment, arguments split by spaces, "quoted" keeps spaces):
-//   esperar 5s                     game clock (Hooks::game_seconds; virtual in macky games), also 500ms
-//   esperar 120 cuadros            Presents that drew something (Hooks::drawn_frames)
-//   esperar_log "text" [60s]       a stdout/stderr line containing the text, after the step starts
-//   esperar_draws 1000 [60s]       a Present with at least that many draw calls (Hooks::last_frame_draws)
-//   esperar_estado <name> [60s]    the game's own predicate (Hooks::state)
-//   clic <x> <y>                   left click at game (guest client) coordinates
-//   clic_derecho <x> <y>           right click
-//   tecla <name>                   press and release a key or '+'-separated chord by SDL name
+//   wait 5s                        game clock (Hooks::game_seconds; virtual in macky games), also 500ms
+//   wait 120 frames                Presents that drew something (Hooks::drawn_frames)
+//   wait_log "text" [60s]          a stdout/stderr line containing the text, after the step starts
+//   wait_draws 1000 [60s]          a Present with at least that many draw calls (Hooks::last_frame_draws)
+//   wait_state <name> [60s]        the game's own predicate (Hooks::state)
+//   click <x> <y>                  left click at game (guest client) coordinates
+//   right_click <x> <y>            right click
+//   key <name>                     press and release a key or '+'-separated chord by SDL name
 //                                  (Escape, Return, Space, F1, A, Ctrl+Shift+C, Cmd+A...)
-//   escribir "text"                text, as typed
-//   captura <file.png> [10s]       the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
+//   type "text"                    text, as typed
+//   capture <file.png> [10s]       the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
 //                                  default /tmp/macky_guion); the line reports size and how much is not black
-//   tope <N>s                      default limit for the esperar_* steps and captura from here on (120s)
-//   salir                          ends the script ("fin ok") and asks the game to quit (Hooks::quit)
+//   limit <N>s                     default limit for the wait_* steps and capture from here on (120s)
+//   quit                           ends the script ("end ok") and asks the game to quit (Hooks::quit)
 //   <game command> args...         Hooks::commands
+// The Spanish words (esperar, esperar_log, esperar_draws, esperar_estado, clic, clic_derecho, tecla,
+// escribir, captura, tope, salir, cuadros/cuadro) are accepted as aliases for one transition.
 // [N s] limits are wall-clock seconds; a step that hits its limit fails.
 //
 // Log lines (stderr), what tools/macky run watches:
-//   MACKY_GUION inicio <n> pasos (<file>)
-//   MACKY_GUION paso <i> va <command ...>          when a step starts (to see where a run hangs)
-//   MACKY_GUION paso <i> ok <detail>
-//   MACKY_GUION paso <i> fallo <detail>
-//   MACKY_GUION fin ok <n> pasos en <s> s   |   MACKY_GUION fin fallo paso <i>
+//   MACKY_GUION start <n> steps (<file>)
+//   MACKY_GUION step <i> running <command ...>     when a step starts (to see where a run hangs)
+//   MACKY_GUION step <i> ok <detail>
+//   MACKY_GUION step <i> fail <detail>
+//   MACKY_GUION end ok <n> steps in <s> s   |   MACKY_GUION end fail step <i>
 // After a failure the script stops and Hooks::quit runs, so an unattended run always ends.
-// esperar_log ignores lines that start with "MACKY_GUION" (a step's own "va" line would match itself).
+// wait_log ignores lines that start with "MACKY_GUION" (a step's own "running" line would match itself).
 
 #include <cstdint>
 #include <functional>
@@ -145,10 +147,10 @@ private:
     uint64_t step_frames0_ = 0;
     double default_limit_ = 120.0;
     bool quit_called_ = false;
-    bool input_done_ = false;      // clic/tecla/escribir already delivered (no repeat)
+    bool input_done_ = false;      // click/key/type already delivered (no repeat)
     bool capture_asked_ = false;
 
-    // Log lines seen since the current step started (esperar_log).
+    // Log lines seen since the current step started (wait_log).
     std::mutex log_mu_;
     std::vector<std::string> log_lines_;
     // Capture handed over by the game thread.
@@ -162,9 +164,9 @@ private:
     std::unique_ptr<Tees> tees_;
 };
 
-// MACKY_GUION=<path>: reads and parses it and returns a runner (already logged "inicio"), or null when unset.
-// A file that cannot be read or parsed logs "MACKY_GUION fallo ..." + "fin fallo", calls hooks.quit and returns
-// null. `attach_tee` copies stdout/stderr into it for esperar_log.
+// MACKY_GUION=<path>: reads and parses it and returns a runner (already logged "start"), or null when unset.
+// A file that cannot be read or parsed logs "MACKY_GUION fail ..." + "MACKY_GUION end fail step 0", calls
+// hooks.quit and returns null. `attach_tee` copies stdout/stderr into it for wait_log.
 std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee = true);
 
 // Resolves a key name or '+'-separated modifier chord ("Escape", "Keypad +", "Ctrl+Shift+C", "Cmd+A")

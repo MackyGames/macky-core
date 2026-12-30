@@ -96,6 +96,20 @@ bool MakeDirs(const std::string& dir) {
     return true;
 }
 
+// English command words and their Spanish aliases accepted for backward compatibility.
+bool IsWait(const std::string& c) { return c == "wait" || c == "esperar"; }
+bool IsWaitLog(const std::string& c) { return c == "wait_log" || c == "esperar_log"; }
+bool IsWaitDraws(const std::string& c) { return c == "wait_draws" || c == "esperar_draws"; }
+bool IsWaitState(const std::string& c) { return c == "wait_state" || c == "esperar_estado"; }
+bool IsClick(const std::string& c) { return c == "click" || c == "clic"; }
+bool IsRightClick(const std::string& c) { return c == "right_click" || c == "clic_derecho"; }
+bool IsKey(const std::string& c) { return c == "key" || c == "tecla"; }
+bool IsType(const std::string& c) { return c == "type" || c == "escribir"; }
+bool IsCapture(const std::string& c) { return c == "capture" || c == "captura"; }
+bool IsLimit(const std::string& c) { return c == "limit" || c == "tope"; }
+bool IsQuit(const std::string& c) { return c == "quit" || c == "salir"; }
+bool IsFramesWord(const std::string& w) { return w == "frames" || w == "frame" || w == "cuadros" || w == "cuadro"; }
+
 } // namespace
 
 std::string Step::Text() const {
@@ -147,34 +161,34 @@ ParseResult Parse(const std::string& text, const std::vector<std::string>& extra
         const size_t na = s.args.size();
         double d = 0;
         long v = 0;
-        // Optional trailing limit ("60s") of the esperar_* steps and captura.
+        // Optional trailing limit ("60s") of the wait_* steps and capture.
         auto opt_limit = [&](size_t at) { return na <= at || ParseSeconds(s.args[at], &d); };
-        if (c == "esperar") {
+        if (IsWait(c)) {
             if (na == 1 && ParseSeconds(s.args[0], &d)) {
-            } else if (na == 2 && ParseInt(s.args[0], &v) && v >= 0 && (s.args[1] == "cuadros" || s.args[1] == "cuadro")) {
+            } else if (na == 2 && ParseInt(s.args[0], &v) && v >= 0 && IsFramesWord(s.args[1])) {
             } else {
-                return fail("esperar: use 'esperar 5s' or 'esperar 120 cuadros'");
+                return fail("wait: use 'wait 5s' or 'wait 120 frames'");
             }
-        } else if (c == "esperar_log") {
-            if (na < 1 || na > 2 || s.args[0].empty() || !opt_limit(1)) return fail("esperar_log: \"text\" [limit]");
-        } else if (c == "esperar_draws") {
-            if (na < 1 || na > 2 || !ParseInt(s.args[0], &v) || v < 1 || !opt_limit(1)) return fail("esperar_draws: <N> [limit]");
-        } else if (c == "esperar_estado") {
-            if (na < 1 || na > 2 || !opt_limit(1)) return fail("esperar_estado: <name> [limit]");
-        } else if (c == "clic" || c == "clic_derecho") {
+        } else if (IsWaitLog(c)) {
+            if (na < 1 || na > 2 || s.args[0].empty() || !opt_limit(1)) return fail("wait_log: \"text\" [limit]");
+        } else if (IsWaitDraws(c)) {
+            if (na < 1 || na > 2 || !ParseInt(s.args[0], &v) || v < 1 || !opt_limit(1)) return fail("wait_draws: <N> [limit]");
+        } else if (IsWaitState(c)) {
+            if (na < 1 || na > 2 || !opt_limit(1)) return fail("wait_state: <name> [limit]");
+        } else if (IsClick(c) || IsRightClick(c)) {
             long x = 0, y = 0;
             if (na != 2 || !ParseInt(s.args[0], &x) || !ParseInt(s.args[1], &y) || x < 0 || y < 0 || x > 65535 || y > 65535)
-                return fail(c + ": <x> <y> (game coordinates)");
-        } else if (c == "tecla") {
-            if (na != 1) return fail("tecla: <name> (SDL name: Escape, Return, Space, F1, A...)");
-        } else if (c == "escribir") {
-            if (na != 1) return fail("escribir: \"text\"");
-        } else if (c == "captura") {
-            if (na < 1 || na > 2 || !opt_limit(1)) return fail("captura: <file.png> [limit]");
-        } else if (c == "tope") {
-            if (na != 1 || !ParseSeconds(s.args[0], &d) || d <= 0) return fail("tope: <N>s");
-        } else if (c == "salir") {
-            if (na != 0) return fail("salir takes no arguments");
+                return fail(std::string(IsRightClick(c) ? "right_click" : "click") + ": <x> <y> (game coordinates)");
+        } else if (IsKey(c)) {
+            if (na != 1) return fail("key: <name> (SDL name: Escape, Return, Space, F1, A...)");
+        } else if (IsType(c)) {
+            if (na != 1) return fail("type: \"text\"");
+        } else if (IsCapture(c)) {
+            if (na < 1 || na > 2 || !opt_limit(1)) return fail("capture: <file.png> [limit]");
+        } else if (IsLimit(c)) {
+            if (na != 1 || !ParseSeconds(s.args[0], &d) || d <= 0) return fail("limit: <N>s");
+        } else if (IsQuit(c)) {
+            if (na != 0) return fail("quit takes no arguments");
         } else {
             bool known = false;
             for (const auto& e : extra_commands) known = known || e == c;
@@ -208,7 +222,7 @@ Runner::Runner(std::string name, std::vector<Step> steps, Hooks hooks)
     const char* out = std::getenv("MACKY_GUION_SALIDA");
     out_dir_ = (out && *out) ? out : "/tmp/macky_guion";
     run_wall0_ = Wall();
-    Log(std::string(kTag) + " inicio " + std::to_string(steps_.size()) + " pasos (" + name_ + ")");
+    Log(std::string(kTag) + " start " + std::to_string(steps_.size()) + " steps (" + name_ + ")");
     if (steps_.empty()) End();
 }
 
@@ -278,17 +292,17 @@ void Runner::StartStep() {
         cap_ready_ = false;
         cap_px_.clear();
     }
-    Log(std::string(kTag) + " paso " + std::to_string(index_ + 1) + " va " + s.Text());
+    Log(std::string(kTag) + " step " + std::to_string(index_ + 1) + " running " + s.Text());
 }
 
 void Runner::FinishStep(bool ok, const std::string& detail) {
     const std::string n = std::to_string(index_ + 1);
     const double took = Wall() - step_wall0_;
-    Log(std::string(kTag) + " paso " + n + (ok ? " ok " : " fallo ") + detail + Fmt(" (%.1f s)", took));
+    Log(std::string(kTag) + " step " + n + (ok ? " ok " : " fail ") + detail + Fmt(" (%.1f s)", took));
     step_started_ = false;
     if (!ok) {
         state_ = State::kFailed;
-        Log(std::string(kTag) + " fin fallo paso " + n);
+        Log(std::string(kTag) + " end fail step " + n);
         End();
         return;
     }
@@ -302,20 +316,20 @@ void Runner::FinishStep(bool ok, const std::string& detail) {
 void Runner::End() {
     if (state_ == State::kRunning) state_ = State::kDone;
     if (state_ == State::kDone)
-        Log(std::string(kTag) + " fin ok " + std::to_string(steps_.size()) + " pasos en " + Fmt("%.1f", Wall() - run_wall0_) + " s");
+        Log(std::string(kTag) + " end ok " + std::to_string(steps_.size()) + " steps in " + Fmt("%.1f", Wall() - run_wall0_) + " s");
     if (!quit_called_) {
         quit_called_ = true;
-        // A script that ends without 'salir' leaves the game running (an agent may want to look); a failure
+        // A script that ends without 'quit' leaves the game running (an agent may want to look); a failure
         // always quits so an unattended run ends.
-        const bool ended_with_salir = !steps_.empty() && index_ >= steps_.size() && steps_.back().command == "salir";
-        if ((state_ == State::kFailed || ended_with_salir) && hooks_.quit) hooks_.quit();
+        const bool ended_with_quit = !steps_.empty() && index_ >= steps_.size() && IsQuit(steps_.back().command);
+        if ((state_ == State::kFailed || ended_with_quit) && hooks_.quit) hooks_.quit();
     }
 }
 
 void Runner::Tick() {
     if (state_ != State::kRunning) return;
     PullTees();
-    // Several instant steps (clic, tecla...) may run in one Tick; waits return and resume next time.
+    // Several instant steps (click, key...) may run in one Tick; waits return and resume next time.
     for (int guard = 0; guard < 64 && state_ == State::kRunning; ++guard) {
         if (!step_started_) StartStep();
         const size_t before = index_;
@@ -334,7 +348,7 @@ bool Runner::RunStep(const Step& s) {
     };
     auto over = [&]() { return waited >= limit; };
 
-    if (c == "esperar") {
+    if (IsWait(c)) {
         double secs = 0;
         if (s.args.size() == 1 && ParseSeconds(s.args[0], &secs)) {
             const double g = Game() - step_game0_;
@@ -347,12 +361,12 @@ bool Runner::RunStep(const Step& s) {
         if (got >= want) { FinishStep(true, std::to_string(got) + " frames"); return true; }
         return false;
     }
-    if (c == "tope") {
+    if (IsLimit(c)) {
         ParseSeconds(s.args[0], &default_limit_);
         FinishStep(true, Fmt("%.1f s", default_limit_));
         return true;
     }
-    if (c == "esperar_log") {
+    if (IsWaitLog(c)) {
         limit_at(1);
         {
             std::lock_guard<std::mutex> lk(log_mu_);
@@ -370,7 +384,7 @@ bool Runner::RunStep(const Step& s) {
         if (over()) { FinishStep(false, "not seen: " + Quote(s.args[0]) + Fmt(" in %.0f s", limit)); return true; }
         return false;
     }
-    if (c == "esperar_draws") {
+    if (IsWaitDraws(c)) {
         limit_at(1);
         if (!hooks_.last_frame_draws) { FinishStep(false, "the game does not report draws (Hooks::last_frame_draws)"); return true; }
         const uint64_t want = std::strtoull(s.args[0].c_str(), nullptr, 10);
@@ -379,7 +393,7 @@ bool Runner::RunStep(const Step& s) {
         if (over()) { FinishStep(false, "the last frame has " + std::to_string(got) + " draws" + Fmt(" after %.0f s", limit)); return true; }
         return false;
     }
-    if (c == "esperar_estado") {
+    if (IsWaitState(c)) {
         limit_at(1);
         if (!hooks_.state) { FinishStep(false, "the game defines no states (Hooks::state)"); return true; }
         const int v = hooks_.state(s.args[0]);
@@ -388,28 +402,28 @@ bool Runner::RunStep(const Step& s) {
         if (over()) { FinishStep(false, s.args[0] + Fmt(" not reached in %.0f s", limit)); return true; }
         return false;
     }
-    if (c == "clic" || c == "clic_derecho" || c == "tecla" || c == "escribir") {
+    if (IsClick(c) || IsRightClick(c) || IsKey(c) || IsType(c)) {
         bool done = false;
         std::string what;
-        if (c == "tecla") {
+        if (IsKey(c)) {
             if (!hooks_.key) { FinishStep(false, "the game does not take keys (Hooks::key)"); return true; }
             done = hooks_.key(s.args[0]);
             what = s.args[0];
-        } else if (c == "escribir") {
+        } else if (IsType(c)) {
             if (!hooks_.text) { FinishStep(false, "the game does not take text (Hooks::text)"); return true; }
             done = hooks_.text(s.args[0]);
             what = Quote(s.args[0]);
         } else {
             if (!hooks_.click) { FinishStep(false, "the game does not take clicks (Hooks::click)"); return true; }
             const int x = std::atoi(s.args[0].c_str()), y = std::atoi(s.args[1].c_str());
-            done = hooks_.click(x, y, c == "clic" ? 0 : 1);
+            done = hooks_.click(x, y, IsClick(c) ? 0 : 1);
             what = "(" + s.args[0] + "," + s.args[1] + ")" + Fmt(" t=%.2f s", Game());
         }
         if (done) { FinishStep(true, what); return true; }
         if (over()) { FinishStep(false, what + " could not be delivered" + Fmt(" in %.0f s", limit)); return true; }
         return false;
     }
-    if (c == "captura") {
+    if (IsCapture(c)) {
         limit = 10.0;
         limit_at(1);
         if (!hooks_.request_frame) { FinishStep(false, "the game does not capture (Hooks::request_frame)"); return true; }
@@ -455,7 +469,7 @@ bool Runner::RunStep(const Step& s) {
         FinishStep(true, path + " " + std::to_string(w) + "x" + std::to_string(h) + Fmt(" non-black %.0f%%", lit * 100.0));
         return true;
     }
-    if (c == "salir") {
+    if (IsQuit(c)) {
         FinishStep(true, "asking the game to quit");
         return true;
     }
@@ -479,8 +493,8 @@ std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee) {
     };
     std::ifstream in(path);
     if (!in) {
-        say(std::string(kTag) + " fallo could not read " + path);
-        say(std::string(kTag) + " fin fallo paso 0");
+        say(std::string(kTag) + " fail could not read " + path);
+        say(std::string(kTag) + " end fail step 0");
         if (hooks.quit) hooks.quit();
         return nullptr;
     }
@@ -490,13 +504,13 @@ std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee) {
     for (const auto& kv : hooks.commands) extra.push_back(kv.first);
     ParseResult pr = Parse(ss.str(), extra);
     if (!pr.ok()) {
-        say(std::string(kTag) + " fallo " + path + " line " + std::to_string(pr.error_line) + ": " + pr.error);
-        say(std::string(kTag) + " fin fallo paso 0");
+        say(std::string(kTag) + " fail " + path + " line " + std::to_string(pr.error_line) + ": " + pr.error);
+        say(std::string(kTag) + " end fail step 0");
         if (hooks.quit) hooks.quit();
         return nullptr;
     }
     auto r = std::make_unique<Runner>(path, std::move(pr.steps), std::move(hooks));
-    if (attach_tee && !r->AttachStdTee()) std::fprintf(stderr, "%s warning: no log copy, esperar_log will see nothing\n", kTag);
+    if (attach_tee && !r->AttachStdTee()) std::fprintf(stderr, "%s warning: no log copy, wait_log will see nothing\n", kTag);
     return r;
 }
 

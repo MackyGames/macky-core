@@ -1,6 +1,8 @@
 // In-game test scripts (macky/guion.hpp): parser, step machine, limits, log lines, capture PNG and the
 // executor's one-shot frame capture, all with fake clocks and hooks (no game, no window).
 #include "macky/guion.hpp"
+#include "macky/x64_game_host.hpp"
+#include "macky/x86_game_host.hpp"
 #include "macky/x86_hybrid.hpp"
 
 #include <SDL2/SDL.h>
@@ -78,15 +80,32 @@ void TestParse() {
     assert(s[2].args[0] == "Present #2" && s[2].args[1] == "30s");
     assert(s[6].args[0] == "hola \"mundo\"");
     assert(s[6].Text() == "escribir \"hola \\\"mundo\\\"\"");
+    auto e = MustParse("wait 5s\nwait 120 frames\nwait 1 frame\nwait_log \"Present #2\" 30s\n"
+                       "wait_draws 1000 60s\nwait_state game\nclick 10 20\nright_click 1 2\nkey Escape\n"
+                       "type \"hola \\\"mundo\\\"\"\ncapture a/b.png\nlimit 30s\nquit\n");
+    assert(e.size() == 13);
+    assert(e[0].command == "wait" && e[0].args[0] == "5s" && e[0].line == 1);
+    assert(e[1].args[1] == "frames" && e[2].args[1] == "frame");
+    assert(e[5].command == "wait_state" && e[5].args[0] == "game");
+    assert(e[6].command == "click" && e[7].command == "right_click");
+    assert(e[8].command == "key" && e[8].args[0] == "Escape");
+    assert(e[9].command == "type" && e[9].args[0] == "hola \"mundo\"");
+    assert(e[9].Text() == "type \"hola \\\"mundo\\\"\"");
+    assert(e[12].command == "quit");
+    // English words and Spanish aliases can be mixed; frames accepts both languages.
+    auto m = MustParse("wait 1 cuadros\nesperar 1 frames\nwait 1 cuadro\nesperar 1 frame\n");
+    assert(m.size() == 4 && m[0].command == "wait" && m[1].command == "esperar");
     double d = 0;
     assert(ParseSeconds("500ms", &d) && d == 0.5);
     assert(ParseSeconds("2.5", &d) && d == 2.5);
     assert(!ParseSeconds("abc", &d) && !ParseSeconds("-1s", &d));
 
     const char* bad[] = {"volar 1 2", "esperar", "esperar 5 minutos", "clic 10", "clic -1 2", "tecla", "esperar_draws 0",
-                         "esperar_log \"sin cerrar", "captura", "tope 0s", "salir ya", "esperar_log x nunca"};
+                         "esperar_log \"sin cerrar", "captura", "tope 0s", "salir ya", "esperar_log x nunca",
+                         "wait", "wait 5 minutos", "click 10", "right_click -1 2", "key", "type",
+                         "wait_draws 0", "wait_log \"sin cerrar", "wait_log x nunca", "capture", "limit 0s", "quit ya"};
     for (const char* b : bad) {
-        ParseResult r = Parse(std::string("esperar 1s\n") + b + "\n");
+        ParseResult r = Parse(std::string("wait 1s\n") + b + "\n");
         assert(!r.ok() && r.error_line == 2 && r.steps.empty());
     }
     assert(Parse("abrir_barrio Pleasantview\n", {"abrir_barrio"}).ok());
@@ -97,13 +116,13 @@ void TestHappyPath() {
     auto steps = MustParse("esperar 5s\nclic 100 200\ntecla Escape\nescribir hola\nesperar 3 cuadros\n"
                            "esperar_draws 500 20s\nesperar_estado listo\nsalir\n");
     Runner r("t", steps, f.MakeHooks());
-    assert(f.Logged("MACKY_GUION inicio 8 pasos (t)"));
+    assert(f.Logged("MACKY_GUION start 8 steps (t)"));
     r.Tick();
-    assert(!r.Finished() && r.CurrentStep() == 0 && f.Logged("MACKY_GUION paso 1 va esperar 5s"));
+    assert(!r.Finished() && r.CurrentStep() == 0 && f.Logged("MACKY_GUION step 1 running esperar 5s"));
     f.game = 4.9; r.Tick();
     assert(r.CurrentStep() == 0);
     f.game = 5.0; r.Tick();  // esperar done, then clic, tecla, escribir in the same Tick; stops at "3 cuadros"
-    assert(f.Logged("MACKY_GUION paso 1 ok game clock"));
+    assert(f.Logged("MACKY_GUION step 1 ok game clock"));
     assert(f.input.size() == 3 && f.input[0] == "clic 0 100 200" && f.input[1] == "tecla Escape" && f.input[2] == "texto hola");
     assert(r.CurrentStep() == 4);
     f.frames = 2; r.Tick();
@@ -113,30 +132,62 @@ void TestHappyPath() {
     f.draws = 499; r.Tick();
     assert(r.CurrentStep() == 5);
     f.draws = 1400; f.states["listo"] = 0; r.Tick();
-    assert(f.Logged("MACKY_GUION paso 6 ok 1400 draws") && r.CurrentStep() == 6);
+    assert(f.Logged("MACKY_GUION step 6 ok 1400 draws") && r.CurrentStep() == 6);
     f.states["listo"] = 1; r.Tick();
     assert(r.Finished() && !r.Failed());
-    assert(f.Logged("MACKY_GUION paso 8 ok") && f.Logged("MACKY_GUION fin ok 8 pasos"));
+    assert(f.Logged("MACKY_GUION step 8 ok") && f.Logged("MACKY_GUION end ok 8 steps"));
     assert(f.quits == 1);
-    // "fin" comes before quit is asked, so `macky run --until "MACKY_GUION fin"` sees it while the game exits.
-    assert(f.log.back().find("MACKY_GUION fin ok") == 0);
+    // "end" comes before quit is asked, so `macky run --until "MACKY_GUION end"` sees it while the game exits.
+    assert(f.log.back().find("MACKY_GUION end ok") == 0);
     r.Tick();
     assert(f.quits == 1);
 }
 
+void TestEnglishCommands() {
+    Fake f;
+    f.states["game"] = 1;
+    auto steps = MustParse("wait 5s\nclick 100 200\nright_click 5 6\nkey Escape\ntype hola\nwait 3 frames\n"
+                           "wait_draws 500 20s\nwait_state game\nlimit 30s\nquit\n");
+    Runner r("t", steps, f.MakeHooks());
+    assert(f.Logged("MACKY_GUION start 10 steps (t)"));
+    r.Tick();
+    assert(!r.Finished() && r.CurrentStep() == 0 && f.Logged("MACKY_GUION step 1 running wait 5s"));
+    f.game = 4.9; r.Tick();
+    assert(r.CurrentStep() == 0);
+    f.game = 5.0; r.Tick();  // wait done, then click, right_click, key and type in the same Tick
+    assert(f.Logged("MACKY_GUION step 1 ok game clock"));
+    assert(f.input.size() == 4 && f.input[0] == "clic 0 100 200" && f.input[1] == "clic 1 5 6" &&
+           f.input[2] == "tecla Escape" && f.input[3] == "texto hola");
+    assert(r.CurrentStep() == 5);
+    f.frames = 2; r.Tick();
+    assert(r.CurrentStep() == 5);
+    f.frames = 3; r.Tick();
+    assert(f.Logged("MACKY_GUION step 6 ok 3 frames"));
+    assert(r.CurrentStep() == 6);
+    f.draws = 600; r.Tick();
+    assert(r.Finished() && !r.Failed());
+    assert(f.Logged("MACKY_GUION step 7 ok 600 draws"));
+    assert(f.Logged("MACKY_GUION step 8 ok game"));
+    assert(f.Logged("MACKY_GUION step 9 ok 30.0 s"));
+    assert(f.Logged("MACKY_GUION step 10 ok asking the game to quit"));
+    assert(f.Logged("MACKY_GUION end ok 10 steps"));
+    assert(f.quits == 1);
+    assert(f.log.back().find("MACKY_GUION end ok") == 0);
+}
+
 void TestTimeouts() {
-    {   // esperar_log: only lines after the step started, own lines ignored, wall-clock limit
+    {   // wait_log: only lines after the step started, own lines ignored, wall-clock limit
         Fake f;
-        Runner r("t", MustParse("esperar_log \"Present #5\" 10s\n"), f.MakeHooks());
+        Runner r("t", MustParse("wait_log \"Present #5\" 10s\n"), f.MakeHooks());
         r.FeedLogLine("[x86 D3D9 Present #5] before");  // before the step started: not seen
         r.Tick();
-        r.FeedLogLine("MACKY_GUION paso 9 va esperar_log \"Present #5\"");
+        r.FeedLogLine("MACKY_GUION step 9 running wait_log \"Present #5\"");
         f.wall = 5; r.Tick();
         assert(!r.Finished());
         r.FeedLogLine("[x86 D3D9 Present #5] draws=8");
         r.Tick();
         assert(r.Finished() && !r.Failed() && f.Logged("ok line: [x86 D3D9 Present #5] draws=8"));
-        assert(f.quits == 0);  // no 'salir': the game keeps running
+        assert(f.quits == 0);  // no 'quit': the game keeps running
     }
     {
         Fake f;
@@ -145,9 +196,9 @@ void TestTimeouts() {
         f.wall = 9.9; r.Tick();
         assert(!r.Finished());
         f.wall = 10; r.Tick();
-        assert(r.Failed() && f.Logged("MACKY_GUION paso 1 fallo not seen: nunca in 10 s"));
-        assert(f.Logged("MACKY_GUION fin fallo paso 1") && f.quits == 1);
-        assert(!f.Logged("paso 2"));
+        assert(r.Failed() && f.Logged("MACKY_GUION step 1 fail not seen: nunca in 10 s"));
+        assert(f.Logged("MACKY_GUION end fail step 1") && f.quits == 1);
+        assert(!f.Logged("step 2"));
     }
     {   // tope changes the default limit; input not ready yet retries until it is
         Fake f;
@@ -193,7 +244,7 @@ void TestTimeouts() {
         r.Tick(); r.Tick();
         assert(!r.Finished());
         r.Tick();
-        assert(r.Finished() && !r.Failed() && f.Logged("paso 1 ok opened Pleasantview"));
+        assert(r.Finished() && !r.Failed() && f.Logged("step 1 ok opened Pleasantview"));
     }
     {   // missing hooks fail with a clear reason instead of hanging
         Hooks h;
@@ -273,13 +324,27 @@ void TestFromEnv() {
     { std::ofstream(path) << "esperar 1s\nvolar\n"; }
     setenv("MACKY_GUION", path.c_str(), 1);
     assert(FromEnv(f.MakeHooks(), false) == nullptr);
-    assert(f.Logged("line 2: unknown command: volar") && f.Logged("MACKY_GUION fin fallo paso 0") && f.quits == 1);
+    assert(f.Logged("MACKY_GUION fail " + path + " line 2: unknown command: volar"));
+    assert(f.Logged("MACKY_GUION end fail step 0") && f.quits == 1);
     { std::ofstream(path) << "esperar 1s\n"; }
     Fake g;
     auto r = FromEnv(g.MakeHooks(), false);
-    assert(r && g.Logged("MACKY_GUION inicio 1 pasos"));
+    assert(r && g.Logged("MACKY_GUION start 1 steps"));
     unsetenv("MACKY_GUION");
     std::filesystem::remove(path);
+}
+
+void TestStateAliases() {
+    auto x86 = macky::game::X86GuionHooks([] { return static_cast<macky::X86HybridExecutor*>(nullptr); }, [] {});
+    assert(x86.state("game") == 0 && x86.state("juego") == 0);
+    assert(x86.state("drawing") == 0 && x86.state("dibujando") == 0);
+    assert(x86.state("unknown") == -1);
+
+    auto x64 = macky::game::X64GuionHooks([] { return static_cast<macky::X64HybridExecutor*>(nullptr); },
+                                         [](int, int, uint32_t*, float*, float*) { return false; }, [] {});
+    assert(x64.state("game") == 0 && x64.state("juego") == 0);
+    assert(x64.state("drawing") == -1 && x64.state("dibujando") == -1);
+    assert(x64.state("unknown") == -1);
 }
 
 void TestResolveSdlKeyChord() {
@@ -316,10 +381,12 @@ void TestResolveSdlKeyChord() {
 int main() {
     TestParse();
     TestHappyPath();
+    TestEnglishCommands();
     TestTimeouts();
     TestCapture();
     TestExecutorOneShot();
     TestFromEnv();
+    TestStateAliases();
     TestResolveSdlKeyChord();
     std::printf("guion: ok\n");
     return 0;
