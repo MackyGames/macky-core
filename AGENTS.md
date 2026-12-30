@@ -8,6 +8,8 @@ First read the org's general rules in [`../AGENTS.md`](../AGENTS.md). This file 
 
 C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static recompilation with a hybrid fallback), Win32 shims (`kernel32`, `user32`, `advapi32`, `dsound`, `dinput`, `winmm`) and DirectX (DDraw, D3D8, D3D9, DXGI/D3D12) on Metal. Pure C++17 headers in `include/macky/`, implementation in Objective-C++/ARC where Metal or AppKit is involved.
 
+**Translation engine** (*motor de traducción*) is the name for the native ARM64 module `macky_recomp` builds from a game's `.exe` and for how it is built. The static one here is the **base translation engine**: a template each game tunes with what we learn about it, not one engine for every game ([tools/README.md](tools/README.md#macky_recomp-the-whole-exe-to-arm64-in-one-run), *Per-game base*). Write the full term: a bare "engine" means the game's own engine.
+
 | Folder | What is there |
 |---|---|
 | `src/x86_recomp`, `include/macky/x86_*.hpp` | 32-bit x86 interpreter, lifter and hybrid mode |
@@ -21,7 +23,7 @@ C++17 runtime the ports depend on: x86/x64 to ARM64 CPU translation (static reco
 | `src/game_host`, `include/macky/game_launch.hpp`, `game_guest.hpp`, `game_input.hpp`, `x86_game_host.hpp`, `close_flow.hpp`, `sdl_cursor.hpp`, `prepare_screen.hpp`, `boot_screen_d3d9.hpp` | What every game's `main()` repeated, taken from Sims 2: `launch.cfg`, per-exe names, SDL input to `WM_*`, close flow, test-script hooks, services, the "Preparing the game" screen and the boot screen over D3D9. Guide: [docs/game-recipe.md](docs/game-recipe.md) |
 | `src/install`, `include/macky/step_list.hpp`, `step_lines.hpp`, `install.hpp`; `include/macky/prepare_x64.hpp`, `job_gate.hpp`, `x64_recomp/x64_code_capture.hpp` | What a game needs before it can be played, as one list of steps with pause and continue: copy, x64 modules, compile jobs limited by free memory, capture of protected code. Guide: [docs/launcher.md](docs/launcher.md#the-list-of-steps) |
 | `src/shader_prep`, `include/macky/shader_prep.hpp` | Shared "Preparing the game" (`macky::prep`): parallel jobs, metadata manifest, negative cache, memory of compiler crashes with a 60 s cap, identity of the translator and of the converter; D3D9 (MSL) and DXIL paths. Guide: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
-| `tools/` | `macky_formats` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (generates the native `.dylib`), `macky_audio_probe` (one beep per channel of a 5.1 setup), `macky_display_probe` (native full screen: `Direct` or `Composited`, [docs/modo-juego.md](docs/modo-juego.md)), `d3d9_bench`, `analyze_pe`, differential tests |
+| `tools/` | `macky_formats` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (builds a game's translation engine, the native `.dylib`), `macky_audio_probe` (one beep per channel of a 5.1 setup), `macky_display_probe` (native full screen: `Direct` or `Composited`, [docs/modo-juego.md](docs/modo-juego.md)), `d3d9_bench`, `analyze_pe`, differential tests |
 
 ## Where to start here
 
