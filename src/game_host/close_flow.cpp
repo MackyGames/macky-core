@@ -22,11 +22,7 @@ uint64_t SteadyNs() {
 
 std::function<int()> OpenNativeDialog(const std::string& game_title) {
     MsgBoxSpec spec;
-    spec.buttons = {{kIdCancel, nullptr, false}, {kIdAbort, nullptr, true}};
-    const std::string wait_label = L("macky.close.wait");
-    const std::string force_label = L("macky.close.force");
-    spec.buttons[0].label = wait_label.c_str();
-    spec.buttons[1].label = force_label.c_str();
+    spec.buttons = {{kIdCancel, L("macky.close.wait"), false}, {kIdAbort, L("macky.close.force"), true}};
     spec.default_index = 0;      // the safe option
     spec.escape_id = kIdCancel;  // Esc = keep waiting
     spec.icon = MsgBoxIcon::Warning;

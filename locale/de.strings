@@ -97,6 +97,17 @@ macky.close.body = Es ist vielleicht noch beschäftigt oder zeigt gerade seine e
 macky.close.wait = Weiter warten
 macky.close.force = Ohne Speichern beenden
 
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Abbrechen
+macky.dialog.abort = Abbruch
+macky.dialog.retry = Wiederholen
+macky.dialog.ignore = Ignorieren
+macky.dialog.yes = Ja
+macky.dialog.no = Nein
+macky.dialog.try_again = Erneut versuchen
+macky.dialog.continue = Weiter
+
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Deine Kopie
 macky.launcher.step_tools = Apples Tools

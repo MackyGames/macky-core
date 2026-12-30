@@ -96,6 +96,17 @@ macky.close.title = {0} chưa phản hồi yêu cầu đóng
 macky.close.body = Có thể trò chơi vẫn đang bận hoặc đang hiện thông báo lưu của riêng nó. Nếu thoát bây giờ, mọi thứ chưa lưu sẽ bị mất.
 macky.close.wait = Tiếp tục chờ
 macky.close.force = Thoát không lưu
+
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Hủy
+macky.dialog.abort = Hủy bỏ
+macky.dialog.retry = Thử lại
+macky.dialog.ignore = Bỏ qua
+macky.dialog.yes = Có
+macky.dialog.no = Không
+macky.dialog.try_again = Thử lại
+macky.dialog.continue = Tiếp tục
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Bản của bạn
 macky.launcher.step_tools = Công cụ của Apple

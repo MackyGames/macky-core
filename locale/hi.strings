@@ -96,6 +96,17 @@ macky.close.title = {0} ने बंद करने के अनुरोध 
 macky.close.body = हो सकता है यह अभी व्यस्त हो या सेव करने का अपना संदेश दिखा रहा हो। अभी बंद करने पर जो सेव नहीं किया है, वह मिट जाएगा।
 macky.close.wait = इंतज़ार करें
 macky.close.force = सेव किए बिना बंद करें
+
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = ठीक
+macky.dialog.cancel = रद्द करें
+macky.dialog.abort = समाप्त करें
+macky.dialog.retry = फिर कोशिश करें
+macky.dialog.ignore = अनदेखा करें
+macky.dialog.yes = हाँ
+macky.dialog.no = नहीं
+macky.dialog.try_again = फिर से कोशिश करें
+macky.dialog.continue = जारी रखें
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = आपकी कॉपी
 macky.launcher.step_tools = Apple के टूल

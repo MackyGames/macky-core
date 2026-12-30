@@ -1,8 +1,12 @@
 // MessageBox mapping (uType -> buttons / IDs / icon), MACKY_MSGBOX policy and text conversion. No UI.
 #include "macky/host_dialog.hpp"
+#include "macky/locale.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
 
 #define CHECK(cond)                                                                  \
     do {                                                                             \
@@ -18,6 +22,41 @@ static std::vector<int> Ids(const MsgBoxSpec& s) {
     std::vector<int> v;
     for (auto& b : s.buttons) v.push_back(b.id);
     return v;
+}
+
+static std::vector<std::string> Labels(const MsgBoxSpec& s) {
+    std::vector<std::string> v;
+    for (const auto& b : s.buttons) v.push_back(b.label);
+    return v;
+}
+
+// Button labels are interface text: they come from macky::L and follow the active language.
+static void TestLocalizedLabels() {
+    const std::map<std::string, std::string> en = {
+        {"macky.dialog.ok", "OK"},         {"macky.dialog.cancel", "Cancel"},     {"macky.dialog.abort", "Abort"},
+        {"macky.dialog.retry", "Retry"},   {"macky.dialog.ignore", "Ignore"},     {"macky.dialog.yes", "Yes"},
+        {"macky.dialog.no", "No"},         {"macky.dialog.try_again", "Try Again"}, {"macky.dialog.continue", "Continue"},
+    };
+    const std::map<std::string, std::string> es = {
+        {"macky.dialog.ok", "Aceptar"},   {"macky.dialog.cancel", "Cancelar"}, {"macky.dialog.abort", "Anular"},
+        {"macky.dialog.retry", "Reintentar"}, {"macky.dialog.ignore", "Omitir"}, {"macky.dialog.yes", "Sí"},
+        {"macky.dialog.no", "No"},        {"macky.dialog.try_again", "Intentar de nuevo"}, {"macky.dialog.continue", "Continuar"},
+    };
+    const std::map<std::string, std::map<std::string, std::string>> tables = {{"en", en}, {"es", es}};
+    locale::SetTablesForTest("en", "en", tables);
+    CHECK((Labels(DecodeMessageBoxType(0)) == std::vector<std::string>{"OK"}));
+    CHECK((Labels(DecodeMessageBoxType(1)) == std::vector<std::string>{"OK", "Cancel"}));
+    CHECK((Labels(DecodeMessageBoxType(2)) == std::vector<std::string>{"Abort", "Retry", "Ignore"}));
+    CHECK((Labels(DecodeMessageBoxType(3)) == std::vector<std::string>{"Yes", "No", "Cancel"}));
+    CHECK((Labels(DecodeMessageBoxType(4)) == std::vector<std::string>{"Yes", "No"}));
+    CHECK((Labels(DecodeMessageBoxType(5)) == std::vector<std::string>{"Retry", "Cancel"}));
+    CHECK((Labels(DecodeMessageBoxType(6)) == std::vector<std::string>{"Cancel", "Try Again", "Continue"}));
+
+    locale::SetTablesForTest("es", "en", tables);
+    CHECK((Labels(DecodeMessageBoxType(1)) == std::vector<std::string>{"Aceptar", "Cancelar"}));
+    CHECK((Labels(DecodeMessageBoxType(2)) == std::vector<std::string>{"Anular", "Reintentar", "Omitir"}));
+    CHECK((Labels(DecodeMessageBoxType(3)) == std::vector<std::string>{"Sí", "No", "Cancelar"}));
+    CHECK((Labels(DecodeMessageBoxType(6)) == std::vector<std::string>{"Cancelar", "Intentar de nuevo", "Continuar"}));
 }
 
 int main() {
@@ -87,6 +126,8 @@ int main() {
     CHECK(AnsiToUtf8("\xE9") == "\xC3\xA9");                          // e acute
     CHECK(GuestUtf16ToUtf8(u"aé€") == "a\xC3\xA9\xE2\x82\xAC");
     CHECK(GuestUtf16ToUtf8(std::u16string{0xD83D, 0xDE00}) == "\xF0\x9F\x98\x80");
+
+    TestLocalizedLabels();
 
     std::puts("test_host_dialog OK");
     return 0;

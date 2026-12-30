@@ -96,6 +96,17 @@ macky.close.title = {0} kapatma isteğine yanıt vermedi
 macky.close.body = Hâlâ meşgul olabilir veya kendi kaydetme sorusunu gösteriyor olabilir. Şimdi çıkarsan kaydetmediğin her şey kaybolur.
 macky.close.wait = Beklemeye devam et
 macky.close.force = Kaydetmeden çık
+
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = Tamam
+macky.dialog.cancel = Vazgeç
+macky.dialog.abort = Durdur
+macky.dialog.retry = Yeniden dene
+macky.dialog.ignore = Yoksay
+macky.dialog.yes = Evet
+macky.dialog.no = Hayır
+macky.dialog.try_again = Tekrar dene
+macky.dialog.continue = Sürdür
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Kopyan
 macky.launcher.step_tools = Apple araçları

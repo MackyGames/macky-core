@@ -154,6 +154,7 @@ static void TestInitFlow(const fs::path& tmp, const fs::path& locale_dir) {
     CHECK(picks == 1 && r.code == "de" && r.source == "picker" && Current() == "de");
     CHECK(ReadSavedLanguage(o.state_dir) == "de");
     CHECK(macky::L("macky.diag.close") == "Schließen");
+    CHECK(macky::L("macky.dialog.yes") == "Ja" && macky::L("macky.dialog.cancel") == "Abbrechen");
     // Second run: the saved choice is used, the picker stays quiet ("only once").
     r = Init(o);
     CHECK(picks == 1 && r.code == "de" && r.source == "saved");
@@ -164,12 +165,14 @@ static void TestInitFlow(const fs::path& tmp, const fs::path& locale_dir) {
     r = Init(o);
     CHECK(picks == 1 && r.code == "es" && ReadSavedLanguage(o.state_dir).empty());
     CHECK(macky::L("macky.diag.close") == "Cerrar" && Current() == "es");
+    CHECK(macky::L("macky.dialog.yes") == "Sí" && macky::L("macky.dialog.cancel") == "Cancelar");
     // A cancelled/garbled picker answer falls back to the suggestion.
     o.state_dir = (tmp / "init3").string();
     o.system_languages = [] { return V{"vi"}; };
     o.pick = [](const V&, const std::string&) { return std::string("klingon"); };
     r = Init(o);
     CHECK(r.code == "en" && macky::L("macky.diag.close") == "Close");
+    CHECK(macky::L("macky.dialog.yes") == "Yes" && macky::L("macky.dialog.cancel") == "Cancel");
 }
 
 int main() {

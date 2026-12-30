@@ -97,6 +97,17 @@ macky.close.body = Se voi olla vielä kiireinen tai näyttää omaa tallennuskys
 macky.close.wait = Odota vielä
 macky.close.force = Lopeta tallentamatta
 
+# Native MessageBox button labels (Win32 MessageBox / host_dialog.cpp).
+macky.dialog.ok = OK
+macky.dialog.cancel = Peruuta
+macky.dialog.abort = Keskeytä
+macky.dialog.retry = Yritä uudelleen
+macky.dialog.ignore = Ohita
+macky.dialog.yes = Kyllä
+macky.dialog.no = Ei
+macky.dialog.try_again = Yritä uudelleen
+macky.dialog.continue = Jatka
+
 # The launcher every game shares: the steps before the first game.
 macky.launcher.step_copy = Oma kopiosi
 macky.launcher.step_tools = Applen työkalut
