@@ -8,6 +8,10 @@ Part of MackyGames: classic PC games running natively on Macs with Apple Silicon
 
 Plan in [PLAN.md](PLAN.md).
 
+### Tested hardware
+
+Not tested yet. When it is, list the exact Mac (model, chip, RAM) and macOS version, and say plainly which other Macs and macOS versions have **not** been verified (including macOS 26, the minimum target).
+
 ## Build and test
 
 Pending.
@@ -15,6 +19,10 @@ Pending.
 ## How it is built
 
 Rules and decisions in [AGENTS.md](AGENTS.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

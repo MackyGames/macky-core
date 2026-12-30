@@ -6,18 +6,26 @@ Native port of *{title}* for Macs with Apple Silicon, without Wine or Rosetta, b
 
 Phase 0: analysis of the original ([docs/analisis.md](docs/analisis.md)). Plan in [PLAN.md](PLAN.md).
 
+### Tested hardware
+
+Not tested yet. When it is, list the exact Mac (model, chip, RAM) and macOS version, and say plainly which other Macs and macOS versions have **not** been verified (including macOS 26, the minimum target).
+
 ## What you need
 
-- Your copy of *{title}* (edition and store to be confirmed).
+- Your copy of *{title}* (edition and store to be confirmed). No game files are included here.
 - A Mac with Apple Silicon and macOS 26 or later.
 
 ## Build and run
 
-Pending.
+Pending. Build steps live in [docs/building.md](docs/building.md).
 
 ## How it is built
 
 Rules and findings in [AGENTS.md](AGENTS.md). CPU translation, Win32 and DirectX on Metal live in `macky-core`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
