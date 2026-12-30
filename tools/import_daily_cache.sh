@@ -29,7 +29,7 @@
 # (in CI: MACKY_SEED_KEY with the contents; written to a temporary file).
 # Publishing (MACKY_PUBLICAR): r2 (default: wrangler r2 object put to seeds/) | release (gh release, CI) | no.
 # release: one release per exe in MACKY_RELEASE_REPO (owner/repo, default the game's origin) with the fixed
-# tag seed-<sha12>, never marked latest; assets are replaced, version.json and its .sig uploaded last so a
+# tag seed-<sha12>, marked pre-release and never latest; assets are replaced, version.json and its .sig uploaded last so a
 # reader never sees a new signature next to old files.
 set -euo pipefail
 
@@ -90,8 +90,13 @@ publish_release() {
   tag="seed-${sha:0:12}"
   read -r edition exe < <(awk -v s="$sha" '{ sub(/#.*/, "") } tolower($1) == s { print ($2 == "" ? "-" : $2), ($3 == "" ? "-" : $3); exit }' "$repo/data/exe_sha256.txt")
   if ! gh release view "$tag" --repo "$slug" >/dev/null 2>&1; then
-    gh release create "$tag" --repo "$slug" --title "Seed ${sha:0:12} (${edition:--} ${exe:--})" --latest=false \
-      --notes "Signed performance seed for exe $sha (edition ${edition:--}, ${exe:--}). Metadata only: hashes, offsets and edges. Assets are replaced on every import; version.json and version.json.sig go last."
+    local notes
+    printf -v notes '%s\n\n%s' \
+      "> [!NOTE] Internal app data — do not download manually. The app fetches this on its own." \
+      "Signed performance seed for exe $sha (edition ${edition:--}, ${exe:--}). Metadata only: hashes, offsets and edges. Assets are replaced on every import; version.json and version.json.sig go last."
+    gh release create "$tag" --repo "$slug" \
+      --title "[Internal] Performance data — not an app download ($tag)" \
+      --prerelease --latest=false --notes "$notes"
   fi
   local first=() last=()
   for f in "$dir"/*; do
