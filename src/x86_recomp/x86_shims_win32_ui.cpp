@@ -66,6 +66,19 @@ bool TraceCursors() {
     return on;
 }
 
+// MACKY_TRACE_CURSOR only: the file each HCURSOR came from, so SetCursor traces name it.
+std::unordered_map<uint32_t, std::string> g_cursor_names;
+std::string CursorNameLocked(uint32_t h) {
+    if (h == 0u) return "NULL";
+    if (IsSystemCursorHandle(h)) {
+        char b[24];
+        std::snprintf(b, sizeof(b), "IDC %#x", h - kSystemCursorBase);
+        return b;
+    }
+    const auto it = g_cursor_names.find(h);
+    return it != g_cursor_names.end() ? it->second : (g_cursors.count(h) ? "image" : "unknown");
+}
+
 std::string ReadGuestWideUtf8(X86HybridExecutor& exec, uint32_t va) {
     std::string s;
     if (!va) return s;
@@ -118,6 +131,10 @@ uint32_t LoadGuestCursorFile(const std::string& win_path, const char* api) {
                      cur->monochrome ? " 1bpp" : "");
     }
     g_cursors.emplace(h, std::move(cur));
+    if (TraceCursors()) {
+        const size_t slash = win_path.find_last_of("/\\");
+        g_cursor_names[h] = slash == std::string::npos ? win_path : win_path.substr(slash + 1);
+    }
     return h;
 }
 
@@ -973,6 +990,9 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t show = 0; if (!exec.Pop32(cpu, show)) return false;
         std::lock_guard<std::mutex> lock(g_gdi_mu);
         g_show_count += (show ? 1 : -1);
+        if (TraceCursors())
+            std::fprintf(stderr, "[x86 cursor] ShowCursor(%u) -> %d ret=0x%08x\n", show ? 1u : 0u, g_show_count,
+                         exec.ImportReturnAddress());
         PublishHostCursorVisibility(g_show_count >= 0 && g_current_cursor != 0u);
         cpu.regs[0] = static_cast<uint32_t>(g_show_count); return true;
     });
@@ -1015,6 +1035,9 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         std::lock_guard<std::mutex> lock(g_gdi_mu);
         const uint32_t prev = g_current_cursor;
         g_current_cursor = h;
+        if (TraceCursors() && h != prev)
+            std::fprintf(stderr, "[x86 cursor] SetCursor(%#x %s) prev=%#x show=%d ret=0x%08x\n", h, CursorNameLocked(h).c_str(), prev,
+                         g_show_count, exec.ImportReturnAddress());
         // Republish also when a device cursor took the pointer since: the game choosing a USER32
         // cursor again (even the same one) hands it back.
         if (h != prev || g_published_d3d_generation != HostCursorD3DGeneration()) PublishCurrentCursorLocked();

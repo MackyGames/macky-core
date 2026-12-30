@@ -43,6 +43,11 @@ bool g_d3d9_pv_scalar = false;
 namespace {
 
 using Handler = X86HybridExecutor::ImportHandler;
+// MACKY_TRACE_CURSOR: the device cursor calls too (USER32's side is in x86_shims_win32_ui.cpp).
+bool TraceDeviceCursor() {
+    static const bool on = std::getenv("MACKY_TRACE_CURSOR") != nullptr;
+    return on;
+}
 using Body = std::function<uint32_t(X86HybridExecutor&, const uint32_t*)>;
 
 constexpr uint32_t kOk = 0u;
@@ -4849,7 +4854,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[10] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         constexpr uint32_t kFmtA8R8G8B8 = 21u;
         Res* r = b->Find(a[3]);
-        if (!r || r->kind != Kind::Surface || r->format != kFmtA8R8G8B8) return kInvalidCall;
+        if (!r || r->kind != Kind::Surface || r->format != kFmtA8R8G8B8) {
+            if (TraceDeviceCursor())
+                std::fprintf(stderr, "[x86 D3D9] SetCursorProperties(%u, %u, %#x) rejected: %s\n", a[1], a[2], a[3],
+                             !r ? "unknown object" : r->kind != Kind::Surface ? "not a surface" : "format is not A8R8G8B8");
+            return kInvalidCall;
+        }
         const SubRef sub = SurfaceSub(*b, a[3]);
         if (!sub.owner) return kInvalidCall;
         const std::vector<uint8_t> pixels = SubHost(*b, sub); // copy: includes a pending lock / render
@@ -4870,6 +4880,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[12] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // ShowCursor(bShow) -> previous
         const uint32_t prev = b->dev.cursor_visible;
         b->dev.cursor_visible = a[1] ? 1u : 0u;
+        if (TraceDeviceCursor()) std::fprintf(stderr, "[x86 D3D9] ShowCursor(%u) prev=%u\n", a[1] ? 1u : 0u, prev);
         PublishD3DCursorVisibility(a[1] != 0);
         return prev;
     });
