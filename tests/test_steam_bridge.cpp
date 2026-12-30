@@ -1,8 +1,8 @@
-// Pruebas de steam_bridge. La lógica se ejercita contra un cliente falso con el mismo layout de
-// vtable que steamclient.dylib; el cliente real solo se toca en dos casos:
-//   - MachOArchitectures sobre el steamclient.dylib instalado (si existe).
-//   - MACKY_STEAM_LIVE=1: Init real contra Steam abierto (SteamAppId o steam_appid.txt en
-//     MACKY_STEAM_APP_DIR). Sin esa variable se omite: no se puede asumir Steam abierto en CI.
+// steam_bridge tests. The logic runs against a fake client with the same vtable layout as
+// steamclient.dylib; the real client is touched in only two cases:
+//   - MachOArchitectures on the installed steamclient.dylib (if present).
+//   - MACKY_STEAM_LIVE=1: real Init against a running Steam (SteamAppId or steam_appid.txt in
+//     MACKY_STEAM_APP_DIR). Skipped without that variable: CI cannot assume Steam is running.
 
 #include "macky/steam_bridge/steam_bridge.hpp"
 
@@ -24,8 +24,8 @@ namespace sb = macky::steam_bridge;
 
 namespace {
 
-// ---------------------------------------------------------------- cliente falso
-// Mismo layout de vtables que usa steam_api64.dll de AoMRT (ver índices en steam_bridge.cpp).
+// ---------------------------------------------------------------- fake client
+// Same vtable layout used by AoMRT's steam_api64.dll (see the indices in steam_bridge.cpp).
 struct FakeObject {
     void** vtable;
 };
@@ -103,10 +103,10 @@ bool BIsSubscribedApp(void*, sb::AppId_t id) { g.last_subscribed_query = id; ret
 sb::AppId_t GetAppID(void*) { return g.app_id; }
 
 void* FakeCreateInterface(const char* v, int32_t* rc) {
-    assert(rc == nullptr);  // el original pasa NULL (xor edx, edx en 0x13b408ef5)
+    assert(rc == nullptr);  // the original passes NULL (xor edx, edx at 0x13b408ef5)
     if (!g.create_ok) return nullptr;
     if (std::strcmp(v, "SteamClient021") == 0) return &g.client;
-    if (std::strncmp(v, "SteamClient", 11) == 0) return nullptr;  // solo se pide la 021
+    if (std::strncmp(v, "SteamClient", 11) == 0) return nullptr;  // only 021 is requested
     return &g.generic_token;
 }
 bool FakeGetCallback(sb::HSteamPipe p, sb::CallbackMsg* out) {
@@ -144,7 +144,7 @@ sb::ClientLibrary FakeLibrary() {
     lib.free_last_callback = FakeFreeLast;
     lib.get_api_call_result = FakeGetCallResult;
     lib.notify_missing_interface = FakeNotifyMissing;
-    return lib;  // is_known_interface: nullptr, como el steamclient.dylib arm64 real
+    return lib;  // is_known_interface: nullptr, like the real arm64 steamclient.dylib
 }
 
 void ResetFake() {
@@ -217,12 +217,12 @@ void ConfigureFake(const fs::path& app_dir) {
     sb::Configure(cfg);
 }
 
-// ---------------------------------------------------------------- pruebas
+// ---------------------------------------------------------------- tests
 void TestRealSteamClientArchitecture() {
     const std::string path = sb::DefaultSteamClientPath();
     const auto archs = sb::MachOArchitectures(path);
     if (archs.empty()) {
-        std::cout << "  (sin steamclient.dylib en " << path << "; se omite)\n";
+        std::cout << "  (no steamclient.dylib at " << path << "; skipped)\n";
         return;
     }
     std::cout << "  steamclient.dylib:";
@@ -232,7 +232,7 @@ void TestRealSteamClientArchitecture() {
     assert(sb::MachOArchitectures("/etc/hosts").empty());
 }
 
-// 0x13b406e2b: si no se carga el módulo o no hay SteamClient021, el original devuelve 1.
+// 0x13b406e2b: if the module does not load or there is no SteamClient021, the original returns 1.
 void TestMissingClientIsHonest() {
     const fs::path dir = MakeAppDir("1934680");
     sb::SteamAPI_Shutdown();
@@ -255,7 +255,7 @@ void TestMissingClientIsHonest() {
     assert(std::strcmp(err, "No SteamClient021") == 0);
 }
 
-// El AppID sale de ISteamUtils010::GetAppID (0x13b407091), no del puente.
+// The AppID comes from ISteamUtils010::GetAppID (0x13b407091), not from the bridge.
 void TestNoAppId() {
     ConfigureFake(MakeAppDir(nullptr));
     g.app_id = 0;
@@ -265,7 +265,7 @@ void TestNoAppId() {
     assert(!sb::GetStatus().initialized);
     assert(g.released_users == 1 && g.released_pipes == 1 && g.shutdown_if_closed == 1);
 
-    // Sin steam_appid.txt pero el cliente sí conoce el AppID: Init sigue.
+    // No steam_appid.txt but the client knows the AppID: Init carries on.
     ConfigureFake(MakeAppDir(nullptr));
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::OK);
     assert(sb::GetStatus().app_id == 1934680);
@@ -275,7 +275,7 @@ void TestNoAppId() {
 void TestInitOwned() {
     ConfigureFake(MakeAppDir("1934680"));
     sb::SteamErrMsg err{};
-    // Sin Steam_IsKnownInterface en el cliente, la lista no se valida (0x13b406f1c).
+    // Without Steam_IsKnownInterface in the client, the list is not validated (0x13b406f1c).
     const char versions[] = "SteamUser023\0SteamFriends999\0";
     assert(sb::SteamInternal_SteamAPI_Init(versions, &err) == sb::InitResult::OK);
     assert(err[0] == '\0');
@@ -284,7 +284,7 @@ void TestInitOwned() {
     assert(st.app_id == 1934680 && g.last_subscribed_query == 1934680);
     assert(st.steam_id == g.steam_id);
     assert(st.client_interface == "SteamClient021");
-    // GetISteamUser recibe (pipe, user) como en 0x13b407014.
+    // GetISteamUser receives (pipe, user) as at 0x13b407014.
     assert(g.last_get_user_args.first == g.pipe && g.last_get_user_args.second == g.user);
     assert(std::strcmp(std::getenv("SteamAppId"), "1934680") == 0);
     assert(std::strcmp(std::getenv("SteamGameId"), "1934680") == 0);
@@ -292,7 +292,7 @@ void TestInitOwned() {
     assert(sb::SteamAPI_GetHSteamUser() == g.user);
     assert(sb::SteamInternal_FindOrCreateUserInterface(g.user, "SteamFriends017") == &g.generic_token);
     assert(g.last_generic_user == g.user);
-    // El usuario pasa sin validar (0x13b408f1c).
+    // The user is passed unvalidated (0x13b408f1c).
     assert(sb::SteamInternal_FindOrCreateUserInterface(0, "SteamFriends017") == &g.generic_token);
     assert(g.last_generic_user == 0);
     assert(sb::SteamInternal_FindOrCreateUserInterface(g.user, nullptr) == nullptr);
@@ -300,10 +300,10 @@ void TestInitOwned() {
     assert(sb::SteamInternal_FindOrCreateUserInterface(g.user, "SteamFoo001") == nullptr);
     assert(g.notified_missing == std::vector<std::string>{"SteamFoo001"});
     g.missing_ifaces.clear();
-    // CreateInterface va directo al CreateInterface del cliente con cualquier versión.
+    // CreateInterface goes straight to the client's CreateInterface with any version.
     assert(sb::SteamInternal_CreateInterface("SteamUtils010") == &g.generic_token);
     assert(sb::SteamInternal_CreateInterface("SteamClient021") == &g.client);
-    // Segunda llamada: ya hay cliente, no reconecta.
+    // Second call: there is already a client, no reconnect.
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::OK);
     assert(g.connect_calls == 1);
 
@@ -313,7 +313,7 @@ void TestInitOwned() {
     assert(sb::SteamAPI_GetHSteamUser() == 0);
     assert(sb::SteamInternal_CreateInterface("SteamUtils010") == nullptr);
     assert(sb::SteamInternal_FindOrCreateUserInterface(g.user, "SteamFriends017") == nullptr);
-    // Shutdown repetido: el original no tiene chequeo, pero sin cliente no llama a nada.
+    // Repeated Shutdown: the original has no check, but without a client it calls nothing.
     sb::SteamAPI_Shutdown();
     assert(g.released_pipes == 1 && g.shutdown_if_closed == 1);
 }
@@ -323,9 +323,9 @@ void TestNotOwnedFails() {
     g.owns = false;
     sb::SteamErrMsg err{};
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::FailedGeneric);
-    assert(std::strstr(err, "no posee"));
+    assert(std::strstr(err, "does not own"));
     assert(!sb::GetStatus().initialized && sb::SteamAPI_GetHSteamUser() == 0);
-    assert(g.released_users == 1 && g.released_pipes == 1);  // no deja la conexión colgada
+    assert(g.released_users == 1 && g.released_pipes == 1);  // does not leave the connection dangling
 }
 
 void TestNotLoggedOnFails() {
@@ -344,7 +344,7 @@ void TestSteamNotRunning() {
     assert(std::strstr(err, "Steam is probably not running"));
     assert(g.released_pipes == 0);
 
-    // ConnectToGlobalUser falla: 1, y el pipe se libera dos veces (0x13b4073ab + Shutdown).
+    // ConnectToGlobalUser fails: 1, and the pipe is released twice (0x13b4073ab + Shutdown).
     ConfigureFake(MakeAppDir("1934680"));
     g.user = 0;
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::FailedGeneric);
@@ -399,7 +399,7 @@ void TestCallbacks() {
     sb::SteamErrMsg err{};
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::OK);
 
-    // Estáticos: el registro doble deja una entrada huérfana para siempre (igual que el original).
+    // Statics: the double registration leaves an orphan entry forever (same as the original).
     static Recorder rec;
     static sb::CallbackTarget target{&rec, RecRun, RecResult};
     sb::SteamAPI_RegisterCallback(&target, 304);  // PersonaStateChange_t
@@ -408,16 +408,16 @@ void TestCallbacks() {
     int32_t payload = 42;
     PushCallback(304, &payload, sizeof(payload));
     int32_t other = 9;
-    PushCallback(331, &other, sizeof(other));  // nadie escucha: se libera igual
+    PushCallback(331, &other, sizeof(other));  // nobody listens: released anyway
     sb::SteamAPI_RunCallbacks();
     assert(rec.runs == std::vector<int32_t>{42});
     assert(g.freed == 2 && g.queue.empty());
-    // El parámetro se pone en cero antes de liberarlo (0x13b4047fe).
+    // The parameter is zeroed before it is freed (0x13b4047fe).
     int32_t zeroed = -1;
     std::memcpy(&zeroed, g.payloads[0].data(), sizeof(zeroed));
     assert(zeroed == 0);
 
-    // Registro doble: dos entradas. Unregister borra una y apaga el bit0; el segundo no hace nada.
+    // Double registration: two entries. Unregister erases one and clears bit0; the second does nothing.
     sb::SteamAPI_RegisterCallback(&target, 304);
     PushCallback(304, &payload, sizeof(payload));
     sb::SteamAPI_RunCallbacks();
@@ -427,14 +427,14 @@ void TestCallbacks() {
     sb::SteamAPI_UnregisterCallback(&target);
     PushCallback(304, &payload, sizeof(payload));
     sb::SteamAPI_RunCallbacks();
-    assert(rec.runs.size() == 4);  // queda una entrada huérfana, como en 0x13b404127
-    sb::SteamAPI_RegisterCallback(&target, 304);  // 2 entradas
-    sb::SteamAPI_UnregisterCallback(&target);     // vuelve a 1: la huérfana no se puede quitar
+    assert(rec.runs.size() == 4);  // one orphan entry remains, as at 0x13b404127
+    sb::SteamAPI_RegisterCallback(&target, 304);  // 2 entries
+    sb::SteamAPI_UnregisterCallback(&target);     // back to 1: the orphan cannot be removed
     PushCallback(304, &payload, sizeof(payload));
     sb::SteamAPI_RunCallbacks();
     assert(rec.runs.size() == 5);
 
-    // Bit "game server": el despacho de cliente lo salta (0x13b4042e0).
+    // "Game server" bit: client dispatch skips it (0x13b4042e0).
     Recorder gs;
     sb::CallbackTarget gs_target{&gs, RecRun, nullptr};
     gs_target.flags = sb::kCallbackFlagGameServer;
@@ -446,7 +446,7 @@ void TestCallbacks() {
     sb::SteamAPI_Shutdown();
 }
 
-// Un callback que quita al siguiente del mismo id durante el despacho: el cursor vivo lo salta.
+// A callback that removes the next one with the same id during dispatch: the live cursor skips it.
 Recorder g_first, g_second;
 sb::CallbackTarget g_second_target{&g_second, RecRun, nullptr};
 void RunAndUnregisterSecond(void* key, void* param) {
@@ -458,7 +458,7 @@ void Reentrant(void*, void*) {
     ++g_depth;
     g_max_depth = std::max(g_max_depth, g_depth);
     ++g_reentrant_runs;
-    sb::SteamAPI_RunCallbacks();  // no debe despachar en anidado
+    sb::SteamAPI_RunCallbacks();  // must not dispatch when nested
     --g_depth;
 }
 
@@ -492,8 +492,8 @@ void TestCallResults() {
 
     Recorder rec;
     sb::CallbackTarget target{&rec, RecRun, RecResult, RecSize};
-    target.callback_id = 1101;  // m_iCallback del resultado esperado, lo fija el CCallResult
-    // Un CCallback del juego para 703 también lo recibe: el handler interno es uno más.
+    target.callback_id = 1101;  // m_iCallback of the expected result, set by the CCallResult
+    // A game CCallback for 703 also receives it: the internal handler is just one more.
     Recorder watcher;
     sb::CallbackTarget watch703{&watcher, RecRun, nullptr};
     sb::SteamAPI_RegisterCallback(&watch703, sb::kSteamAPICallCompletedId);
@@ -502,7 +502,7 @@ void TestCallResults() {
     int32_t result_value = 1234;
     g.call_result_data.assign(reinterpret_cast<uint8_t*>(&result_value),
                               reinterpret_cast<uint8_t*>(&result_value) + sizeof(result_value));
-    // El 703 trae otro id y otro tamaño: el original usa los del objeto (0x13b404556/0x13b404559).
+    // The 703 carries another id and size: the original uses the object's (0x13b404556/0x13b404559).
     sb::SteamAPICallCompleted done{0x77, 9999, 64};
     PushCallback(sb::kSteamAPICallCompletedId, &done, sizeof(done));
     PushCallback(sb::kSteamAPICallCompletedId, &done, sizeof(done));
@@ -514,16 +514,16 @@ void TestCallResults() {
     assert(watcher.runs.size() == 2);
     assert(g.queue.empty());
 
-    // Desregistrado antes de completar: no llega.
+    // Unregistered before completing: never arrives.
     sb::SteamAPI_RegisterCallResult(&target, 0x88);
     sb::SteamAPI_RegisterCallResult(&target, 0x88);
-    sb::SteamAPI_UnregisterCallResult(&target, 0x88);  // borra todas las entradas
+    sb::SteamAPI_UnregisterCallResult(&target, 0x88);  // erases all entries
     done.async_call = 0x88;
     PushCallback(sb::kSteamAPICallCompletedId, &done, sizeof(done));
     sb::SteamAPI_RunCallbacks();
     assert(rec.results.size() == 1);
 
-    // io_failure es solo bFailed; el bool que devuelve GetAPICallResult se descarta.
+    // io_failure is just bFailed; the bool GetAPICallResult returns is discarded.
     sb::SteamAPI_RegisterCallResult(&target, 0x99);
     g.call_result_return = false;
     done.async_call = 0x99;
@@ -539,7 +539,7 @@ void TestCallResults() {
     assert(rec.results.size() == 3 && rec.results[2].second);
     g.call_result_failed = false;
 
-    // Dos objetos con el mismo handle: una sola lectura, los dos reciben el resultado.
+    // Two objects with the same handle: a single read, both receive the result.
     Recorder rec2;
     sb::CallbackTarget target2{&rec2, RecRun, RecResult, RecSize};
     target2.callback_id = 1101;
@@ -552,13 +552,13 @@ void TestCallResults() {
     assert(g.call_result_reads == reads + 1);
     assert(rec.results.size() == 4 && rec2.results.size() == 1 && rec2.last_value == 1234);
 
-    // El handle 0 se acepta (el original no lo filtra) y nunca completa.
+    // Handle 0 is accepted (the original does not filter it) and never completes.
     sb::SteamAPI_RegisterCallResult(&target, 0);
     sb::SteamAPI_UnregisterCallResult(&target, 0);
     sb::SteamAPI_UnregisterCallback(&watch703);
 
     sb::SteamAPI_Shutdown();
-    // Sin pipe, RunCallbacks no toca el cliente (0x13b4088d6).
+    // Without a pipe, RunCallbacks does not touch the client (0x13b4088d6).
     int32_t payload = 1;
     PushCallback(304, &payload, sizeof(payload));
     sb::SteamAPI_RunCallbacks();
@@ -571,8 +571,8 @@ void FillContext(void* ctx) {
     *static_cast<void**>(ctx) = sb::SteamInternal_FindOrCreateUserInterface(sb::SteamAPI_GetHSteamUser(), "SteamUser023");
 }
 
-// Contador global [0x13b449838]: sube al cargar el módulo en Init (0x13b4068df) y en Shutdown
-// si el módulo estaba cargado (0x13b408b89). ContextInit compara y rellena con fn(data+0x10).
+// Global counter [0x13b449838]: goes up when Init loads the module (0x13b4068df) and in Shutdown
+// if the module was loaded (0x13b408b89). ContextInit compares and refills with fn(data+0x10).
 void TestContextInit() {
     ConfigureFake(MakeAppDir("1934680"));
     struct {
@@ -588,12 +588,12 @@ void TestContextInit() {
     assert(g_ctx_fills == 1 && data.ctx[0] == &g.generic_token);
     const uintptr_t gen = data.counter;
     sb::SteamInternal_ContextInit(&data);
-    assert(g_ctx_fills == 1 && data.counter == gen);  // misma generación: no se recalcula
+    assert(g_ctx_fills == 1 && data.counter == gen);  // same generation: not recomputed
 
     sb::SteamAPI_Shutdown();  // +1
     sb::SteamInternal_ContextInit(&data);
     assert(g_ctx_fills == 2 && data.counter == gen + 1 && data.ctx[0] == nullptr);
-    sb::SteamAPI_Shutdown();  // sin módulo cargado: no sube
+    sb::SteamAPI_Shutdown();  // no module loaded: does not go up
     sb::SteamInternal_ContextInit(&data);
     assert(g_ctx_fills == 2);
 
@@ -602,8 +602,8 @@ void TestContextInit() {
     assert(g_ctx_fills == 3 && data.counter == gen + 2 && data.ctx[0] == &g.generic_token);
     sb::SteamAPI_Shutdown();
 
-    // Un Init fallido carga el módulo y llama a Shutdown: dos generaciones.
-    const uintptr_t before = data.counter + 1;  // el Shutdown anterior ya subió una
+    // A failed Init loads the module and calls Shutdown: two generations.
+    const uintptr_t before = data.counter + 1;  // the previous Shutdown already added one
     g.pipe = 0;
     assert(sb::SteamInternal_SteamAPI_Init(nullptr, &err) == sb::InitResult::NoSteamClient);
     g.pipe = 7;
@@ -623,16 +623,16 @@ void TestRestartAppIfNecessary() {
     cfg.app_dir = MakeAppDir("1934680").string();
     sb::Configure(cfg);
     assert(!sb::SteamAPI_RestartAppIfNecessary(0));        // 0x13b408390
-    assert(!sb::SteamAPI_RestartAppIfNecessary(1934680));  // steam_appid.txt: sigue
+    assert(!sb::SteamAPI_RestartAppIfNecessary(1934680));  // steam_appid.txt: carry on
     assert(urls.empty());
 
-    cfg.app_dir = MakeAppDir("0").string();  // atoi == 0: no cuenta
+    cfg.app_dir = MakeAppDir("0").string();  // atoi == 0: does not count
     sb::Configure(cfg);
-    setenv("SteamAppId", "1934680", 1);  // lanzado por Steam
+    setenv("SteamAppId", "1934680", 1);  // launched by Steam
     assert(!sb::SteamAPI_RestartAppIfNecessary(1934680));
     setenv("SteamAppId", "0", 1);
     assert(sb::SteamAPI_RestartAppIfNecessary(1934680));
-    setenv("SteamAppId", std::string(32, '1').c_str(), 1);  // > 31 caracteres: se ignora
+    setenv("SteamAppId", std::string(32, '1').c_str(), 1);  // > 31 characters: ignored
     assert(sb::SteamAPI_RestartAppIfNecessary(1934680));
     unsetenv("SteamAppId");
     assert(urls.size() == 2 && urls[0] == "steam://run/1934680");
@@ -650,7 +650,7 @@ void TestRestartAppIfNecessary() {
 void TestLiveSteamClient() {
     const char* live = std::getenv("MACKY_STEAM_LIVE");
     if (!live || std::strcmp(live, "1") != 0) {
-        std::cout << "  (MACKY_STEAM_LIVE!=1; se omite la conexión con el Steam real)\n";
+        std::cout << "  (MACKY_STEAM_LIVE!=1; skipping the connection to the real Steam)\n";
         return;
     }
     sb::SteamAPI_Shutdown();
@@ -675,8 +675,24 @@ void TestLiveSteamClient() {
 
 }  // namespace
 
+void TestOwnedApps() {
+    ConfigureFake(MakeAppDir("1934680"));
+    sb::Config cfg;
+    cfg.injected_library = &g_lib;
+    const auto all = sb::OwnedApps({10, 20}, cfg);
+    assert(all && *all == (std::vector<sb::AppId_t>{10, 20}));
+    g.owns = false;
+    const auto none = sb::OwnedApps({10, 20}, cfg);
+    assert(none && none->empty());  // owns none, and Steam said so
+    assert(!sb::GetStatus().initialized && !std::getenv("SteamAppId"));  // asking is not playing
+    cfg.injected_library = nullptr;
+    cfg.steamclient_path = "/no/steamclient.dylib";
+    assert(!sb::OwnedApps({10}, cfg));  // no answer is not "none"
+}
+
 int main() {
     std::cout << "steam_bridge:\n";
+    TestOwnedApps();
     TestRealSteamClientArchitecture();
     TestMissingClientIsHonest();
     TestNoAppId();

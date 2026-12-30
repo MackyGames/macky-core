@@ -367,11 +367,11 @@ void KeyStateTable::OnInputMessage(uint32_t message, uint32_t wparam, uint32_t l
         case WM_KEYUP: case WM_SYSKEYUP:
             set(SpecificVk(wparam & 0xFFu, lparam), false);
             break;
-        case WM_LBUTTONDOWN: down_[VK_LBUTTON] = 1; break;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: down_[VK_LBUTTON] = 1; break;
         case WM_LBUTTONUP: down_[VK_LBUTTON] = 0; break;
-        case WM_RBUTTONDOWN: down_[VK_RBUTTON] = 1; break;
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: down_[VK_RBUTTON] = 1; break;
         case WM_RBUTTONUP: down_[VK_RBUTTON] = 0; break;
-        case WM_MBUTTONDOWN: down_[VK_MBUTTON] = 1; break;
+        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: down_[VK_MBUTTON] = 1; break;
         case WM_MBUTTONUP: down_[VK_MBUTTON] = 0; break;
         case WM_ACTIVATEAPP:
             if (wparam == 0) ReleaseAll();

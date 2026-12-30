@@ -49,8 +49,10 @@ constexpr uint32_t WM_NULL = 0x0000, WM_CREATE = 0x0001, WM_DESTROY = 0x0002, WM
                    WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_RBUTTONDOWN = 0x0204,
                    WM_RBUTTONUP = 0x0205, WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208, WM_MOUSEWHEEL = 0x020A,
                    WM_XBUTTONDOWN = 0x020B, WM_XBUTTONUP = 0x020C, WM_MOUSEHWHEEL = 0x020E, WM_MOUSELAST = 0x020E,
-                   WM_CAPTURECHANGED = 0x0215, WM_MOUSEHOVER = 0x02A1, WM_MOUSELEAVE = 0x02A3, WM_USER = 0x0400;
+                   WM_CAPTURECHANGED = 0x0215, WM_MOUSEHOVER = 0x02A1, WM_MOUSELEAVE = 0x02A3, WM_USER = 0x0400,
+                   WM_LBUTTONDBLCLK = 0x0203, WM_RBUTTONDBLCLK = 0x0206, WM_MBUTTONDBLCLK = 0x0209;
 constexpr uint32_t WM_QUERYENDSESSION = 0x0011, WM_QUERYOPEN = 0x0013, WM_MOUSEACTIVATE = 0x0021,
+                   WM_ENTERSIZEMOVE = 0x0231, WM_EXITSIZEMOVE = 0x0232,
                    WM_WINDOWPOSCHANGING = 0x0046, WM_WINDOWPOSCHANGED = 0x0047, WM_NOTIFYFORMAT = 0x0055,
                    WM_NCPAINT = 0x0085, WM_DRAWCLIPBOARD = 0x0308, WM_CHANGECBCHAIN = 0x030D;
 constexpr uint32_t WS_POPUP = 0x80000000u, WS_CHILD = 0x40000000u, WS_VISIBLE = 0x10000000u,
@@ -63,6 +65,11 @@ constexpr uint32_t SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x00
                    SWP_HIDEWINDOW = 0x0080, SWP_NOSENDCHANGING = 0x0400, SWP_NOCLIENTSIZE = 0x0800,
                    SWP_NOCLIENTMOVE = 0x1000, SWP_STATECHANGED = 0x8000;
 constexpr uint32_t PM_REMOVE = 0x0001;
+constexpr uint32_t CS_DBLCLKS = 0x0008;
+constexpr uint32_t kDoubleClickMs = 500; // GetDoubleClickTime
+// How far the second press may land. Windows takes half of SM_CXDOUBLECLK (4 pixels) at 96 dpi; twice that, because one
+// point of a Retina screen is about two guest pixels.
+constexpr int32_t kDoubleClickSlop = 4;
 constexpr uint32_t HTNOWHERE = 0, HTCLIENT = 1, HTCAPTION = 2;
 constexpr uint32_t SC_MINIMIZE = 0xF020u, SC_MAXIMIZE = 0xF030u, SC_CLOSE = 0xF060u, SC_RESTORE = 0xF120u;
 // TrackMouseEvent dwFlags.
@@ -117,6 +124,7 @@ public:
     struct Event {
         uint32_t message = 0;
         uint64_t wparam = 0, lparam = 0;
+        uint64_t host_ms = 0; // when it was posted: a slow frame must not stretch a double click
     };
     void Post(uint32_t message, uint64_t wparam, uint64_t lparam);
     void Drain(std::vector<Event>& out);
@@ -175,6 +183,10 @@ struct HostWindowHooks {
     std::function<void(uint64_t hwnd, const std::string& title_utf8)> set_title;      // optional
     std::function<void(uint64_t hwnd, uint32_t style, uint32_t ex_style)> set_style;   // optional
     std::function<void(uint64_t hwnd)> activate;                                       // optional
+    // The guest's swap chain went to / left full screen (IDXGISwapChain::SetFullscreenState, or
+    // DXGI's Alt+Enter): the host may take the top-level window to native macOS full screen and
+    // back. Optional; without it the state is only remembered and the window stays as it is.
+    std::function<void(uint64_t hwnd, bool fullscreen)> set_fullscreen;
     // Cursor: warp (SetCursorPos) and confinement (ClipCursor; clipped == false releases it).
     std::function<void(int32_t x, int32_t y)> set_cursor_pos;
     std::function<void(bool clipped, int32_t left, int32_t top, int32_t right, int32_t bottom)> clip_cursor;
@@ -392,6 +404,7 @@ private:
     // guest windows in one process, TME_LEAVE on a window the pointer is not over is not sent at once
     // (Windows would). Fine for one game window; per-window hit testing would be needed otherwise.
     bool mouse_inside_ = true;
+    struct { uint32_t message = 0; uint64_t hwnd = 0, host_ms = 0, lparam = 0; } last_press_; // for WM_xBUTTONDBLCLK
     std::map<uint32_t, MouseTrack> tracks_;              // tid -> tracked window
     std::map<std::string, uint32_t> registered_messages_; // lower-case name -> id
     uint32_t next_registered_message_ = 0xC000u;
@@ -463,7 +476,22 @@ public:
     void SetData(uint32_t format, std::vector<uint8_t> bytes);
     bool GetData(uint32_t format, std::vector<uint8_t>* out);
     bool HasFormat(uint32_t format);
+    // Copies made outside the guest (another Mac app). Windows sends WM_DRAWCLIPBOARD to the viewer
+    // chain for any program's copy, and games such as Sims 2 paste from the copy they cached on that
+    // message, so the executor's message pump asks for these and notifies the chain:
+    // - HostPollDue: true at most once per poll interval (real time, `now_ms`), so the pump reads
+    //   the host counter a few times a second, not on every PeekMessage.
+    // - TakeHostChange: true once per host counter value the guest has not seen. The guest's own
+    //   writes (SetText) and NoteHostChange (e.g. a new viewer, which gets WM_DRAWCLIPBOARD anyway)
+    //   count as seen. The first call only takes the baseline. Custom text hooks without a counter
+    //   never report a change.
+    static constexpr uint32_t kHostPollMs = 250;
+    bool HostPollDue(uint64_t now_ms);
+    bool TakeHostChange(const HostWindowHooks& hooks);
+    void NoteHostChange(const HostWindowHooks& hooks);
+    void SetHostPollIntervalMs(uint32_t ms); // tests
 private:
+    void MarkHostSeen(int64_t count);
     std::mutex mu_;
     uint32_t open_tid_ = 0;
     uint64_t open_hwnd_ = 0;
@@ -471,6 +499,11 @@ private:
     bool changed_ = false;
     std::map<uint32_t, std::vector<uint8_t>> data_;
     std::vector<uint64_t> viewers_;
+    bool host_known_ = false;   // host_seen_ holds a baseline
+    int64_t host_seen_ = 0;     // host counter the guest has heard of
+    bool host_polled_ = false;
+    uint64_t host_polled_ms_ = 0;
+    uint32_t host_poll_ms_ = kHostPollMs;
 };
 
 // NSPasteboard (win32_clipboard.mm). False when there is no text.

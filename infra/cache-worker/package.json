@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Recibe caché compartida opt-in de los juegos de MackyGames y la guarda en R2",
+  "description": "Receives the opt-in shared cache of the MackyGames games and stores it in R2",
   "scripts": {
     "test": "vitest run",
     "dev": "wrangler dev --local",
@@ -11,9 +11,12 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.2",
-    "@cloudflare/workers-types": "5.20261129.1",
-    "typescript": "5.9.3",
-    "vitest": "4.1.0",
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
     "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "ws": "8.23.2"
   }
 }

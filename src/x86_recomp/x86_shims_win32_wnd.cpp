@@ -15,6 +15,7 @@
 // window follows through HostWindowHooks (create / move / show / destroy / activate / title).
 
 #include "x86_shims_win32_wnd.hpp"
+#include "x86_shims_ui_system.hpp"
 
 #include "macky/win32_keyboard.hpp"
 #include "macky/win32_system.hpp"
@@ -171,6 +172,7 @@ bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t
                  bool remove, Message& out) {
     // The host reads this counter to tell a guest that still pumps messages from a hung one.
     if (wm.HasVisibleWindow(tid)) e.NoteMessagePump();
+    PollHostClipboard(e); // another Mac app copied: WM_DRAWCLIPBOARD to the viewer chain, as on Windows
     const uint64_t filter = hwnd_filter == 0xFFFFFFFFu ? ~0ull : hwnd_filter;
     WindowManager::InputFilter input_filter;
     if (e.HasHostInputFilter()) {

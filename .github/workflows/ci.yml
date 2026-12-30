@@ -1,0 +1,102 @@
+# macky-core CI on ubuntu: the shared repo-kit checks plus what only this repo has.
+# ctest is not run here (hosted macOS runners have no Metal 4); it runs on Esteban's Mac before each commit.
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+
+  locale:
+    name: locale tables (keys and {n} parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I tools/ci/check_locale.py
+
+  tools:
+    name: seed tools and Python tests (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build macky_pso_seed and macky_seed without CMake
+        run: tools/ci/build_seed_tools.sh "$RUNNER_TEMP/seedtools"
+      - name: Importer and repo-kit tests
+        run: |
+          python3 -I tests/test_import_friend_data.py "$RUNNER_TEMP/seedtools/macky_pso_seed"
+          python3 -I tests/test_import_reports.py
+          python3 -I tests/test_repo_kit.py
+          python3 -I tests/test_release.py
+      - name: GAMES in wrangler.toml parses
+        run: python3 -I infra/cache-worker/scripts/sync_games.py --matrix
+
+  cache-worker:
+    name: cache-worker tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/cache-worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+
+  osv:
+    name: osv-scanner (cache-worker lockfile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install osv-scanner (checksum verified)
+        env:
+          VERSION: 2.7.1
+          SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${VERSION}/osv-scanner_linux_amd64"
+          echo "$SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+      - run: '"$RUNNER_TEMP/osv-scanner" scan source --lockfile infra/cache-worker/package-lock.json'
+
+  full-build:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-build')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/full-build.yml
+    with:
+      needs-core: false

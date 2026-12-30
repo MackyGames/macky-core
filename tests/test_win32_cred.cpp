@@ -1,5 +1,5 @@
-// Tests del shim de credenciales Win32 (CredWriteW / CredReadW / CredEnumerateW / CredDeleteW / CredFree).
-// Compilar con -UNDEBUG.
+// Tests for the Win32 credentials shim (CredWriteW / CredReadW / CredEnumerateW / CredDeleteW / CredFree).
+// Build with -UNDEBUG.
 
 #undef NDEBUG
 #include "macky/win32_shims/win32_cred.hpp"
@@ -38,7 +38,7 @@ void TestWriteReadDelete() {
     assert(LastError() == ERROR_SUCCESS);
 
     CredentialRecord* rec = nullptr;
-    assert(store.CredReadW(u"XBL|DEVICEKEY", CRED_TYPE_GENERIC, 0, &rec));  // insensible a mayúsculas
+    assert(store.CredReadW(u"XBL|DEVICEKEY", CRED_TYPE_GENERIC, 0, &rec));  // case-insensitive
     assert(rec != nullptr);
     assert(rec->target_name == u"Xbl|DeviceKey");
     assert(rec->target_name_utf8() == "Xbl|DeviceKey");
@@ -49,11 +49,11 @@ void TestWriteReadDelete() {
     assert(store.OutstandingBuffers() == 0);
     store.CredFree(nullptr);
 
-    // Reescribir reemplaza (misma clave TargetName+Type, sin distinguir mayúsculas).
+    // Rewriting replaces (same TargetName+Type key, case-insensitive).
     assert(store.CredWriteW(Make(u"xbl|devicekey", {9}), 0));
     assert(store.Snapshot().size() == 1);
 
-    // CRED_PRESERVE_CREDENTIAL_BLOB conserva el blob anterior.
+    // CRED_PRESERVE_CREDENTIAL_BLOB keeps the previous blob.
     auto upd = Make(u"Xbl|DeviceKey", {});
     upd.comment = u"nuevo";
     assert(store.CredWriteW(upd, CRED_PRESERVE_CREDENTIAL_BLOB));
@@ -61,7 +61,7 @@ void TestWriteReadDelete() {
     assert((rec->credential_blob == std::vector<uint8_t>{9}) && rec->comment == u"nuevo");
     store.CredFree(rec);
 
-    // Otro tipo no colisiona.
+    // Another type does not collide.
     assert(!store.CredReadW(u"Xbl|DeviceKey", CRED_TYPE_DOMAIN_PASSWORD, 0, &rec));
     assert(LastError() == ERROR_NOT_FOUND && rec == nullptr);
 
@@ -71,7 +71,7 @@ void TestWriteReadDelete() {
     assert(!store.CredDeleteW(u"Xbl|DeviceKey", CRED_TYPE_GENERIC, 0));
     assert(LastError() == ERROR_NOT_FOUND);
 
-    // Parámetros inválidos.
+    // Invalid parameters.
     assert(!store.CredWriteW(Make(u"", {1}), 0));
     assert(LastError() == ERROR_INVALID_PARAMETER);
     assert(!store.CredWriteW(Make(u"x", std::vector<uint8_t>(CRED_MAX_CREDENTIAL_BLOB_SIZE + 1)), 0));
@@ -92,7 +92,7 @@ void TestEnumerate() {
     uint32_t count = 0;
     CredentialRecord** creds = nullptr;
 
-    // nullptr y vacío: todas.
+    // nullptr and empty: all.
     assert(store.CredEnumerateW(nullptr, 0, &count, &creds) && count == 3 && creds[3] == nullptr);
     store.CredFree(creds);
     assert(store.CredEnumerateW(u"", 0, &count, &creds) && count == 3);
@@ -102,14 +102,14 @@ void TestEnumerate() {
     assert(!store.CredEnumerateW(u"x*", CRED_ENUMERATE_ALL_CREDENTIALS, &count, &creds));
     assert(LastError() == ERROR_INVALID_FLAGS);
 
-    // Exacto, insensible a mayúsculas.
+    // Exact, case-insensitive.
     assert(store.CredEnumerateW(u"STEAM|token", 0, &count, &creds) && count == 1);
     assert(creds[0]->target_name == u"Steam|Token");
     store.CredFree(creds);
-    assert(!store.CredEnumerateW(u"Steam|Tok", 0, &count, &creds));  // exacto no es prefijo
+    assert(!store.CredEnumerateW(u"Steam|Tok", 0, &count, &creds));  // exact is not a prefix
     assert(LastError() == ERROR_NOT_FOUND && count == 0 && creds == nullptr);
 
-    // Prefijo*, insensible a mayúsculas (caso XAL).
+    // Prefix*, case-insensitive (the XAL case).
     assert(store.CredEnumerateW(u"Xbl|DeviceKey*", 0, &count, &creds));
     assert(count == 2);
     bool saw123 = false, saw456 = false;
@@ -123,15 +123,15 @@ void TestEnumerate() {
     assert(store.CredEnumerateW(u"*", 0, &count, &creds) && count == 3);
     store.CredFree(creds);
 
-    // Sin coincidencias -> ERROR_NOT_FOUND.
+    // No matches -> ERROR_NOT_FOUND.
     assert(!store.CredEnumerateW(u"Nada|*", 0, &count, &creds));
     assert(LastError() == ERROR_NOT_FOUND && count == 0 && creds == nullptr);
     assert(store.OutstandingBuffers() == 0);
 
-    // Helper directo.
+    // Direct helper.
     assert(TargetMatchesFilter(u"ÁBC", u"ábc"));
     assert(!TargetMatchesFilter(u"ab", u"abc*"));
-    std::puts("ok  enumerate (null, exacto, prefijo*, not-found)");
+    std::puts("ok  enumerate (null, exact, prefix*, not-found)");
 }
 
 void TestPersistence() {
@@ -147,7 +147,7 @@ void TestPersistence() {
         assert(store.CredWriteW(Make(u"Xbl|DeviceKey_ñ€😀", key_blob), 0));
         assert(FileExists(path) && !FileExists(path + ".tmp"));
         assert(store.CredWriteW(Make(u"Steam|Token", {7, 7}), 0));
-        assert(FileExists(path + ".bak"));  // la versión anterior queda como .bak
+        assert(FileExists(path + ".bak"));  // the previous version stays as .bak
         assert(store.CredWriteW(Make(u"Session|Only", {5}, CRED_PERSIST_SESSION), 0));
     }
 
@@ -157,7 +157,7 @@ void TestPersistence() {
 
     {
         CredentialStore store(path);
-        assert(store.Snapshot().size() == 2);  // la de sesión no se persiste
+        assert(store.Snapshot().size() == 2);  // the session one is not persisted
         uint32_t count = 0;
         CredentialRecord** creds = nullptr;
         assert(store.CredEnumerateW(u"XBL|DEVICEKEY*", 0, &count, &creds) && count == 1);
@@ -174,20 +174,20 @@ void TestPersistence() {
         assert(store.Snapshot().size() == 1);
     }
 
-    // Archivo principal corrupto -> se recupera del .bak.
+    // Corrupt main file -> recovered from .bak.
     {
         FILE* f = std::fopen(path.c_str(), "wb");
         assert(f);
-        std::fputs("basura", f);
+        std::fputs("garbage", f);
         std::fclose(f);
         CredentialStore store(path);
-        assert(store.Snapshot().size() == 2);  // .bak tenía Xbl + Steam
+        assert(store.Snapshot().size() == 2);  // .bak had Xbl + Steam
     }
 
     ::unlink(path.c_str());
     ::unlink((path + ".bak").c_str());
     ::rmdir(dir);
-    std::puts("ok  persistencia atómica (.tmp/.bak, 0600, recarga, recuperación)");
+    std::puts("ok  atomic persistence (.tmp/.bak, 0600, reload, recovery)");
 }
 
 void TestUtf() {
@@ -203,6 +203,6 @@ int main() {
     TestEnumerate();
     TestPersistence();
     TestUtf();
-    std::puts("test_win32_cred: todo OK");
+    std::puts("test_win32_cred: all OK");
     return 0;
 }

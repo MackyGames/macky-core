@@ -87,6 +87,26 @@ int main() {
         assert(seed::ApplyPackage(cfg, badsig).status == seed::Status::Rejected);
         assert(!fs::exists(root));
     }
+    // Direct3D 12: its own file in the package and its own list on disk; an odd line rejects the whole package.
+    {
+        const std::string line = "D1\tc\t7f095635092c44f3,0,0,0,0\tc806c0987d674584\t1\te81ed61894bf2fd7";
+        auto d12 = seed::BuildPackage("juego-x", sha, 100, "2026-12-01", "", "", "", kSeedHex, &err, line + "\nD1\tg\tjunk\n");
+        assert(d12.size() == 3 && d12.count("pso_list_d3d12.tsv") && d12["pso_list_d3d12.tsv"].find("junk") == std::string::npos);
+        seed::Config c12 = cfg;
+        c12.state_dir = (root / "state12").string();
+        c12.shader_cache_dir = (root / "shaders12").string();
+        c12.coverage_dir.clear();
+        const seed::Result r12 = seed::ApplyPackage(c12, d12);
+        assert(r12.status == seed::Status::Applied && r12.pso_added == 1 && !r12.recompile);
+        assert(Slurp(root / "shaders12/pso_user_d3d12.tsv").find(line + "\n") != std::string::npos && !fs::exists(root / "shaders12/pso_user.tsv"));
+        // What came from a seed is never sent back.
+        shared_cache::Options t;
+        t.game_id = "juego-x";
+        t.state_dir = c12.state_dir;
+        t.shader_cache_dir = c12.shader_cache_dir;
+        assert(!shared_cache::BuildChunk(t, sha, nullptr));
+        fs::remove_all(root);
+    }
     // Another exe is rejected; another game too.
     {
         seed::Config other = cfg;
@@ -156,6 +176,15 @@ int main() {
         auto st = shared_cache::RunUpload(t, sha, [&](const std::string& b, double) { body = b; return shared_cache::SendResult::Sent; });
         // Only the locally recorded bit (byte 5) is new; every seed pipeline and edge is not.
         assert(st.pso_lines == 0 && st.edges == 0 && st.addrs == 1);
+    }
+
+    // The address: the release the daily import publishes (tag seed-<sha12>), and any other base URL.
+    {
+        const std::string exe = "94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0";
+        assert(seed::ExpandSeedUrl(seed::kGitHubSeedUrl, "sims2-mac", exe) == "https://github.com/MackyGames/sims2-mac/releases/download/seed-94ca5098cc5d/");
+        assert(seed::ExpandSeedUrl("http://localhost:8787/v1/seed/{game_id}/{exe_sha256}", "g", exe) == "http://localhost:8787/v1/seed/g/" + exe + "/");
+        assert(seed::ExpandSeedUrl("https://s.example/fixed/", "g", exe) == "https://s.example/fixed/");
+        assert(seed::ExpandSeedUrl("", "g", exe).empty());
     }
 
     // Round trip with a fake getter (no network): Update downloads, verifies and applies; errors are kept quiet.

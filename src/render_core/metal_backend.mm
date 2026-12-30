@@ -2,6 +2,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <SDL2/SDL.h>
 
+#include "metal_library.hpp"
 #include "macky/render_core.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
@@ -406,7 +407,6 @@ struct API_AVAILABLE(macos(26.0)) Metal4State {
     id<MTLSharedEvent> event = nil;
     id<MTLResidencySet> residency = nil;
     bool residency_dirty = false;
-    MTL4CommitOptions* commit_options = nil;      // logs GPU errors of every commit
     id<CAMetalDrawable> drawable = nil;           // presented by the next Commit
     double drawable_min_duration = 0.0;           // presentAfterMinimumDuration (interval >= 2)
     CAMetalLayer* resident_layer = nil;           // layer whose residencySet is on the queue
@@ -1424,12 +1424,6 @@ struct MetalBackend::Impl {
             std::cerr << "[macky-core] newArgumentTable failed: " << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
             return false;
         }
-        s.commit_options = [[MTL4CommitOptions alloc] init];
-        [s.commit_options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-            if (feedback.error) {
-                std::cerr << "[macky-core] Metal 4 command buffer failed: " << feedback.error.localizedDescription.UTF8String << "\n";
-            }
-        }];
         m4 = state.release();
         use_metal4 = true;
         // Ring blocks: resident while they exist (released ones leave from on_complete).
@@ -1997,7 +1991,13 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
         id<CAMetalDrawable> drawable = s.drawable;
         s.drawable = nil;
         if (drawable) [s.queue waitForDrawable:drawable];
-        [s.queue commit:bufs count:1 options:s.commit_options];
+        MTL4CommitOptions* options = [[MTL4CommitOptions alloc] init];   // one per commit: its handlers run only once
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            if (feedback.error) {
+                std::cerr << "[macky-core] Metal 4 command buffer failed: " << feedback.error.localizedDescription.UTF8String << "\n";
+            }
+        }];
+        [s.queue commit:bufs count:1 options:options];
         if (drawable) {
             [s.queue signalDrawable:drawable];
             if (s.drawable_min_duration > 0.0) [drawable presentAfterMinimumDuration:s.drawable_min_duration];
@@ -2417,7 +2417,7 @@ id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_pat
         *file_hash = h;
     }
     NSError* error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    id<MTLLibrary> library = OpenOwnMetalLibrary(device, path, &error);
     if (!library) {
         std::cerr << "[macky-core] Failed to load metallib (" << path.UTF8String << "): "
                   << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";

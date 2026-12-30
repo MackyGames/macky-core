@@ -48,6 +48,10 @@ enum class GpuFormat : uint16_t {
     R32Uint,
     RG32Float,
     RGBA16Unorm,
+    RG16Unorm,      // DXGI_FORMAT_R16G16_UNORM (views of R16G16_TYPELESS)
+    RGBA32Uint,     // DXGI_FORMAT_R32G32B32A32_UINT (typed buffers)
+    RG32Uint,       // DXGI_FORMAT_R32G32_UINT
+    RGBA8Snorm,     // DXGI_FORMAT_R8G8B8A8_SNORM (views of R8G8B8A8_TYPELESS)
 };
 
 // Block-compressed (4x4 blocks): BC1..BC7.
@@ -78,6 +82,8 @@ enum class GpuVertexFormat : uint8_t {
     UChar4N_BGRA,
     UChar4N,
     UChar4,
+    Char4N,
+    Char4,
     Short2N,
     Short4N,
     Short2,
@@ -211,6 +217,28 @@ struct GpuTextureDesc {
     // GpuTexture::srgb_resource_id (D3DSAMP_SRGBTEXTURE toggles per draw on the same texture).
     // Formats without an sRGB variant fail CreateTexture; *_sRGB formats reuse resource_id.
     bool srgb_view = false;
+    // Allow views in another format of the same size class (D3D12 TYPELESS resources):
+    // MTLTextureUsagePixelFormatView. Costs lossless compression, so only when views may differ
+    // (GpuDevice::AllowFormatViews turns it on later). The sRGB / linear pair does not need it.
+    bool format_views = false;
+};
+
+// A view of part of a texture (GpuDevice::GetTextureView): another format of the same size class
+// (needs GpuTextureDesc::format_views unless it only toggles sRGB), another type (2D <-> 2D array
+// <-> cube) and a range of mip levels and array slices. Zero counts mean "the rest".
+struct GpuTextureViewDesc {
+    GpuFormat format = GpuFormat::Invalid;   // Invalid: the texture's format
+    GpuTextureType type = GpuTextureType::Tex2D;
+    uint8_t pad = 0;
+    uint32_t base_level = 0;
+    uint32_t level_count = 0;
+    uint32_t base_slice = 0;
+    uint32_t slice_count = 0;
+
+    bool operator==(const GpuTextureViewDesc& o) const {
+        return format == o.format && type == o.type && base_level == o.base_level && level_count == o.level_count &&
+               base_slice == o.base_slice && slice_count == o.slice_count;
+    }
 };
 
 struct GpuSamplerDesc {
@@ -307,14 +335,60 @@ struct GpuPipelineDesc {
     uint8_t pad0 = 0;
     GpuFormat depth_stencil_format = GpuFormat::Invalid;
     uint16_t pad1 = 0;
-    GpuColorAttachmentDesc color[4]{};
+    GpuColorAttachmentDesc color[8]{};
     GpuVertexLayout layout{};
 
     bool operator==(const GpuPipelineDesc& o) const {
         return std::memcmp(this, &o, sizeof(*this)) == 0;
     }
 };
-static_assert(sizeof(GpuPipelineDesc) == 240, "GpuPipelineDesc must have no uninitialized padding");
+static_assert(sizeof(GpuPipelineDesc) == 288, "GpuPipelineDesc must have no uninitialized padding");
+
+// A Metal Shader Converter geometry / tessellation emulation pipeline: a mesh pipeline whose object
+// stage runs the converted VS (its "<entry>.dxil_irconverter_object_shader" function, plus the hull
+// stage with tessellation) and whose mesh stage runs the GS, or the DS behind a passthrough mesh
+// function (metal_irconverter_runtime.h, IRRuntimeNewGeometryEmulationPipeline and
+// IRRuntimeNewGeometryTessellationEmulationPipeline, rebuilt on MTL4MeshRenderPipelineDescriptor).
+// Shader fields are GpuCompiler shader hashes (LoadLibrary). The config fields come from the
+// converter's reflection and drive the draws (GpuCommandList::DrawEmulated).
+struct GpuEmulationPipelineDesc {
+    // fragment_shader, colors, sample count and depth format as usual; vertex_shader = the VS
+    // (entry = its object function); layout, topology and specialization stay zero.
+    GpuPipelineDesc base{};
+    uint64_t stage_in = 0;   // "irconverter_stage_in_shader" (synthesized for the PSO input layout)
+    uint64_t hull = 0;       // "irconverter_hull_shader"; its library also has "irconverter_tessellator". 0: GS only
+    uint64_t domain = 0;     // "irconverter_dxil_domain_shader"; its library also has the passthroughs
+    uint64_t geometry = 0;   // GS entry. 0 with tessellation: the domain library's passthrough
+    uint32_t vs_output_size = 0;                   // IRVSInfo vertex_output_size_in_bytes
+    uint32_t max_input_prims_per_mesh_tg = 0;      // GS reflection; DS reflection with a passthrough
+    uint32_t gs_instance_count = 1;                // GS [instance]; 1 for a passthrough
+    uint32_t hs_patches_per_object_tg = 0;         // IRHSInfo max_patches_per_object_threadgroup
+    uint32_t hs_input_control_points = 0;
+    uint32_t hs_object_threads_per_patch = 0;
+    float max_tess_factor = 0.0f;
+    uint8_t tess_output_primitive = 0;             // IRRuntimeTessellatorOutputPrimitive: 1 point, 2 line, 3/4 triangle
+    uint8_t pad[3] = {};
+
+    bool operator==(const GpuEmulationPipelineDesc& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+static_assert(sizeof(GpuEmulationPipelineDesc) == 352, "GpuEmulationPipelineDesc must have no uninitialized padding");
+
+// One draw of an emulation pipeline: what IRRuntime4Draw{,Indexed}{Primitives,Patches}*Emulation
+// encode (metal_irconverter_runtime.h).
+struct GpuEmulatedDraw {
+    // IRRuntimePrimitiveType: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip, 5 line
+    // with adjacency, 6 triangle with adjacency, 7 line strip with adjacency; patch lists use 3.
+    uint8_t primitive = 3;
+    bool indexed = false;
+    bool index32 = false;
+    uint32_t count = 0;            // vertices or indices per instance
+    uint32_t instances = 1;
+    uint32_t start = 0;            // first vertex, or first index
+    int32_t base_vertex = 0;
+    uint32_t base_instance = 0;
+    uint64_t index_buffer = 0;     // indexed: GPU address of the index buffer (index 0, not `start`)
+    uint64_t vertex_buffers = 0;   // GPU address of IRRuntimeVertexBuffers: 31 x {u64 address, u32 length, u32 stride}
+};
 
 inline uint64_t HashBytesFnv1a(const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);

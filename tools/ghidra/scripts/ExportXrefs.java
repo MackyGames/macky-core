@@ -1,4 +1,4 @@
-// Read-only: vuelca TSV (funciones, rangos, llamadas, strings+refs, imports+refs, vtables) a un directorio. Arg: dir de salida.
+// Read-only: dumps TSV files (functions, ranges, calls, strings+refs, imports+refs, vtables) into a folder. Arg: output dir.
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.*;
@@ -18,7 +18,7 @@ public class ExportXrefs extends GhidraScript {
       for (Function fn : FM.getFunctions(true)) {
         String ns = fn.getParentNamespace().isGlobal() ? "" : fn.getParentNamespace().getName(true);
         f.println(fn.getEntryPoint() + "\t" + esc(fn.getName()) + "\t" + esc(ns) + "\t" + fn.getBody().getNumAddresses() + "\t" + (fn.isThunk()?1:0));
-        // Rangos reales del cuerpo (fin incluido): un cuerpo puede tener huecos y size solo suma bytes.
+        // Real ranges of the body (end included): a body can have holes and size only adds up bytes.
         for (AddressRange q : fn.getBody()) rg.println(fn.getEntryPoint() + "\t" + q.getMinAddress() + "\t" + q.getMaxAddress());
         for (Instruction i : L.getInstructions(fn.getBody(), true)) {
           for (Reference r : i.getReferencesFrom()) {
@@ -32,7 +32,7 @@ public class ExportXrefs extends GhidraScript {
               Symbol s = ST.getPrimarySymbol(t);
               if (t.isExternalAddress() && s != null) ir.println(esc(s.getName()) + "\t" + fn.getEntryPoint() + "\t" + i.getAddress());
               else if (s != null && s.getSource()!=SourceType.DEFAULT && (s.getSymbolType()==SymbolType.LABEL||s.getSymbolType()==SymbolType.FUNCTION)) {
-                // IAT: puntero a import
+                // IAT: pointer to an import
                 Data dd = L.getDataAt(t);
                 if (dd != null && dd.isPointer()) { Reference[] rr = R.getReferencesFrom(t); for (Reference q : rr) if (q.getToAddress().isExternalAddress()) { Symbol es = ST.getPrimarySymbol(q.getToAddress()); if (es!=null) ir.println(esc(es.getName()) + "\t" + fn.getEntryPoint() + "\t" + i.getAddress()); } }
               }
@@ -41,7 +41,7 @@ public class ExportXrefs extends GhidraScript {
         }
       }
     }
-    // strings definidos
+    // defined strings
     try (PrintWriter s = pw(d,"strings.tsv"); PrintWriter sr = pw(d,"string_refs.tsv")) {
       for (Data dt : L.getDefinedData(true)) {
         String tn = dt.getDataType().getName().toLowerCase();
@@ -56,7 +56,7 @@ public class ExportXrefs extends GhidraScript {
       }
     }
     int ps = currentProgram.getDefaultPointerSize();
-    // vtables: corridas de >=2 punteros consecutivos a entradas de función en .rdata/.data; clase por RTTI MSVC ([vt-puntero] -> COL -> TypeDescriptor) si existe, si no vt_<dir>
+    // vtables: runs of >=2 consecutive pointers to function entries in .rdata/.data; class from MSVC RTTI ([vt-pointer] -> COL -> TypeDescriptor) if present, otherwise vt_<addr>
     try (PrintWriter v = pw(d,"vtables.tsv")) {
       for (MemoryBlock b : M.getBlocks()) {
         String bn = b.getName(); if (!(bn.equals(".rdata") || bn.equals(".data") || bn.equals(".rodata")) || !b.isInitialized()) continue;
@@ -69,7 +69,7 @@ public class ExportXrefs extends GhidraScript {
               inRun = true; start = p; slot = 0; cls = "vt_" + p;
               try {
                 long col = ptr(M, p.subtract(ps), ps); Address ca = toAddr(col);
-                if (M.contains(ca)) { long td = M.getInt(ca.add(12)) & 0xffffffffL; if (ps == 8) td += currentProgram.getImageBase().getOffset(); Address ta = toAddr(td + 2L*ps);  // en x64 el COL guarda RVA
+                if (M.contains(ca)) { long td = M.getInt(ca.add(12)) & 0xffffffffL; if (ps == 8) td += currentProgram.getImageBase().getOffset(); Address ta = toAddr(td + 2L*ps);  // on x64 the COL stores an RVA
                   if (M.contains(ta)) { StringBuilder sb = new StringBuilder(); for (int q = 0; q < 120; q++) { int c = M.getByte(ta.add(q)) & 0xff; if (c == 0) break; sb.append((char) c); }
                     String nm = sb.toString(); if (nm.startsWith(".?A")) cls = nm; } }
               } catch (Exception x) { }
@@ -81,6 +81,6 @@ public class ExportXrefs extends GhidraScript {
         }
       }
     }
-    println("xrefs exportados");
+    println("xrefs exported");
   }
 }

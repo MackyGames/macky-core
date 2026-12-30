@@ -1,134 +1,134 @@
-# Estudio MetalHorizon: qué sirve a `macky-core`, `xbox-bridge`, `macky-store` y `aomretold-mac`
+# MetalHorizon study: what is useful for `macky-core`, `xbox-bridge`, `macky-store` and `aomretold-mac`
 
-Estudio de `referentes/MetalHorizon/` (alexandreunitypro/MetalHorizon-FH6-Mac-Launcher, commit `e21b54bee36bc55d797b945e4c18ee5ed2d31842`, 2026-12-06, GPL-3.0). Los hechos de referencia, sin nuestras recomendaciones y con su línea exacta, están curados en [`knowledge/metalhorizon/`](../knowledge/metalhorizon/): `kb search "metalhorizon"` desde esta carpeta. Todo lo que dice el README sobre sí mismo está marcado como "afirmado por el proyecto"; no corrimos nada de su código.
+Study of `referentes/MetalHorizon/` (alexandreunitypro/MetalHorizon-FH6-Mac-Launcher, commit `e21b54bee36bc55d797b945e4c18ee5ed2d31842`, 2026-12-06, GPL-3.0). The reference facts, without our recommendations and with their exact line, are curated in [`knowledge/metalhorizon/`](../knowledge/metalhorizon/): `kb search "metalhorizon"` from this folder. Everything the README says about itself is marked as "claimed by the project"; we did not run any of its code.
 
-## 0. Resumen
+## 0. Summary
 
-- **Qué es:** un lanzador en Swift (SwiftUI, ~14 000 líneas con pruebas) para **un solo juego**, Forza Horizon 6, en Apple Silicon. Resuelve cuatro cosas: (1) tener el juego (copia de Xbox/Microsoft Store, Game Pass o Steam), con descarga propia del paquete cifrado usando la licencia del usuario; (2) correrlo con un Wine parcheado (arm64 + FEX + vkd3d-proton sobre KosmicKrisp en Metal 4, o x86-64 bajo Rosetta con D3DMetal); (3) esconder los problemas con un Doctor y un Autopilot; (4) recoger diagnóstico del jugador.
-- **No es nuestro camino.** Usa Wine, FEX y Rosetta; nosotros no (`../AGENTS.md`, "Regla de rendimiento": nunca JIT pura ni Rosetta 2). Casi todo su motor es de **Highball** (GPL-3.0) y de Ferestre/xodus; el aporte propio es el lanzador, los parches Xbox, el Pacer y la UX.
-- **Lo valioso para nosotros no es el motor sino tres cosas:** (a) cómo se verifican licencia y propiedad de un juego de Microsoft con la cuenta real del usuario (insumo para `xbox-bridge`); (b) la **explicación mecánica del tirón** que causa una protección que reescribe su propio código bajo traducción de CPU (insumo para entender el riesgo de nuestra ruta híbrida); (c) el patrón **Doctor + Autopilot + reportes con cola** (insumo para `macky-store` y la caché compartida).
-- **Licencia:** GPL-3.0. No se copia código; se estudian mecanismos y se reimplementan (sección 6).
-- **Cuidado con sus cifras.** El mismo repo dice "60 fps en M5 Pro" (README) y "30 fps estables frente a 50 con tirones" (comentario de código, medición de Highball en un M4 base). Ninguna comparte método ni compara contra otra herramienta en el mismo Mac; no sirven como referencia para ganarle a CrossOver.
+- **What it is:** a launcher in Swift (SwiftUI, ~14,000 lines with tests) for **a single game**, Forza Horizon 6, on Apple Silicon. It solves four things: (1) getting the game (Xbox/Microsoft Store, Game Pass or Steam copy), with its own download of the encrypted package using the user's licence; (2) running it with a patched Wine (arm64 + FEX + vkd3d-proton on KosmicKrisp over Metal 4, or x86-64 under Rosetta with D3DMetal); (3) hiding the problems with a Doctor and an Autopilot; (4) collecting diagnostics from the player.
+- **It is not our path.** It uses Wine, FEX and Rosetta; we do not (`../AGENTS.md`, "Performance rule": never pure JIT nor Rosetta 2). Almost all of its engine comes from **Highball** (GPL-3.0) and from Ferestre/xodus; its own contribution is the launcher, the Xbox patches, the Pacer and the UX.
+- **What is valuable for us is not the engine but three things:** (a) how licence and ownership of a Microsoft game are verified with the user's real account (input for `xbox-bridge`); (b) the **mechanical explanation of the hitch** caused by a protection that rewrites its own code under CPU translation (input for understanding the risk of our hybrid path); (c) the **Doctor + Autopilot + queued reports** pattern (input for `macky-store` and the shared cache).
+- **Licence:** GPL-3.0. No code is copied; mechanisms are studied and reimplemented (section 6).
+- **Be careful with its figures.** The same repo says "60 fps on M5 Pro" (README) and "a stable 30 fps versus 50 with hitches" (code comment, a Highball measurement on a base M4). Neither shares a method or compares against another tool on the same Mac; they are not useful as a reference for beating CrossOver.
 
-## 1. Xbox / Microsoft Store / Game Pass (destino: `xbox-bridge`)
+## 1. Xbox / Microsoft Store / Game Pass (destination: `xbox-bridge`)
 
-**Qué hace el proyecto** (hechos en `knowledge/metalhorizon/xbox-store-licence-and-download.md`):
+**What the project does** (facts in `knowledge/metalhorizon/xbox-store-licence-and-download.md`):
 
-| Tema | Mecanismo |
+| Topic | Mechanism |
 |---|---|
-| Propiedad | La cuenta debe ser dueña del juego; "paquete no encontrado" de Xbox se traduce a `not-owned`. Para add-ons, el servicio consulta las colecciones de la Tienda y las resuelve contra el catálogo (ediciones y paquetes cuentan con lo que contienen). |
-| Licencia | `xodus-cli run` pide la licencia **en cada arranque**, no solo al descargar. El servicio (`xodus-service`) responde las preguntas de licencia del juego con un token `licenseToken` firmado con el XSTS del título. |
-| Tokens | XSTS **autenticado como título** (dispositivo + título + usuario) con la lista de endpoints (NSAL) del propio juego; con solo token de usuario el servidor del juego dice "no disponible". Ticket de delegación en formato JWE compacto. |
-| Descarga | Paquete MSIXVC cifrado por HTTP con reintentos y backoff, espejos de CDN, bitácora de archivos hechos (reanudación), espacio verificado antes, pausa limpia con SIGINT, supervisor que mantiene el Mac despierto, reanuda hasta 5 veces y reinicia tras 10 min sin progreso. |
-| Ejecutable | Descifrado solo en memoria; en macOS, sobre un disco RAM privado `nobrowse` que se desmonta al salir. |
-| `xgameruntime` | DLL de Wine con tokens, XStore, XUser, XGameSave y guardados en la nube (PlayFab). Identidad de paquete (`GetCurrentPackage*`) y `MicrosoftGame.config`. |
-| GameInput | Sobre XInput + SDL + GameController.framework; `IGameInputDispatcher`. |
-| Sesión | Código de dispositivo en la página de Microsoft, cuenta en el Llavero de macOS, vigilancia de reloj (>5 min de desfase se avisa), contraseña nunca pasa por la app. |
+| Ownership | The account must own the game; Xbox's "package not found" is translated to `not-owned`. For add-ons, the service queries the Store collections and resolves them against the catalogue (editions and bundles count with what they contain). |
+| Licence | `xodus-cli run` requests the licence **on every launch**, not only when downloading. The service (`xodus-service`) answers the game's licence questions with a `licenseToken` signed with the title's XSTS. |
+| Tokens | XSTS **authenticated as the title** (device + title + user) with the game's own endpoint list (NSAL); with only a user token the game's server says "not available". Delegation ticket in compact JWE format. |
+| Download | Encrypted MSIXVC package over HTTP with retries and backoff, CDN mirrors, a log of completed files (resume), space checked beforehand, clean pause with SIGINT, a supervisor that keeps the Mac awake, resumes up to 5 times and restarts after 10 min without progress. |
+| Executable | Decrypted only in memory; on macOS, onto a private `nobrowse` RAM disk that is unmounted on exit. |
+| `xgameruntime` | Wine DLL with tokens, XStore, XUser, XGameSave and cloud saves (PlayFab). Package identity (`GetCurrentPackage*`) and `MicrosoftGame.config`. |
+| GameInput | On top of XInput + SDL + GameController.framework; `IGameInputDispatcher`. |
+| Session | Device code on Microsoft's page, account in the macOS Keychain, clock monitoring (>5 min skew triggers a warning), the password never passes through the app. |
 
-**Qué es reutilizable para `xbox-bridge`** (reimplementado, no copiado):
+**What is reusable for `xbox-bridge`** (reimplemented, not copied):
 
-1. **El mapa del problema**: qué cosas pide `xgameruntime` en un juego del GDK (tokens, licencia, catálogo, roles, imagen de perfil, guardados) y en qué orden fallan. `xbox-bridge/PLAN.md` ya nombra Xodus y `xgameruntime`; esto añade cuáles preguntas concretas llegan y qué pasa cuando el servicio no responde (el juego recibe lo de siempre, "nunca un error").
-2. **Contrato de errores del descargador**: líneas `status <fase>` y `error <tipo>` (no-space, not-owned, signed-out, keychain, network, disk, package, clock). Es un buen contrato para cualquier proceso largo que `macky-store` supervise.
-3. **Las 50 verificaciones de robustez** (`docs/XODUS-ROBUSTNESS.md` del referente) como lista de casos de prueba: reloj, token vencido, Llavero denegado, 429/503 con `Retry-After`, disco lleno, corte de red.
-4. **Identidad de paquete sin empaquetar**: en un proceso sin paquete, `GetCurrentPackage*` devuelve el error sin tocar `*length`; tocarlo hizo que el runtime del juego creyera que había paquete. Esto es de Win32 puro y aplica a nuestros shims de `kernel32`.
+1. **The map of the problem**: what `xgameruntime` requests in a GDK game (tokens, licence, catalogue, roles, profile picture, saves) and in what order they fail. `xbox-bridge/PLAN.md` already names Xodus and `xgameruntime`; this adds which concrete questions arrive and what happens when the service does not answer (the game gets the usual answer, "never an error").
+2. **The downloader's error contract**: `status <phase>` and `error <type>` lines (no-space, not-owned, signed-out, keychain, network, disk, package, clock). It is a good contract for any long-running process that `macky-store` supervises.
+3. **The 50 robustness checks** (the reference project's `docs/XODUS-ROBUSTNESS.md`) as a list of test cases: clock, expired token, Keychain denied, 429/503 with `Retry-After`, full disk, network drop.
+4. **Package identity without packaging**: in an unpackaged process, `GetCurrentPackage*` returns the error without touching `*length`; touching it made the game's runtime believe there was a package. This is pure Win32 and applies to our `kernel32` shims.
 
-**Qué exige el login real** (regla de `xbox-bridge/PLAN.md`: "El login es real"): todo lo anterior. No hay camino sin cuenta del usuario ni sin licencia vigente. Lo que **no** podemos tomar de la idea es cualquier atajo: no se guardan contraseñas, no se falsifica un token, y el Llavero debe quedar con una sola entrada firmada por nuestra app (en MetalHorizon, una segunda copia firmada aparte hizo que macOS preguntara después de cada inicio).
+**What the real login demands** (rule of `xbox-bridge/PLAN.md`: "The login is real"): all of the above. There is no path without the user's account or without a valid licence. What we **cannot** take from the idea is any shortcut: no passwords are stored, no token is forged, and the Keychain must end up with a single entry signed by our app (in MetalHorizon, a second copy signed separately made macOS ask after every launch).
 
-**Aviso de método:** la **regla principal** del org dice que el comportamiento se revisa contra el ejecutable original. Los hechos de MetalHorizon valen como pista de qué buscar; lo que implementemos para *Age of Mythology: Retold* o cualquier título Microsoft se confirma en su `.exe`/`xgameruntime` real. Y "solo se implementa lo que un juego analizado usa": no armamos el catálogo de Tienda completo porque Forza lo use.
+**Method warning:** the org's **main rule** says behaviour is checked against the original executable. MetalHorizon's facts are valid as a hint of what to look for; whatever we implement for *Age of Mythology: Retold* or any Microsoft title is confirmed in its real `.exe`/`xgameruntime`. And "only what an analysed game uses is implemented": we do not build the full Store catalogue because Forza uses it.
 
-**Pregunta abierta para Esteban:** *Age of Mythology: Retold* hoy va por Steam. ¿Queremos la edición de Microsoft Store/Game Pass como segundo destino? Si sí, `xbox-bridge` Paso 4 pasa de "vigilar" a "diseñar", y MSIXVC más descifrado en disco RAM tendría que ajustarse a nuestro modelo sin Wine (no hay descriptor de archivo que Wine reabra; sería un VFS nuestro, ver 2).
+**Open question for Esteban:** *Age of Mythology: Retold* currently goes through Steam. Do we want the Microsoft Store/Game Pass edition as a second destination? If so, `xbox-bridge` Step 4 goes from "watch" to "design", and MSIXVC plus decryption on a RAM disk would have to fit our model without Wine (there is no file descriptor for Wine to reopen; it would be a VFS of our own, see 2).
 
-## 2. Tirones, DRM y traducción de CPU (destino: `macky-core`)
+## 2. Hitches, DRM and CPU translation (destination: `macky-core`)
 
-**Lo que documenta el proyecto** (`knowledge/metalhorizon/rosetta-drm-hitch-and-performance.md`):
+**What the project documents** (`knowledge/metalhorizon/rosetta-drm-hitch-and-performance.md`):
 
-- La protección del juego **reescribe su propio código sin parar**. Bajo Rosetta cada pedazo reescrito se traduce de nuevo, la tabla de traducciones se llena y Rosetta la vacía de golpe mientras todos los hilos esperan: congelamientos de 100 a 300 ms cada 10-18 s.
-- Aparte, la protección ejecuta unas 2000 instrucciones que **caen en trampa a propósito** cada ~1 s, que su propio manejador emula; bajo Rosetta cada una cuesta decenas de µs, así que se siente como un tirón corto periódico.
-- Los remedios son de Rosetta: el **Pacer** (hilo que fabrica funciones nuevas para que Rosetta vacíe la tabla más seguido y en pausas cortas, con un ciclo de trabajo que se ajusta solo) y el **Trap Boost** (subir la prioridad del hilo del servidor de excepciones de Rosetta). El camino sin Rosetta (FEX conserva las traducciones) no los necesita.
-- Sobre el chequeo de integridad: el juego se lee a sí mismo tres veces por un nombre `\??\GlobalRoot\...`; si el sistema no da a cada *handle* **su propia posición de lectura**, la segunda lectura devuelve 0 bytes y el juego se cierra solo. En macOS no hay `/proc`, y ese fue el defecto raíz.
+- The game's protection **rewrites its own code nonstop**. Under Rosetta every rewritten piece is translated again, the translation table fills up and Rosetta flushes it all at once while every thread waits: freezes of 100 to 300 ms every 10-18 s.
+- Separately, the protection executes about 2000 instructions that **trap on purpose** every ~1 s, which its own handler emulates; under Rosetta each one costs tens of µs, so it feels like a short periodic hitch.
+- The remedies are Rosetta-specific: the **Pacer** (a thread that manufactures new functions so that Rosetta flushes the table more often and in short pauses, with a self-adjusting duty cycle) and the **Trap Boost** (raising the priority of the thread of Rosetta's exception server). The path without Rosetta (FEX keeps the translations) does not need them.
+- On the integrity check: the game reads itself three times through a `\??\GlobalRoot\...` name; if the system does not give each *handle* **its own read position**, the second read returns 0 bytes and the game closes itself. macOS has no `/proc`, and that was the root defect.
 
-**Qué dice esto para nosotros** (inferencias, no medido por el referente en nuestra arquitectura):
+**What this tells us** (inferences, not measured by the reference project on our architecture):
 
-1. **El riesgo no es de Rosetta sino de "código generado o reescrito en ejecución".** Nuestra ruta híbrida (estática con traducción de respaldo guardada en disco, `PLAN.md`) rinde mientras el código es estable. Un juego con protección que se reescribe o que ejecuta trampas obliga al respaldo a traducir una y otra vez, el mismo patrón que el Pacer disimula. Un juego así es mal candidato a port; si aparece, el síntoma es medible (ver punto 3).
-2. **Los shims de archivos deben comportarse como Windows en las lecturas de integridad.** Cada `CreateFile`/`NtCreateFile` sobre el mismo archivo debe tener su posición propia, `GetMappedFileName`/`NtQueryVirtualMemory` deben dar un nombre coherente de la imagen, y leer el `.exe` propio (varias veces, con y sin offset) debe dar los mismos bytes. Aplica a `win32_vfs` de `macky-core`. No lo hemos comprobado; es una prueba barata y puramente nuestra.
-3. **Contadores de "traducción en caliente".** Para decidir si un título es viable, `macky-core` debería informar cuántas traducciones de respaldo se hacen por segundo en estado estable, y el pico de pausa (p99 y máximo de cuadro). El referente solo cuenta "paradas ≥ 20 ms" en un banco sintético; nosotros queremos el dato dentro del juego real.
-4. **Lección sobre cuentas de tirones:** su traza de 25 s (mediana 25 ms, p99 142 ms, 6 congelamientos de 175-300 ms) descartó la compilación de shaders (16,5 ms en total) como causa. Antes de culpar a los shaders, medir. Ya lo cubre `docs/medicion.md`; añadir "cola larga de cuadros" como métrica fija.
-5. **Memoria:** su ruta nativa exige 24 GB (según un autor, la huella del juego se midió contra 32 GB) y por debajo cae a Rosetta; en ≤16 GB el Autopilot pone tope de 30 fps. Es un recordatorio de que "Mac de 16 GB" es un perfil que hay que medir en nuestros ports, no un detalle.
+1. **The risk is not Rosetta but "code generated or rewritten at run time".** Our hybrid path (static with fallback translation saved to disk, `PLAN.md`) performs well while the code is stable. A game with a protection that rewrites itself or that executes traps forces the fallback to translate again and again, the same pattern the Pacer hides. Such a game is a poor port candidate; if one shows up, the symptom is measurable (see point 3).
+2. **The file shims must behave like Windows on integrity reads.** Every `CreateFile`/`NtCreateFile` on the same file must have its own position, `GetMappedFileName`/`NtQueryVirtualMemory` must give a coherent name for the image, and reading one's own `.exe` (several times, with and without an offset) must give the same bytes. This applies to `win32_vfs` in `macky-core`. We have not checked it; it is a cheap test and entirely ours.
+3. **"Hot translation" counters.** To decide whether a title is viable, `macky-core` should report how many fallback translations happen per second in steady state, and the pause peak (p99 and maximum frame). The reference project only counts "stalls ≥ 20 ms" in a synthetic bench; we want the data inside the real game.
+4. **Lesson on hitch accounting:** its 25 s trace (median 25 ms, p99 142 ms, 6 freezes of 175-300 ms) ruled out shader compilation (16.5 ms in total) as the cause. Before blaming shaders, measure. `docs/medicion.md` already covers this; add "long tail of frames" as a fixed metric.
+5. **Memory:** its native path requires 24 GB (according to one author, the game's footprint was measured against 32 GB) and below that falls back to Rosetta; at ≤16 GB the Autopilot caps it at 30 fps. It is a reminder that "16 GB Mac" is a profile we have to measure in our ports, not a detail.
 
-## 3. Rendimiento y medición
+## 3. Performance and measurement
 
-| Tema | Lo del referente | Para nosotros |
+| Topic | What the reference project has | For us |
 |---|---|---|
-| Cómo mide | Metal HUD encendido por defecto (`MTL_HUD_ENABLED=1`), una lectura de 35 min; trazas de Metal System Trace de 25 s con mediana/p99/máximo; bancos propios para el Pacer. | `docs/medicion.md` ya pide comparar contra CrossOver/Sikarugir. Añadir las métricas p99, máximo de cuadro y conteo de congelamientos al formato. |
-| Cifras | "60 fps en M5 Pro (48 GB, macOS 27.2.1, 1080p, GPU 90 %)" afirmado por el proyecto; "30 estables vs 50 con tirones" en un M4 base, medición de Highball. | Ninguna sirve de vara: sin Mac igual ni misma escena. No citarlas como hechos nuestros. |
-| Generación de cuadros | ScreenCaptureKit captura la ventana, el modelo de interpolación de Apple (VideoToolbox, macOS 26) genera 1-3 cuadros intermedios y se dibujan en una capa que no recibe clics; ~1 cuadro de latencia; pide permiso de grabación de pantalla. | Idea para un **mod apagable** (regla de fidelidad: los mods van aparte y solo con el port terminado y Esteban lo pide). No es prioridad. |
-| Tamaños del modelo | Algunos tamaños cargan y otros no, sin regla; el app prueba candidatos antes de mostrar. | Si algún día la usamos, probar en vivo, no suponer. |
-| Audio | 7.1/7.1.4 por `AUSpatialMixer`; un parche de terceros baja las caídas de Core Audio acotando cada petición a la mitad del periodo. | Insumo para el shim de `dsound`/`winmm` de `macky-core`: no pedir al HAL más de medio periodo por llamada. |
-| Memoria 16 GB | README promete una herramienta de RAM/VRAM "primera del mundo"; no hay código. | Nada que tomar. |
+| How it measures | Metal HUD on by default (`MTL_HUD_ENABLED=1`), a 35 min reading; 25 s Metal System Trace traces with median/p99/maximum; its own benches for the Pacer. | `docs/medicion.md` already asks to compare against CrossOver/Sikarugir. Add the p99, maximum frame and freeze count metrics to the format. |
+| Figures | "60 fps on M5 Pro (48 GB, macOS 27.2.1, 1080p, GPU 90 %)" claimed by the project; "a stable 30 vs 50 with hitches" on a base M4, a Highball measurement. | Neither is a yardstick: not the same Mac nor the same scene. Do not cite them as our own facts. |
+| Frame generation | ScreenCaptureKit captures the window, Apple's interpolation model (VideoToolbox, macOS 26) generates 1-3 intermediate frames and they are drawn on a layer that does not receive clicks; ~1 frame of latency; requires the screen recording permission. | Idea for a **switch-off mod** (fidelity rule: mods are separate and only once the port is finished and Esteban asks for it). Not a priority. |
+| Model sizes | Some sizes load and others do not, with no rule; the app tries candidates before showing anything. | If we ever use it, test live, do not assume. |
+| Audio | 7.1/7.1.4 through `AUSpatialMixer`; a third-party patch reduces Core Audio dropouts by bounding each request to half the period. | Input for the `dsound`/`winmm` shim in `macky-core`: never ask the HAL for more than half a period per call. |
+| 16 GB memory | The README promises a "world-first" RAM/VRAM tool; there is no code. | Nothing to take. |
 
-## 4. UX del lanzador y operación (destino: `macky-store`, caché compartida)
+## 4. Launcher UX and operation (destination: `macky-store`, shared cache)
 
-| Idea de MetalHorizon | Qué hay hoy en MackyGames | Decisión |
+| MetalHorizon idea | What MackyGames has today | Decision |
 |---|---|---|
-| **Un botón que siempre hace el siguiente paso** (motor, cuenta, juego, Jugar). | `macky-store/PLAN.md`: biblioteca, importador, lanzador. | **Tomar el patrón** para el primer arranque y "Preparando el juego". Es UX pura, sin código ajeno. |
-| **Doctor:** catálogo de problemas, cada uno con tratamientos ordenados (automático, un clic, solo explicar) y **presupuesto de intentos** por tratamiento para no entrar en bucle. | Caché compartida y exportación de diagnóstico. | **Tomar el modelo** para `macky-store`. Lo más reutilizable: presupuesto de intentos y que nunca toque partidas ni la sesión. |
-| **Autopilot:** decide tras cada corrida (relanzar una vez, apartar un motor 3 días tras 2 fallos, apagar una opción que tumbó la corrida) y **lo muestra** en "Arreglado por MetalHorizon". | Nada igual. | Adaptar: no tenemos dos motores, pero sí opciones (`MACKY_GPU_LEGACY`, caché) y fallos de preparación. Transparencia total: cada acción queda escrita. |
-| **Detectar el fallo del juego por el log, no por el código de salida** (un juego que cae dentro de Wine sale con 0). | Por revisar en `tools/macky log`. | Tomar: comprobar si nuestras corridas leen señales/hallazgos y no solo el código de salida. |
-| **Reportes con cola en disco:** carpeta por reporte, reintento según 429/503/507, descarte a los 30 días, ID UUID idempotente, llave ≥32 caracteres, HTTPS salvo localhost, nada se envía mientras el juego corre. | Cola de reintento en disco y envío al salir (≤ 3 s) en `shared_cache`. | **Ya hacemos lo esencial.** Comparar: idempotencia por UUID en el Worker, descarte a 30 días, y "no enviar mientras corre el juego" (nosotros enviamos al salir, está bien). |
-| **Consentimiento en tres estados** (Preguntar, Automático, Nunca) y ID anónimo renovable por el usuario. | Consentimiento una vez (Sí/No) en `cache_compartida.cfg`. | Considerar un tercer estado y "renovar ID"; revisar que nuestra descarga de semillas no dependa del consentimiento (ya no depende). |
-| **Redacción única** compartida por exportación, reportes y MCP; además se quita el usuario de macOS de las rutas. | Regla de privacidad del org: nunca IP, rutas ni identificadores. | **Tomar el diseño:** una sola función de redacción, probada, usada por todo lo que sale. Verificar que lo tengamos así. |
-| **Actualizador** con `SHA256SUMS`, verificación de bundle, firma y ayudante que **restaura la versión anterior** si la nueva no arranca. | `macky-store` firma con Developer ID (más fuerte que su "ad-hoc"). | Tomar el rollback y el "solo instalar cuando nada corre". Usar Sparkle u otro estándar antes de escribir el nuestro (decisión de Esteban). |
-| **Localización:** `.lproj` por idioma, `tr()`, generador que falla si cambian los `%@`/`%lld`. Reclaman 34 idiomas; detalle: diagnóstico y reparaciones siguen en inglés. | `macky/locale.hpp` + `ValidateTables`, `REVIEW.md`. | **Ya es mejor:** el nuestro valida claves y `{n}`, y marca "por revisar". Nada que tomar; lección: no dejar pantallas de diagnóstico sin traducir. |
-| **Servidor MCP** (30 herramientas) para que un asistente diagnostique con el usuario; no arranca el juego, no lee secretos, todo redactado. | Nada. | **Baja prioridad, proponer a Esteban.** Útil para soporte, pero abre superficie de privacidad; solo si la redacción única existe primero. |
+| **One button that always does the next step** (engine, account, game, Play). | `macky-store/PLAN.md`: library, importer, launcher. | **Take the pattern** for the first launch and "Preparing the game…" ("Preparando el juego"). It is pure UX, no third-party code. |
+| **Doctor:** catalogue of problems, each with ordered treatments (automatic, one click, explain only) and an **attempt budget** per treatment so it does not loop. | Shared cache and diagnostic export. | **Take the model** for `macky-store`. The most reusable part: the attempt budget, and never touching saves or the session. |
+| **Autopilot:** decides after each run (relaunch once, set an engine aside for 3 days after 2 failures, turn off an option that brought the run down) and **shows it** under "Fixed by MetalHorizon". | Nothing like it. | Adapt: we do not have two engines, but we do have options (`MACKY_GPU_LEGACY`, cache) and preparation failures. Full transparency: every action is written down. |
+| **Detect the game's failure from the log, not the exit code** (a game that crashes inside Wine exits with 0). | To review in `tools/macky log`. | Take it: check whether our runs read signals/findings and not only the exit code. |
+| **Reports with an on-disk queue:** one folder per report, retry according to 429/503/507, discard after 30 days, idempotent UUID ID, key ≥32 characters, HTTPS except localhost, nothing is sent while the game is running. | On-disk retry queue and sending on exit (≤ 3 s) in `shared_cache`. | **We already do the essentials.** Compare: UUID idempotency in the Worker, discard after 30 days, and "do not send while the game runs" (we send on exit, which is fine). |
+| **Three-state consent** (Ask, Automatic, Never) and an anonymous ID the user can renew. | One-time consent (Yes/No) in `cache_compartida.cfg`. | Consider a third state and "renew ID"; check that our seed download does not depend on consent (it no longer does). |
+| **Single redaction** shared by export, reports and MCP; in addition, the macOS user name is removed from paths. | Org privacy rule: never IPs, paths or identifiers. | **Take the design:** a single redaction function, tested, used by everything that leaves the machine. Verify that ours is like that. |
+| **Updater** with `SHA256SUMS`, bundle verification, signature and a helper that **restores the previous version** if the new one does not start. | `macky-store` signs with Developer ID (stronger than its "ad-hoc"). | Take the rollback and "only install when nothing is running". Use Sparkle or another standard before writing our own (Esteban's decision). |
+| **Localization:** one `.lproj` per language, `tr()`, a generator that fails if the `%@`/`%lld` change. Claims 34 languages; detail: diagnostics and repairs remain in English. | `macky/locale.hpp` + `ValidateTables`, `REVIEW.md`. | **Ours is already better:** it validates keys and `{n}`, and marks "to review". Nothing to take; lesson: do not leave diagnostic screens untranslated. |
+| **MCP server** (30 tools) so an assistant can diagnose with the user; it does not launch the game, does not read secrets, everything redacted. | Nothing. | **Low priority, propose to Esteban.** Useful for support, but it opens up a privacy surface; only if the single redaction exists first. |
 
-## 5. Lo que no tomamos
+## 5. What we do not take
 
-- **Wine, FEX, KosmicKrisp, vkd3d-proton, D3DMetal y el Pacer/Trap Boost:** son la ruta que descartamos. El Pacer solo existe porque hay Rosetta.
-- **Falsear la GPU (presentar una NVIDIA RTX 4070) para pasar el chequeo del juego:** es un parche de compatibilidad suyo. En nuestro camino, el juego pregunta a nuestro DXGI y la respuesta debe salir del ejecutable original, no de una convención de tercero.
-- **"Preparar" el juego bajo Wine con prefijos, DLL overrides y variables `D3DM_*`:** no existe en un `.app` nativo.
-- **Descifrar MSIXVC en un disco RAM:** solo tendría sentido si un día soportamos Store/Game Pass (sección 1, pregunta abierta). Sería nuestro VFS, no su parche de Wine.
-- **El código en sí:** ver licencias.
+- **Wine, FEX, KosmicKrisp, vkd3d-proton, D3DMetal and the Pacer/Trap Boost:** they are the path we ruled out. The Pacer only exists because there is Rosetta.
+- **Faking the GPU (presenting an NVIDIA RTX 4070) to pass the game's check:** it is a compatibility patch of theirs. On our path, the game asks our DXGI and the answer must come from the original executable, not from a third party's convention.
+- **"Preparing" the game under Wine with prefixes, DLL overrides and `D3DM_*` variables:** it does not exist in a native `.app`.
+- **Decrypting MSIXVC on a RAM disk:** it would only make sense if one day we support Store/Game Pass (section 1, open question). It would be our VFS, not their Wine patch.
+- **The code itself:** see licences.
 
-## 6. Licencias
+## 6. Licences
 
-- El repo es **GPL-3.0** porque incluye código GPL-3.0 de Highball y parches a xodus (GPL-3.0). La generación de cuadros adapta MetalDuck (GPL-3.0). Los parches a Wine siguen LGPL-2.1+.
-- **No copiamos código de aquí ni de xodus, MetalDuck o Highball.** Nuestro repo no es GPL; mezclar obliga a relicenciar. Lo que sí podemos usar: los **hechos del protocolo** de Microsoft observados (nombres de endpoints, formato de mensajes, orden de llamadas) escritos de nuevo desde cero y confirmados contra el ejecutable del juego, y las ideas de UX y de arquitectura.
-- **Lo que redistribuyen y no es suyo:** D3DMetal (Apple; lo baja el usuario tras aceptar la licencia de Apple, sin modificar), el cargador de Wine firmado y notarizado de Highball (con la entitlement de arquitectura cruzada), FEX, GStreamer, KosmicKrisp/Mesa, Vulkan loader, vkd3d-proton y DXVK. Nada de eso sirve a nuestro camino.
-- **Marcas:** el proyecto aclara que no está afiliado a Microsoft, Xbox, Valve, Apple, CodeWeavers ni NVIDIA. Es un recordatorio para `macky-store`: sin logos de terceros sin permiso.
+- The repo is **GPL-3.0** because it includes GPL-3.0 code from Highball and patches to xodus (GPL-3.0). Frame generation adapts MetalDuck (GPL-3.0). The Wine patches follow LGPL-2.1+.
+- **We do not copy code from here, nor from xodus, MetalDuck or Highball.** Our repo is not GPL; mixing forces a relicence. What we can use: the observed **protocol facts** of Microsoft (endpoint names, message format, call order) written again from scratch and confirmed against the game's executable, and the UX and architecture ideas.
+- **What they redistribute that is not theirs:** D3DMetal (Apple; the user downloads it after accepting Apple's licence, unmodified), Highball's signed and notarized Wine loader (with the cross-architecture entitlement), FEX, GStreamer, KosmicKrisp/Mesa, Vulkan loader, vkd3d-proton and DXVK. None of that is useful on our path.
+- **Trademarks:** the project states that it is not affiliated with Microsoft, Xbox, Valve, Apple, CodeWeavers or NVIDIA. It is a reminder for `macky-store`: no third-party logos without permission.
 
-## 7. Resumen de decisiones
+## 7. Summary of decisions
 
-| # | Qué | Prioridad | Destino | Cómo |
+| # | What | Priority | Destination | How |
 |---|---|---|---|---|
-| 1 | Lista de preguntas de `xgameruntime`/XStore/licencia por título y errores del descargador (`status`/`error`) | Alta | `xbox-bridge` | Añadir al PLAN como insumo del Paso 4; confirmar contra el `.exe` de AoM Retold |
-| 2 | Prueba de lectura de integridad del propio `.exe` (posición por handle, `GetMappedFileName`, lecturas repetidas) | Alta | `macky-core` (`win32_vfs`) | Prueba nueva en `ctest` (diferencial contra comportamiento de Windows) |
-| 3 | Métrica de "traducciones de respaldo en estado estable" y cola larga de cuadros en `tools/macky` | Alta | `macky-core` | Ampliar `docs/medicion.md` y `tools/macky probar` |
-| 4 | Doctor + Autopilot (tratamientos con presupuesto de intentos, bitácora visible) | Media | `macky-store` | Diseño propio; sin código ajeno |
-| 5 | Un solo botón / siguiente paso en el primer arranque | Media | `macky-store` | Patrón de UX |
-| 6 | Redacción única y consentimiento en 3 estados con ID renovable | Media | `macky-core` (`shared_cache`) | Revisar `shared_cache` y añadir si falta |
-| 7 | Actualizador con rollback y verificación de SHA256 | Media | `macky-store` | Evaluar Sparkle primero |
-| 8 | Detectar el fallo por señales del log, no por código de salida | Media | `macky-core` (`tools/macky log`) | Revisar |
-| 9 | Servidor MCP de soporte | Baja | `macky-store` | Proponer a Esteban |
-| 10 | Generación de cuadros con interpolación de Apple | Baja | mod aparte | Solo si el port fiel está terminado y Esteban lo pide |
-| 11 | Soportar edición Microsoft Store/Game Pass de AoM Retold | Pendiente | `xbox-bridge` + `aomretold-mac` | Pregunta abierta a Esteban |
+| 1 | List of `xgameruntime`/XStore/licence questions per title and downloader errors (`status`/`error`) | High | `xbox-bridge` | Add to the PLAN as input for Step 4; confirm against the AoM Retold `.exe` |
+| 2 | Integrity-read test of one's own `.exe` (position per handle, `GetMappedFileName`, repeated reads) | High | `macky-core` (`win32_vfs`) | New test in `ctest` (differential against Windows behaviour) |
+| 3 | Metric of "fallback translations in steady state" and long tail of frames in `tools/macky` | High | `macky-core` | Extend `docs/medicion.md` and `tools/macky test` |
+| 4 | Doctor + Autopilot (treatments with an attempt budget, visible log) | Medium | `macky-store` | Our own design; no third-party code |
+| 5 | A single button / next step on first launch | Medium | `macky-store` | UX pattern |
+| 6 | Single redaction and 3-state consent with renewable ID | Medium | `macky-core` (`shared_cache`) | Review `shared_cache` and add if missing |
+| 7 | Updater with rollback and SHA256 verification | Medium | `macky-store` | Evaluate Sparkle first |
+| 8 | Detect failure from log signals, not from the exit code | Medium | `macky-core` (`tools/macky log`) | Review |
+| 9 | Support MCP server | Low | `macky-store` | Propose to Esteban |
+| 10 | Frame generation with Apple's interpolation | Low | separate mod | Only if the faithful port is finished and Esteban asks for it |
+| 11 | Support the Microsoft Store/Game Pass edition of AoM Retold | Pending | `xbox-bridge` + `aomretold-mac` | Open question for Esteban |
 
-## 8. En qué se diferencia de nuestro camino
+## 8. How it differs from our path
 
 | | MetalHorizon | MackyGames |
 |---|---|---|
-| CPU | Wine + FEX (ARM64EC) o x86-64 bajo Rosetta | Recompilación estática a ARM64, respaldo híbrido; nunca JIT pura ni Rosetta |
-| Gráficos | vkd3d-proton sobre KosmicKrisp (Vulkan→Metal 4) o D3DMetal | DirectX directo a Metal 4 en una sola capa |
-| Un juego o varios | Un título (FH6) | Muchos, con `macky-core` común |
-| Cuenta | Microsoft vía xodus (Rust, GPL-3.0) | Microsoft vía `xbox-bridge` (login real en `WKWebView`) |
-| Fidelidad | Parches de compatibilidad (GPU falsa, trucos de Rosetta) | Todo se verifica contra el ejecutable original |
-| Qué distribuye | Motores de terceros, cargador firmado de Highball | Solo metadata (mapas de cobertura, hashes); `.dylib` y shaders se generan en el Mac del usuario |
-| Medición | HUD y trazas puntuales | Comparación contra CrossOver/Sikarugir en el mismo Mac (`docs/medicion.md`) |
+| CPU | Wine + FEX (ARM64EC) or x86-64 under Rosetta | Static recompilation to ARM64, hybrid fallback; never pure JIT nor Rosetta |
+| Graphics | vkd3d-proton on KosmicKrisp (Vulkan→Metal 4) or D3DMetal | DirectX straight to Metal 4 in a single layer |
+| One game or several | One title (FH6) | Many, with a common `macky-core` |
+| Account | Microsoft via xodus (Rust, GPL-3.0) | Microsoft via `xbox-bridge` (real login in `WKWebView`) |
+| Fidelity | Compatibility patches (fake GPU, Rosetta tricks) | Everything is verified against the original executable |
+| What it distributes | Third-party engines, Highball's signed loader | Only metadata (coverage maps, hashes); `.dylib` and shaders are generated on the user's Mac |
+| Measurement | HUD and one-off traces | Comparison against CrossOver/Sikarugir on the same Mac (`docs/medicion.md`) |
 
-## 9. Qué no pudimos verificar
+## 9. What we could not verify
 
-- Nada se ejecutó; todo es lectura del repo. No sabemos si compila ni si sus cifras se reproducen.
-- La fecha del commit (2026-12-06) y el README prometen cosas futuras (FSR4, frame generation propio el 20/12/26, herramienta de RAM/VRAM); no hay código de eso.
-- El análisis `ANALYSE-FH6-STORE-MACOS.md` se escribió en una sesión de nube sin Mac y su propio texto dice que parte de lo que afirma sobre FH6 es inferencia de Ferestre para FH5; la sección 7 de ese archivo trae resultados en el Mac de su autor, sin logs en el repo.
-- El número de idiomas: el README dice 34; no contamos cadenas ni revisamos traducciones.
-- Que el protocolo de licencias y tienda que usa xodus siga igual: depende de servicios de Microsoft que cambian.
-- `PASSATION-IA.md` (1014 líneas, en francés) se leyó solo por secciones: la medición del 22 de octubre y la nota de cierre; el resto de la historia no se revisó.
+- Nothing was executed; everything is a reading of the repo. We do not know whether it builds or whether its figures reproduce.
+- The commit date (2026-12-06) and the README promise future things (FSR4, its own frame generation on 20/12/26, RAM/VRAM tool); there is no code for them.
+- The analysis `ANALYSE-FH6-STORE-MACOS.md` was written in a cloud session without a Mac and its own text says that part of what it claims about FH6 is Ferestre's inference for FH5; section 7 of that file brings results on its author's Mac, with no logs in the repo.
+- The number of languages: the README says 34; we did not count strings or review translations.
+- That the licence and store protocol used by xodus stays the same: it depends on Microsoft services that change.
+- `PASSATION-IA.md` (1014 lines, in French) was read only by sections: the October 22 measurement and the closing note; the rest of the history was not reviewed.

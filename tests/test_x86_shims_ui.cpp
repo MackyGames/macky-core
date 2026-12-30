@@ -490,6 +490,89 @@ void TestClipboardHandleFromPasteboard() {
     std::cout << "[test_x86_shims_ui] clipboard: handles built from the pasteboard OK.\n";
 }
 
+// Another Mac app copies while the game runs. Sims 2 pastes from the copy it caches on WM_DRAWCLIPBOARD
+// (its clipboard window 0x10bf887 reads CF_UNICODETEXT only then), so the viewer chain must hear of
+// outside copies, not only of the game's own (sims2-mac#20).
+void TestClipboardHostChangeModel() {
+    using macky::win32wnd::Clipboard;
+    int64_t count = 7;
+    std::u16string board;
+    macky::win32wnd::HostWindowHooks hooks;
+    hooks.get_clipboard_text = [&](std::u16string* out) { if (out) *out = board; return !board.empty(); };
+    hooks.set_clipboard_text = [&](const std::u16string& t) { board = t; ++count; return true; };
+    hooks.clipboard_change_count = [&] { return count; };
+    Clipboard cb;
+    assert(cb.HostPollDue(1000));
+    assert(!cb.TakeHostChange(hooks));       // first look: baseline only
+    ++count;                                 // another app copies
+    assert(!cb.HostPollDue(1100));           // within kHostPollMs: the pump does not read the counter
+    assert(cb.HostPollDue(1000 + Clipboard::kHostPollMs));
+    assert(cb.TakeHostChange(hooks));        // heard once...
+    assert(!cb.TakeHostChange(hooks));       // ...not twice
+    assert(cb.Open(1, 2) && cb.Empty(2));
+    assert(cb.SetText(u"del juego", hooks)); // the guest's own copy moves the counter too
+    assert(cb.Close(2));
+    assert(!cb.TakeHostChange(hooks));       // CloseClipboard already told the viewers
+    ++count;
+    cb.NoteHostChange(hooks);                // e.g. SetClipboardViewer, which sends its own WM_DRAWCLIPBOARD
+    assert(!cb.TakeHostChange(hooks));
+    // Custom text hooks without a counter: no outside copies to hear of.
+    macky::win32wnd::HostWindowHooks no_counter = hooks;
+    no_counter.clipboard_change_count = nullptr;
+    Clipboard cb2;
+    assert(!cb2.TakeHostChange(no_counter));
+    ++count;
+    assert(!cb2.TakeHostChange(no_counter));
+    std::cout << "[test_x86_shims_ui] clipboard: outside copies seen once per change, own copies ignored OK.\n";
+}
+
+void TestClipboardCopyFromMacReachesGame() {
+    macky::ResetUiSystemStateForTests();
+    macky::win32wnd::UsePrivateHostPasteboard(true); // never the user's clipboard
+    macky::win32wnd::HostPasteboardSetText(u"antes");
+    Harness h;
+    h.exec.GuestClipboard().SetHostPollIntervalMs(0);
+    const int viewer = h.Call("SetClipboardViewer", {0});
+    const int open = h.Call("OpenClipboard", {1});
+    h.Call("EmptyClipboard");
+    h.Call("SetClipboardData", {2, 3});
+    const int close = h.Call("CloseClipboard");
+    const int peek = h.Call("PeekMessageA", {4, 1, 1, 1, 1}); // the pump polls the pasteboard
+    h.Load();
+    constexpr uint32_t kViewerTid = 0x78u;
+    macky::win32wnd::Window vw;
+    vw.owner_tid = kViewerTid;
+    const uint32_t viewer_hwnd = static_cast<uint32_t>(h.exec.Windows().CreateWindow(vw));
+    const uint32_t wide = h.AllocWide(u"Jos\u00E9 del juego");
+    const uint32_t msg = h.Alloc(28);
+    h.SetArg(0, viewer_hwnd); h.SetArg(1, 0); h.SetArg(2, 13); h.SetArg(3, wide); h.SetArg(4, msg);
+    h.Run();
+    assert(h.Result(viewer) == 0u && h.Result(open) == 1u && h.Result(close) == 1u && h.Result(peek) == 0u);
+    auto drawclipboards = [&] {
+        int n = 0;
+        macky::win32wnd::Message m;
+        while (h.exec.Windows().NextMessage(kViewerTid, 0, 0, 0, true, 0, nullptr, m)) {
+            assert(m.hwnd == viewer_hwnd && m.message == macky::win32wnd::WM_DRAWCLIPBOARD);
+            ++n;
+        }
+        return n;
+    };
+    // Registration + the game's own copy; the pump's poll adds nothing for the game's own text.
+    assert(drawclipboards() == 2);
+    std::u16string got;
+    assert(macky::win32wnd::HostPasteboardGetText(&got) && got == u"Jos\u00E9 del juego"); // game -> Mac
+    macky::PollHostClipboard(h.exec);
+    assert(drawclipboards() == 0);
+    // Mac -> game: another app copies; the next pump tells the chain once.
+    macky::win32wnd::HostPasteboardSetText(u"Jos\u00E9 desde el Mac");
+    macky::PollHostClipboard(h.exec);
+    assert(drawclipboards() == 1);
+    macky::PollHostClipboard(h.exec);
+    assert(drawclipboards() == 0);
+    macky::win32wnd::UsePrivateHostPasteboard(false);
+    std::cout << "[test_x86_shims_ui] clipboard: a Mac copy reaches the viewer chain, the game's copy reaches the Mac OK.\n";
+}
+
 } // namespace
 
 // The Windows / hardware seed reaches a 32-bit guest: its first registry call seeds
@@ -760,6 +843,8 @@ int main() {
     TestClipboardCopyFromGame();
     TestClipboardPasteIntoGame();
     TestClipboardHandleFromPasteboard();
+    TestClipboardHostChangeModel();
+    TestClipboardCopyFromMacReachesGame();
     TestRegistrySeedX86();
     TestGpuIdentityCoherence();
     TestWindowsVersionX86();

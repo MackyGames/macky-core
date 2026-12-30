@@ -2,6 +2,7 @@
 // compile cap, D3D9 and DXIL prep paths. No game files: synthetic shaders and a fake converter.
 
 #undef NDEBUG
+#include "macky/prepare.hpp"
 #include "macky/shader_prep.hpp"
 
 #include <sys/stat.h>
@@ -184,13 +185,20 @@ void TestToolIdentity() {
     const fs::path tool = g_root / "tool.bin";
     std::ofstream(tool) << "v1";
     const ToolIdentity a = IdentifyTool(tool.string());
-    assert(a.found && a.size == 2 && a.Key().size() == 16);
+    assert(a.found && a.Key().size() == 16);
     assert(IdentifyTool(tool.string()).Key() == a.Key());
     fs::last_write_time(tool, fs::last_write_time(tool) + std::chrono::seconds(5));
-    assert(IdentifyTool(tool.string()).Key() != a.Key()); // same bytes, new mtime: another identity
+    assert(IdentifyTool(tool.string()).Key() == a.Key()); // another date, the same tool
     std::ofstream(tool) << "v2-longer";
     assert(IdentifyTool(tool.string()).Key() != a.Key());
     assert(!IdentifyTool((g_root / "missing").string()).found && IdentifyTool("").Key() == "none");
+    // A program is known by its build, wherever it is and whoever signed it.
+    const fs::path here = g_root / "copy", self = "/bin/ls";
+    fs::copy_file(self, here);
+    const ToolIdentity m = IdentifyTool(self.string());
+    assert(m.found && m.build.size() % 32 == 0 && m.build != macky::prepare::Sha256FileHex(self.string()));
+    std::ofstream(here, std::ios::app) << "signature";
+    assert(IdentifyTool(here.string()).Key() == m.Key() && IdentifyTool("/bin/cat").Key() != m.Key());
     std::printf("tool identity: ok\n");
 }
 

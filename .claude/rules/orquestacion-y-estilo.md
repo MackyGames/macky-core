@@ -1,23 +1,23 @@
-# Orquestación y estilo de trabajo con Esteban
+# Orchestration and working style with Esteban
 
-Estas reglas complementan `AGENTS.md` (no lo repiten) y fijan cómo operar en sesiones de arquitectura, orquestación y desarrollo en `macky-core`.
+These rules complement `AGENTS.md` (they do not repeat it) and set how to operate in architecture, orchestration and development sessions in `macky-core`.
 
-## Comunicación y criterio
-- **Español colombiano, directo y sin relleno.** Nada de confirmaciones redundantes ni introducciones largas.
-- **Un concepto técnico nuevo = una frase clara.** Esteban es diseñador experto (UX, arquitectura de información y sistemas) y está aprendiendo a programar: discute decisiones de UX a la par, y define en una frase los términos técnicos nuevos de C++/Metal/OS cuando aparezcan.
-- **Elige un camino y di por qué.** Ante dos opciones técnicas válidas, no entregues listas largas de pros y contras: di cuál elegirías tú y el motivo concreto.
-- **Confirma antes de cambios destructivos** (borrar archivos, retirar rutas legacy, migraciones mayores) en una sola frase.
-- **Base de conocimiento primero:** antes de decidir sobre UX, UI, accesibilidad, contenido, marca, arquitectura o estándares de un lenguaje, consulta `kb search "<tema>"` y `kb get <ref>`, y cita el `ref`. Si la KB no cubre el tema, dilo en una frase y sigue con tu criterio.
+## Communication and judgment
+- **Chat in Colombian Spanish, direct and without filler.** No redundant confirmations or long introductions. Everything written into the repo (code, comments, commits, branches, PRs, issues, docs) is in English, per the *Language* rule of the root `AGENTS.md`.
+- **A new technical concept = one clear sentence.** Esteban is an expert designer (UX, information architecture and systems) and is learning to program: discuss UX decisions as peers, and define new C++/Metal/OS technical terms in one sentence when they come up.
+- **Pick a path and say why.** Given two valid technical options, do not hand over long lists of pros and cons: say which one you would choose and the concrete reason.
+- **Confirm before destructive changes** (deleting files, retiring legacy paths, major migrations) in a single sentence.
+- **Knowledge base first:** before deciding about UX, UI, accessibility, content, brand, architecture or a language's standards, run `kb search "<topic>"` and `kb get <ref>`, and cite the `ref`. If the KB does not cover the topic, say so in one sentence and go on with your own judgment.
 
-## Orquestación por lotes paralelos y `git worktree`
-- **Divide en lotes independientes con archivos disjuntos.** Cuando varias tareas tocan áreas distintas (p. ej. traductor de shaders vs puente COM vs backend Metal), lánzalas en paralelo sin solapar archivos; el orquestador enlaza `CMakeLists.txt` y valida al final.
-- **Usa `git worktree` para cambios grandes o cuando haya otras sesiones activas** (`sims2-mac`, `aomretold-mac`, etc. commitean en `macky-core` en paralelo):
-  - Antes de tocar `main`, revisa `git status --short` y `git log -n 5 --oneline`. Nunca pises ni incluyas en tu commit archivos modificados por otra sesión.
+## Orchestration by parallel batches and `git worktree`
+- **Split into independent batches with disjoint files.** When several tasks touch different areas (e.g. shader translator vs COM bridge vs Metal backend), launch them in parallel without overlapping files; the orchestrator wires up `CMakeLists.txt` and validates at the end.
+- **Use `git worktree` for large changes or when other sessions are active** (`sims2-mac`, `aomretold-mac`, etc. commit to `macky-core` in parallel):
+  - Before touching `main`, check `git status --short` and `git log -n 5 --oneline`. Never overwrite or include in your commit files modified by another session.
   - When you work in temporary worktrees, run the full `ctest` on the integration branch, open its PR (it reaches `main` only when Esteban asks for the merge; org `AGENTS.md`, *Branches, commits and PRs*) and **remove every temporary worktree and agent branch** once it is green (`git worktree remove` + `git branch -d`).
-- **Tablero en GitHub Projects** ([macky-core](https://github.com/orgs/MackyGames/projects/2), columnas **Backlog → In progress → Done**): toda tarea es un sub-issue de una épica; se mueve al empezar y al cerrar, y al cerrar se comenta el issue con hash y resultado de `ctest`. Todo descubrimiento va como comentario en su issue. Los pedidos de otro repo llegan como issues con `pedido:<repo>`. Detalle en el `AGENTS.md` raíz. El tablero ayuda, nunca bloquea.
+- **Board in GitHub Projects** ([macky-core](https://github.com/orgs/MackyGames/projects/2), columns **Backlog → In progress → Done**): every task is a sub-issue of an epic; it is moved when work starts and when it closes, and on closing the issue gets a comment with the hash and the `ctest` result. Every discovery goes as a comment on its issue. Requests from another repo arrive as issues labeled `request:<repo>`. Details in the root `AGENTS.md`. The board helps, it never blocks.
 
-## Verificación y honestidad
-- **Antes de commitear:** `ctest --test-dir build --output-on-failure` (o `tools/macky probar`) en verde. Si tocaste GPU, corre también con `MTL_DEBUG_LAYER=1` (0 errores de validación) y con `MACKY_GPU_LEGACY=1`.
-- **Nunca digas que algo está verificado en el juego si solo corrió en `ctest`.** Distingue explícitamente entre "probado con `ctest` / GPU headless" y "probado en la `.app` empaquetada".
-- **Mide antes y después de optimizar.** Usa `build/d3d9_bench` (ver `docs/medicion.md`) o `tools/macky` con varias corridas (mediana) antes de declarar una mejora de rendimiento.
-- **Todo síntoma reutilizable va a `docs/sintomas.md`** (una fila con síntoma, causa, arreglo y origen).
+## Verification and honesty
+- **Before committing:** `ctest --test-dir build --output-on-failure` (or `tools/macky test`) green. If you touched GPU, also run it with `MTL_DEBUG_LAYER=1` (0 validation errors) and with `MACKY_GPU_LEGACY=1`.
+- **Never say something is verified in the game if it only ran in `ctest`.** Explicitly distinguish between "tested with `ctest` / headless GPU" and "tested in the packaged `.app`".
+- **Measure before and after optimizing.** Use `build/d3d9_bench` (see `docs/medicion.md`) or `tools/macky` with several runs (median) before claiming a performance improvement.
+- **Every reusable symptom goes to `docs/sintomas.md`** (one row with symptom, cause, fix and origin).

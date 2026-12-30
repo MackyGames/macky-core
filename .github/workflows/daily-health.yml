@@ -1,0 +1,78 @@
+# Daily health check of the org (read-only on every repo). Keeps ONE issue in macky-core open while
+# something is wrong ("Daily health check") and closes it when everything is fine again.
+name: daily-health
+
+on:
+  schedule:
+    - cron: "41 11 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: daily-health
+  cancel-in-progress: true
+
+jobs:
+  health:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          # Every repo of the org (same list as tools/macky_cli/repos.py; test_repo_kit checks it).
+          repositories: aomretold-mac,donaldduck-mac,gta6-mac,lilostitch-mac,macky-core,macky-store,nfsu2-mac,planetzoo2-mac,pop-trilogy-mac,sims1-engine-arm,sims1-mac,sims2-mac,simslifestories-mac,steam-bridge,tarzan-mac,tigger-mac,xbox-bridge,zootycoon2-mac
+          permission-contents: read
+          permission-pull-requests: read
+          permission-actions: read
+      - name: Look at every repo
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOS: aomretold-mac,donaldduck-mac,gta6-mac,lilostitch-mac,macky-core,macky-store,nfsu2-mac,planetzoo2-mac,pop-trilogy-mac,sims1-engine-arm,sims1-mac,sims2-mac,simslifestories-mac,steam-bridge,tarzan-mac,tigger-mac,xbox-bridge,zootycoon2-mac
+        run: |
+          set -u
+          out="$RUNNER_TEMP/report.md"; : > "$out"
+          problem() { echo "- $*" >> "$out"; }
+          for r in ${REPOS//,/ }; do
+            # The repo kit is there.
+            gh api "repos/MackyGames/$r/contents/.github/pull_request_template.md" >/dev/null 2>&1 || problem "$r: repo kit missing (\`macky repos sync --repo $r --into <checkout>\`)"
+            # Last checks run on main.
+            c="$(gh run list -R "MackyGames/$r" --branch main --event push --limit 1 --json conclusion,workflowName,url \
+                  --jq '.[] | select(.conclusion == "failure") | "\(.workflowName) \(.url)"' 2>/dev/null || true)"
+            [ -z "$c" ] || problem "$r: last run on main failed: $c"
+            # Import PRs stuck for more than two days.
+            s="$(gh pr list -R "MackyGames/$r" --state open --json headRefName,createdAt,url \
+                  --jq '.[] | select(.headRefName | startswith("chore/cache-import-")) | select((now - (.createdAt | fromdateiso8601)) > 172800) | .url' 2>/dev/null || true)"
+            [ -z "$s" ] || problem "$r: cache-import PR open for more than 2 days: $s"
+            # PRs nobody looked at for two weeks.
+            n="$(gh pr list -R "MackyGames/$r" --state open --json updatedAt --jq '[.[] | select((now - (.updatedAt | fromdateiso8601)) > 1209600)] | length' 2>/dev/null || echo 0)"
+            [ "$n" = 0 ] || problem "$r: $n open PRs without activity for 14 days"
+          done
+          for w in cache-import report-import weekly-security; do
+            c="$(gh run list -R MackyGames/macky-core --workflow "$w.yml" --limit 1 --json conclusion,url --jq '.[] | select(.conclusion == "failure") | .url' 2>/dev/null || true)"
+            [ -z "$c" ] || problem "macky-core: last $w run failed: $c"
+          done
+          cat "$out"
+          echo "REPORT=$out" >> "$GITHUB_ENV"
+      - name: Open, update or close the health issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Daily health check"
+          num="$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          if [ -s "$REPORT" ]; then
+            body="$(printf 'Problems found by [daily-health](%s) on %s:\n\n%s\n\nThis issue closes itself when a run finds nothing.\n' "$RUN" "$(date -u +%F)" "$(cat "$REPORT")")"
+            if [ -n "$num" ]; then gh issue edit "$num" -R "$REPO" --body "$body"; else gh issue create -R "$REPO" --title "$title" --label ready-for-human --body "$body"; fi
+          elif [ -n "$num" ]; then
+            gh issue close "$num" -R "$REPO" --comment "Everything healthy again ($RUN)."
+          fi

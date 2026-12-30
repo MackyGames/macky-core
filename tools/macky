@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""macky: comandos cortos para agentes (salida corta por defecto; --completo, --json, --salida).
+"""macky: short commands for agents (short output by default; --full, --json, --output).
 
-Cada subcomando es tools/macky_cli/<nombre>.py con AYUDA, configurar(parser) y ejecutar(args) -> int.
-Se descubren solos: agregar un archivo basta. Los .exe son siempre de solo lectura.
+Each subcommand is tools/macky_cli/<name>.py with HELP, configure(parser) and run(args) -> int.
+They are discovered on their own: adding a file is enough. The .exe files are always read-only.
+
+Transition aliases (hidden from the help): a module may list its old Spanish names in ALIASES, its old flags in
+FLAG_ALIASES ({"--old": "--new"}) and the old names of its own subcommands in SUBCOMMAND_ALIASES. The old output
+flags (--completo, --salida) live in common.FLAG_ALIASES. The arguments are rewritten before argparse sees them.
 """
 import argparse
 import importlib
@@ -10,49 +14,81 @@ import os
 import pkgutil
 import sys
 
-AQUI = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, AQUI)
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True
 
-NO_SUBCOMANDOS = {"comun", "pe", "shims"}
+NOT_SUBCOMMANDS = {"common", "pe", "shims", "catalog", "ds_store"}
 
 
-def descubrir():
+def discover():
     import macky_cli
-    encontrados, rotos = {}, {}
+    found, broken = {}, {}
     for info in pkgutil.iter_modules(macky_cli.__path__):
-        nombre = info.name
-        if nombre.startswith("_") or nombre in NO_SUBCOMANDOS:
+        name = info.name
+        if name.startswith("_") or name in NOT_SUBCOMMANDS:
             continue
         try:
-            mod = importlib.import_module("macky_cli." + nombre)
-        except Exception as e:  # un subcomando roto no tumba a los demás
-            rotos[nombre] = "%s: %s" % (type(e).__name__, e)
+            mod = importlib.import_module("macky_cli." + name)
+        except Exception as e:  # a broken subcommand does not take the others down
+            broken[name] = "%s: %s" % (type(e).__name__, e)
             continue
-        if all(hasattr(mod, a) for a in ("AYUDA", "configurar", "ejecutar")):
-            encontrados[nombre] = mod
-    return encontrados, rotos
+        if all(hasattr(mod, a) for a in ("HELP", "configure", "run")):
+            found[name] = mod
+    return found, broken
+
+
+def rewrite_aliases(argv, mods):
+    """Maps the old Spanish subcommand and flag names to the English ones (hidden transition aliases)."""
+    from macky_cli import common
+    argv = list(argv)
+    pos = next((i for i, a in enumerate(argv) if not a.startswith("-")), None)
+    if pos is None:
+        return argv
+    names = {old: new for new, mod in mods.items() for old in getattr(mod, "ALIASES", ())}
+    cmd = names.get(argv[pos], argv[pos])
+    argv[pos] = cmd
+    mod = mods.get(cmd)
+    if mod is None:
+        return argv
+    flags = dict(common.FLAG_ALIASES)
+    flags.update(getattr(mod, "FLAG_ALIASES", {}))
+    subs = getattr(mod, "SUBCOMMAND_ALIASES", {})
+    sub_done = not subs
+    for i in range(pos + 1, len(argv)):
+        a = argv[i]
+        if a == "--":  # everything after -- goes to the game untouched
+            break
+        if a.startswith("--"):
+            key, eq, val = a.partition("=")
+            if key in flags:
+                argv[i] = flags[key] + eq + val
+        elif not sub_done and not a.startswith("-"):
+            argv[i] = subs.get(a, a)
+            sub_done = True
+    return argv
 
 
 def main(argv=None):
-    mods, rotos = descubrir()
+    mods, broken = discover()
+    argv = rewrite_aliases(sys.argv[1:] if argv is None else argv, mods)
     parser = argparse.ArgumentParser(prog="macky", description=__doc__.strip().split("\n")[0])
-    sub = parser.add_subparsers(dest="cmd", metavar="<subcomando>")
-    for nombre in sorted(mods):
-        p = sub.add_parser(nombre, help=mods[nombre].AYUDA, description=mods[nombre].AYUDA)
-        mods[nombre].configurar(p)
-        p.set_defaults(_ejecutar=mods[nombre].ejecutar)
-    for nombre, err in sorted(rotos.items()):
-        sub.add_parser(nombre, help="(roto) " + err).set_defaults(_roto=err)
+    sub = parser.add_subparsers(dest="cmd", metavar="<subcommand>")
+    for name in sorted(mods):
+        p = sub.add_parser(name, help=mods[name].HELP, description=mods[name].HELP)
+        mods[name].configure(p)
+        p.set_defaults(_run=mods[name].run)
+    for name, err in sorted(broken.items()):
+        sub.add_parser(name, help="(broken) " + err).set_defaults(_broken=err)
     args = parser.parse_args(argv)
-    if getattr(args, "_roto", None):
-        sys.stderr.write("macky %s no carga: %s\n" % (args.cmd, args._roto))
+    if getattr(args, "_broken", None):
+        sys.stderr.write("macky %s does not load: %s\n" % (args.cmd, args._broken))
         return 2
-    if not getattr(args, "_ejecutar", None):
+    if not getattr(args, "_run", None):
         parser.print_help()
         return 2
     try:
-        return int(args._ejecutar(args) or 0)
+        return int(args._run(args) or 0)
     except BrokenPipeError:
         return 0
     except KeyboardInterrupt:

@@ -1,0 +1,131 @@
+# Reusable ubuntu checks for every MackyGames repo (the repo kit, tools/templates/github/).
+# Callers: .github/workflows/checks.yml in each repo, pinned to a macky-core commit SHA.
+# No ctest here: GitHub's macOS runners have no Metal 4. ctest runs on Esteban's Mac before each commit.
+name: checks
+
+on:
+  workflow_call:
+    inputs:
+      allow-paths:
+        description: Extended regex of tracked paths the forbidden-files check accepts (fixtures)
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  secrets:
+    name: secrets (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum verified)
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan the new commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BASE" 2>/dev/null; then
+            range="$BASE..$HEAD"
+          else
+            range="$HEAD"
+          fi
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 --log-opts="--no-merges $range" .
+
+  forbidden-files:
+    name: forbidden files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No binaries, game data, keys or ignored files in git
+        env:
+          ALLOW: ${{ inputs.allow-paths }}
+        run: |
+          fail=0
+          allow() { [ -n "$ALLOW" ] && grep -Eq "$ALLOW" <<< "$1"; }
+          # Tracked files that .gitignore says should not be there.
+          while IFS= read -r f; do
+            allow "$f" || { echo "::error file=$f::tracked but ignored by .gitignore"; fail=1; }
+          done < <(git ls-files -ci --exclude-standard)
+          # Big files (2 MB).
+          while IFS= read -r -d '' f; do
+            [ -f "$f" ] || continue
+            size=$(stat -c %s "$f")
+            if [ "$size" -gt 2097152 ] && ! allow "$f"; then echo "::error file=$f::$size bytes (limit 2 MB)"; fail=1; fi
+          done < <(git ls-files -z)
+          # Native modules, game files and keys: never in a repo (org AGENTS.md, base rule).
+          pattern='\.(dylib|so|exe|dll|sys|ocx|cab|msi|iso|mdf|mds|nrg|dmg|pkg|package|bar|big|pak|vpk|wad|pem|key|p12|p8|pfx|keystore|mobileprovision)$|(^|/)(id_rsa|id_ed25519)[^/]*$|(^|/)\.env(\..*)?$|(^|/)\.dev\.vars$'
+          while IFS= read -r f; do
+            allow "$f" || { echo "::error file=$f::forbidden file type (binaries, game data and keys stay out of git)"; fail=1; }
+          done < <(git ls-files | grep -Ei "$pattern" | grep -Ev '(^|/)\.env\.example$' || true)
+          exit $fail
+
+  pr-title:
+    name: conventional PR title
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          re='^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([a-z0-9._/-]+\))?!?: [^ ].{2,}$'
+          if grep -Eq "$re" <<< "$TITLE"; then echo "ok: $TITLE"; exit 0; fi
+          echo "::error::PR title must be a conventional commit: 'type(scope)?: summary' with type feat, fix, perf, refactor, docs, test, build, ci, chore, style or revert. Got: $TITLE"
+          exit 1
+
+  workflow-lint:
+    name: workflow lint (actionlint, zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint and zizmor (checksum verified)
+        env:
+          ACTIONLINT: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          ZIZMOR: 1.33.1
+          ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/z"
+          curl -fsSL -o "$RUNNER_TEMP/al.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT}/actionlint_${ACTIONLINT}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/al.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/al.tgz" -C "$RUNNER_TEMP/bin" actionlint
+          curl -fsSL -o "$RUNNER_TEMP/zz.tgz" "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ZIZMOR_SHA256  $RUNNER_TEMP/zz.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zz.tgz" -C "$RUNNER_TEMP/z"
+          find "$RUNNER_TEMP/z" -type f -name zizmor -exec install -m 755 {} "$RUNNER_TEMP/bin/zizmor" \;
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: actionlint
+        run: |
+          if ! ls .github/workflows/*.y*ml >/dev/null 2>&1; then echo "no workflows"; exit 0; fi
+          actionlint -color
+      - name: zizmor
+        run: |
+          if [ ! -d .github/workflows ]; then echo "no workflows"; exit 0; fi
+          zizmor --offline --min-severity medium .github/workflows

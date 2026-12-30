@@ -603,6 +603,60 @@ int main() {
         dev->Destroy(depth);
     }
 
+    // ---- 13b) Pipeline without a fragment shader (depth prepass, shadow map): the depth is written ----
+    {
+        GpuTextureDesc dd;
+        dd.format = GpuFormat::D32Float;
+        dd.width = dd.height = kRt;
+        dd.usage = kUsageRenderTarget;
+        GpuTexture* depth = dev->CreateTexture(dd);
+        assert(depth);
+        GpuPipelineDesc only;
+        only.vertex_shader = h_vs_full;
+        only.depth_stencil_format = GpuFormat::D32Float;
+        GpuPipeline* depth_only = comp.GetPipeline(only);
+        assert(depth_only);
+        GpuDepthStencilDesc wr;
+        wr.depth_test = wr.depth_write = true;
+        wr.depth_compare = GpuCompare::Less;
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        GpuRenderPassDesc rp;
+        rp.depth_stencil = depth;
+        rp.clear_depth = true;
+        rp.depth = 1.0f;
+        cl->BeginRenderPass(rp);
+        const float vp[6] = {0.0f, 0.0f, float(kRt), float(kRt), 0.0f, 1.0f};
+        cl->SetViewport(vp);
+        cl->SetScissor(0, 0, kRt, kRt);
+        cl->SetPipeline(depth_only);
+        cl->SetDepthStencil(dev->GetDepthStencil(wr), 0, 0);
+        BindFcb(cl, 0.25f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndRenderPass();
+        // Read back through the depth test: a colour draw behind the prepass is hidden, one in front is not.
+        BeginPass(cl, rt, depth, false);
+        cl->SetPipeline(comp.GetPipeline(FullPd(h_flat, GpuFormat::BGRA8, GpuFormat::D32Float)));
+        wr.depth_write = false;
+        cl->SetDepthStencil(dev->GetDepthStencil(wr), 0, 0);
+        cl->BeginOcclusionQuery(11);
+        BindFcb(cl, 0.3f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndOcclusionQuery();
+        cl->BeginOcclusionQuery(12);
+        BindFcb(cl, 0.2f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndOcclusionQuery();
+        cl->EndRenderPass();
+        dev->Wait(dev->Submit(cl));
+        uint64_t behind = 1, front = 0;
+        assert(dev->ReadOcclusionResult(11, &behind) && dev->ReadOcclusionResult(12, &front));
+        std::printf("[test_gpu_metal4] depth-only pipeline: behind %llu, in front %llu\n",
+                    static_cast<unsigned long long>(behind), static_cast<unsigned long long>(front));
+        assert(behind == 0 && front == uint64_t(kRt) * kRt);
+        dev->Destroy(depth);
+    }
+
     // ---- 14) MTL4Archive: SerializeArchive -> OpenArchive on a second device --------------------
     {
         char dir[] = "/tmp/macky_gpu_archive_XXXXXX";
@@ -789,6 +843,66 @@ int main() {
                     double(macky::dxgi::PhysicalMemory()) / GiB, double(ws) / GiB, double(ad.DedicatedVideoMemory) / GiB,
                     double(ad.SharedSystemMemory) / GiB, double(local.Budget) / GiB, double(local.CurrentUsage) / MiB,
                     double(macky::dxgi::ProcessPhysFootprint()) / MiB);
+    }
+
+    {
+        // Every commit reports: with one set of options for all of them only the first did, and GPU errors were invisible.
+        dev->Wait(dev->SubmittedValue());
+        usleep(50000);   // the reports of earlier commits
+        const uint64_t before = dev->GetFeedback().completed;
+        GpuBuffer* a = dev->CreateBuffer(64, true);
+        GpuBuffer* b = dev->CreateBuffer(64, true);
+        for (int i = 0; i < 8; ++i) {
+            GpuCommandList* l = dev->BeginCommandList();
+            l->CopyBuffer(b->gpu_address, a->gpu_address, 64);
+            dev->Submit(l);
+        }
+        dev->Wait(dev->SubmittedValue());
+        for (int i = 0; i < 400 && dev->GetFeedback().completed < before + 8; ++i) usleep(5000);
+        assert(dev->GetFeedback().completed == before + 8 && dev->GetFeedback().errors == 0);
+
+        // A list without commands is not sent to the GPU, and still completes after the work before it.
+        const GpuTimeline from = dev->SubmittedValue();
+        std::memset(a->cpu, 0x5A, 64);
+        GpuCommandList* l = dev->BeginCommandList();
+        l->CopyBuffer(b->gpu_address, a->gpu_address, 64);
+        dev->Submit(l, true);
+        for (int i = 0; i < 5; ++i) dev->Submit(dev->BeginCommandList(), true);
+        dev->Wait(from + 6);
+        assert(dev->CompletedValue() == from + 6 && static_cast<const uint8_t*>(b->cpu)[63] == 0x5A);
+        for (int i = 0; i < 3; ++i) dev->Submit(dev->BeginCommandList());
+        assert(dev->WaitReached(from + 9, 5000));
+        usleep(50000);
+        assert(dev->GetFeedback().completed == before + 9);
+        dev->Destroy(a);
+        dev->Destroy(b);
+        std::printf("[test_gpu_metal4] GPU feedback of every submission, lists without commands OK\n");
+    }
+
+    {
+        // Held lists go to the GPU together, in order, and only when somebody needs them.
+        GpuDevice& d = *dev;
+        auto hold = [&](int n) { for (int i = 0; i < n; ++i) d.Submit(d.BeginCommandList(), true); };
+        d.Wait(d.SubmittedValue());
+        const GpuTimeline from = d.SubmittedValue();
+        hold(3);
+        assert(d.SubmittedValue() == from + 3 && !d.WaitReached(from + 1, 50) && d.CompletedValue() == from);
+        d.Flush();
+        assert(d.WaitReached(from + 3, 5000));
+        hold(2);
+        d.Wait(from + 4); // a wait sends them
+        assert(d.WaitReached(from + 5, 5000));
+        hold(1);
+        d.Flush(true); // nothing else is running
+        assert(d.WaitReached(from + 6, 5000));
+        hold(1);
+        d.Submit(d.BeginCommandList());
+        assert(d.WaitReached(from + 8, 5000));
+        hold(100); // never piles up without end
+        assert(d.WaitReached(from + 80, 5000));
+        d.Wait(d.SubmittedValue());
+        assert(d.GetFeedback().errors == 0);
+        std::printf("[test_gpu_metal4] held submissions OK\n");
     }
 
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));

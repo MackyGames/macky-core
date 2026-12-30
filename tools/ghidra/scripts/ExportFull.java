@@ -1,4 +1,4 @@
-// Exporta todas las funciones descompiladas, en paralelo, ordenadas por dirección. Cada una empieza con "// ==== <dirección> <nombre>". Arg: archivo de salida.
+// Exports every decompiled function, in parallel, sorted by address. Each one starts with "// ==== <address> <name>". Arg: output file.
 import ghidra.app.script.GhidraScript;
 import ghidra.app.decompiler.*;
 import ghidra.app.decompiler.parallel.*;
@@ -17,7 +17,7 @@ public class ExportFull extends GhidraScript {
         Function f = r.getFunction();
         String c = (r.decompileCompleted() && r.getDecompiledFunction()!=null) ? r.getDecompiledFunction().getC() : null;
         if (c == null) {
-          StringBuilder b = new StringBuilder("// (no se pudo descompilar: " + String.valueOf(r.getErrorMessage()).trim().replace('\n',' ') + ")\n// Desensamblado de respaldo:\n");
+          StringBuilder b = new StringBuilder("// (could not decompile: " + String.valueOf(r.getErrorMessage()).trim().replace('\n',' ') + ")\n// Fallback disassembly:\n");
           for (Instruction i : currentProgram.getListing().getInstructions(f.getBody(), true)) b.append("//   ").append(i.getAddress()).append("  ").append(i.toString()).append("\n");
           return new String[]{ f.getEntryPoint().toString(), "// ==== " + f.getEntryPoint() + " " + f.getName(), null, b.toString() };
         }
@@ -27,7 +27,7 @@ public class ExportFull extends GhidraScript {
     cb.setTimeout(180);
     List<String[]> res = ParallelDecompiler.decompileFunctions(cb, fs, monitor);
     cb.dispose();
-    // Orden numérico: funcion.py busca por bisección.
+    // Numeric order: function.py looks things up by bisection.
     res.sort((x, y) -> Long.compareUnsigned(Long.parseUnsignedLong(x[0],16), Long.parseUnsignedLong(y[0],16)));
     int fail = 0;
     try (PrintWriter w = new PrintWriter(new BufferedWriter(new OutputStreamWriter(new FileOutputStream(out), "UTF-8")))) {

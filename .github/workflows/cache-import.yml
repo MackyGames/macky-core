@@ -1,0 +1,265 @@
+# Global daily shared-cache import (replaces infra/cache-worker/github-actions-import.yml.example).
+#
+# For every game in GAMES (infra/cache-worker/wrangler.toml):
+#   import   (ubuntu)  objects from R2 -> data/ of the game -> PR chore/cache-import-<date> in the game repo
+#   merge    (ubuntu)  waits for the game PR's checks and merges it (Esteban's decision: the only
+#                      auto-merge in the org), saves the import state and clears the imported objects
+#   publish  (ubuntu)  signs the seed and publishes it as a release per exe, tag seed-<sha12>
+#
+# No macOS runner here (Esteban's decision): the x86 certifier does not read the imported data, it checks
+# the translator, and ctest runs it on Esteban's Mac before the translator changes.
+#
+# The games download their seed from that release (seed::kGitHubSeedUrl).
+# Secrets (macky-core only): R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, MACKY_SEED_KEY
+# (only the publish job reads it), MACKY_BOT_PRIVATE_KEY; variable MACKY_BOT_APP_ID.
+name: cache-import
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      game:
+        description: Only this game (empty = every game in GAMES)
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: cache-import
+  cancel-in-progress: false
+
+jobs:
+  games:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        env:
+          ONLY: ${{ inputs.game }}
+        run: |
+          list="$(python3 -I infra/cache-worker/scripts/sync_games.py --matrix)"
+          if [ -n "$ONLY" ]; then
+            list="$(printf '%s' "$list" | ONLY="$ONLY" python3 -I -c 'import json,os,sys; g=json.load(sys.stdin); o=os.environ["ONLY"]; print(json.dumps([o] if o in g else []))')"
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "games: $list"
+
+  import:
+    needs: games
+    if: needs.games.outputs.list != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.list) }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: ${{ matrix.game }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: macky-core
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MackyGames/${{ matrix.game }}
+          path: ${{ matrix.game }}
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+      - name: Build the seed tools
+        run: macky-core/tools/ci/build_seed_tools.sh "$RUNNER_TEMP/seedtools"
+      - name: Import from R2 and open the PR
+        id: import
+        env:
+          GAME: ${{ matrix.game }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MACKY_MODO: ci
+          MACKY_PSO_SEED: ${{ runner.temp }}/seedtools/macky_pso_seed
+          MACKY_IMPORT_ESTADO: ${{ runner.temp }}/state/import-state.txt
+          MACKY_LOG_DIR: ${{ runner.temp }}/logs
+          GIT_AUTHOR_NAME: mackygames-bot[bot]
+          GIT_AUTHOR_EMAIL: mackygames-bot[bot]@users.noreply.github.com
+        run: |
+          gh auth setup-git
+          python3 -I macky-core/tools/import_friend_data --game "$GAME" --data-dir "$GAME/data" \
+            --pso-seed "$MACKY_PSO_SEED" --state "$MACKY_IMPORT_ESTADO" --r2-state download
+          macky-core/tools/import_daily_cache.sh --game "$GAME"
+      - name: Save the state when there is no PR (rejections are not retried every day)
+        if: steps.import.outputs.changed == 'false'
+        env:
+          GAME: ${{ matrix.game }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MACKY_IMPORT_ESTADO: ${{ runner.temp }}/state/import-state.txt
+        run: |
+          [ -f "$MACKY_IMPORT_ESTADO" ] || exit 0
+          python3 -I macky-core/tools/import_friend_data --game "$GAME" --state "$MACKY_IMPORT_ESTADO" --r2-state upload
+      - name: Record the result for the next jobs
+        env:
+          GAME: ${{ matrix.game }}
+          CHANGED: ${{ steps.import.outputs.changed }}
+          COVERAGE: ${{ steps.import.outputs.coverage_changed }}
+          PR: ${{ steps.import.outputs.pr }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/state/import-state.txt" "$RUNNER_TEMP/out/state.txt" 2>/dev/null || : > "$RUNNER_TEMP/out/state.txt"
+          python3 -I -c 'import json,os; print(json.dumps({"game": os.environ["GAME"], "changed": os.environ.get("CHANGED") == "true", "coverage": os.environ.get("COVERAGE") == "true", "pr": os.environ.get("PR", "")}))' > "$RUNNER_TEMP/out/result.json"
+          cat "$RUNNER_TEMP/out/result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: import-${{ matrix.game }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 2
+
+  collect:
+    needs: import
+    if: always() && needs.import.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      prs: ${{ steps.c.outputs.prs }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: import-*
+          path: results
+      - id: c
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json
+          # download-artifact skips the per-artifact folder when only one matches (a single game).
+          rs = [json.load(open(p)) for p in glob.glob("results/**/result.json", recursive=True)]
+          assert rs, "no import result was downloaded"
+          prs = [r["game"] for r in rs if r["changed"] and r["pr"]]
+          print("prs=" + json.dumps(prs))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  merge:
+    needs: collect
+    if: always() && needs.collect.result == 'success' && needs.collect.outputs.prs != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.collect.outputs.prs) }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: ${{ matrix.game }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: macky-core
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: import-${{ matrix.game }}
+          path: result
+      - name: Wait for the PR checks and merge
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          pr="$(python3 -I -c 'import json; print(json.load(open("result/result.json"))["pr"])')"
+          # Checks need a moment to register; no checks after 10 minutes means the repo has no CI yet:
+          # leave the PR for Esteban instead of merging untested data.
+          for _ in $(seq 1 40); do
+            n="$(gh pr view "$pr" --json statusCheckRollup --jq '.statusCheckRollup | length')"
+            [ "$n" != "0" ] && break
+            sleep 15
+          done
+          if [ "$n" = "0" ]; then
+            gh pr comment "$pr" --body "No checks ran on this PR, so the cache import did not merge it. Esteban decides."
+            echo "::warning::$pr has no checks: not merged"; exit 1
+          fi
+          gh pr checks "$pr" --watch --fail-fast --interval 30
+          gh pr merge "$pr" --squash --delete-branch
+          echo "merged $pr"
+      - name: Save the import state and clear the merged objects from R2
+        env:
+          GAME: ${{ matrix.game }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          state="$RUNNER_TEMP/state.txt"; cp result/state.txt "$state"
+          a=(--game "$GAME" --state "$state")
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --r2-state upload
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --from-r2 --delete-pending
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --r2-state upload
+
+  publish:
+    needs: [collect, merge]
+    if: always() && needs.merge.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.collect.outputs.prs) }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: ${{ matrix.game }}
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: macky-core
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MackyGames/${{ matrix.game }}
+          ref: main
+          path: ${{ matrix.game }}
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+      - name: Build macky_seed
+        run: macky-core/tools/ci/build_seed_tools.sh "$RUNNER_TEMP/seedtools"
+      - name: Sign and publish one release per exe (tag seed-<sha12>)
+        env:
+          GAME: ${{ matrix.game }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          MACKY_SEED_KEY: ${{ secrets.MACKY_SEED_KEY }}
+          MACKY_PUBLICAR: release
+          MACKY_RELEASE_REPO: MackyGames/${{ matrix.game }}
+          MACKY_SEMILLA: ${{ runner.temp }}/seedtools/macky_seed
+          MACKY_LOG_DIR: ${{ runner.temp }}/logs
+        run: macky-core/tools/import_daily_cache.sh --game "$GAME" publish

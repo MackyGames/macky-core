@@ -106,7 +106,7 @@ void TestLocaleValues() {
     assert(nls::AnsiCodePage(0x0419) == 1251 && nls::AnsiCodePage(0x0415) == 1250 && nls::AnsiCodePage(0x0412) == 949 && nls::AnsiCodePage(0x0804) == 936);
     assert(nls::AnsiCodePage(0x0404) == 950 && nls::AnsiCodePage(0x041e) == 874);
     assert(nls::IsValidCodePage(1252) && nls::IsValidCodePage(65001) && nls::IsValidCodePage(437) && !nls::IsValidCodePage(99999) && !nls::IsValidCodePage(1));
-    std::cout << "[test_x86_shims_locale] valores de locale OK\n";
+    std::cout << "[test_x86_shims_locale] locale values OK\n";
 }
 
 void TestDateTimeFormats() {
@@ -135,7 +135,7 @@ void TestDateTimeFormats() {
     const std::string pic = "d";
     assert(!nls::FormatDate(kEnUS, 1, sun, &pic, out, err) && err == 1004u);
     assert(!nls::FormatDate(0x1234, 0, sun, nullptr, out, err) && err == 87u);
-    std::cout << "[test_x86_shims_locale] formatos de fecha y hora OK\n";
+    std::cout << "[test_x86_shims_locale] date and time formats OK\n";
 }
 
 void TestCollation() {
@@ -174,7 +174,7 @@ void TestCollation() {
     uint32_t err = 0;
     assert(nls::Compare(kEnUS, 0x80000000u, W("a"), W("a"), err) == 0 && err == 1004u);
     assert(nls::Compare(0x1234, 0, W("a"), W("a"), err) == 0 && err == 87u);
-    std::cout << "[test_x86_shims_locale] orden alfabetico OK\n";
+    std::cout << "[test_x86_shims_locale] alphabetical order OK\n";
 }
 
 void TestCodePages() {
@@ -209,7 +209,7 @@ void TestCodePages() {
     assert(!nls::Utf16ToMultiByte(65001, 4, u"a", 1, nullptr, nullptr, b, err) && err == 1004u);
     assert(nls::Utf16ToMultiByte(932, 0, u"日本", 2, nullptr, &used, b, err) && b == std::vector<uint8_t>({0x93, 0xFA, 0x96, 0x7B}) && !used);
     assert(nls::Utf16ToMultiByte(1252, 0, u"ab", -1, nullptr, nullptr, b, err) && b == std::vector<uint8_t>({'a', 'b', 0}));
-    std::cout << "[test_x86_shims_locale] paginas de codigos OK\n";
+    std::cout << "[test_x86_shims_locale] code pages OK\n";
 }
 
 // ---- guest program --------------------------------------------------------------------------
@@ -351,9 +351,12 @@ void TestGuestSuccessCalls() {
     g.Bytes(kIn + 0x60, wtxt, sizeof(wtxt));
     g.Call("LCMapStringW", {kEnUS, 0x100, kIn + 0x60, 4, kBuf2 + 0xE0, 4}, kRes + 88);  // lower case: "aéz"
     g.Call("WideCharToMultiByte", {65001, 0, kIn + 0x60, 3, kBuf + 0x1C0, 16, 0, 0}, kRes + 92); // a, C3 A9, z -> 4 bytes
+    g.Call("EnumSystemLocalesW", {kCb, 1}, kRes + 96); // appends to the same list, in UTF-16
     auto run = Execute(g);
     Run& r = *run;
-    assert(r.Rd(kRes + 0) == 1u && r.Rd(kData) == 22u);
+    assert(r.Rd(kRes + 0) == 1u && r.Rd(kRes + 96) == 1u && r.Rd(kData) == 44u);
+    char16_t wide[4]{};
+    assert(r.exec.ReadGuestBytes(kData + 0x80 + 22 * 8, wide, sizeof(wide)) && std::u16string(wide, 4) == u"0000");
     // first and a middle entry of the enumeration, lower-case 8-digit hex
     auto entry = [&](uint32_t i) { char b[9]{}; r.exec.ReadGuestBytes(kData + 0x80 + i * 8, b, 8); return std::string(b); };
     assert(entry(0) == "00000404" && entry(5) == "0000040a" && entry(21) == "00000816");
@@ -381,7 +384,7 @@ void TestGuestSuccessCalls() {
     uint16_t lo[3]{};
     assert(r.Rd(kRes + 88) == 4u && r.exec.ReadGuestBytes(kBuf2 + 0xE0, lo, sizeof(lo)) && lo[0] == 'a' && lo[1] == 0x00E9 && lo[2] == 'z');
     assert(r.Rd(kRes + 92) == 4u && r.Str(kBuf + 0x1C0) == "a\xC3\xA9" "Z");
-    std::cout << "[test_x86_shims_locale] llamadas desde el invitado OK\n";
+    std::cout << "[test_x86_shims_locale] calls from the guest OK\n";
 }
 
 // One failing call per program: the guest's last error is a single global.
@@ -423,7 +426,7 @@ void TestGuestErrors() {
     assert(FailingCall("LCMapStringA", {kEnUS, 0, kIn2, 1, kBuf, 8}, true, &r) == 1004u && r == 0u);                   // no mapping flag
     macky::SetLastError(0);
     assert(FailingCall("GetDateFormatA", {kEnUS, 0, 0, 0, kBuf, 2}, false, &r) == 122u && r == 0u);                    // "dd/mm/yyyy" does not fit in 2
-    std::cout << "[test_x86_shims_locale] errores y bordes OK\n";
+    std::cout << "[test_x86_shims_locale] errors and edge cases OK\n";
 }
 
 // GetACP / GetOEMCP / locale names / GetLocaleInfoEx / CP_ACP follow macky::SetGuestLcid through the real imports; with the
@@ -490,7 +493,7 @@ void TestGuestFollowsGuestLcid() {
     assert(run->Rd(kRes + 0) == 1u);
     assert(run->Rd(kBuf2 + 4) == os.major && run->Rd(kBuf2 + 8) == os.minor && run->Rd(kBuf2 + 12) == os.build && run->Rd(kBuf2 + 16) == 2u);
     assert(run->Rd(kRes + 4) == 0x1DB10106u);
-    std::cout << "[test_x86_shims_locale] GetACP, nombres de locale y GetLocaleInfoEx siguen SetGuestLcid (0x0409 / 0x0C0A / 0x0419) OK\n";
+    std::cout << "[test_x86_shims_locale] GetACP, locale names and GetLocaleInfoEx follow SetGuestLcid (0x0409 / 0x0C0A / 0x0419) OK\n";
 }
 
 // GetCPInfo reports the lead bytes of a DBCS guest page (the CRT's mbctype and Sims 2's typed text count bytes with

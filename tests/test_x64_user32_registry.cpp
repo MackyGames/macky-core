@@ -129,6 +129,34 @@ void TestAomKeys() {
         assert(g.Adv("RegQueryValueExA", {dx, g.A("InstalledVersion"), 0, t, buf, cb}) == 0);
         assert(g.R32(t) == macky::REG_BINARY && g.R32(cb) == 8 && g.R64(buf) == 0x0000000009000000ull);
     }
+    // One subkey per adapter, found by AdapterLuid (AoM Retold's D3D12Manager::checkMinimumSpec reads
+    // VendorId / DeviceId there): the DXGI identity, Apple and a non-zero DeviceId, never zeros.
+    {
+        const uint64_t name = g.Alloc(128), cch = g.Alloc(4);
+        g.ex.WriteU32(cch, 64);
+        assert(g.Adv("RegEnumKeyExW", {dx, 0, name, cch, 0, 0, 0, 0}) == 0);
+        const std::u16string guid = g.RW(name);
+        assert(N(guid) == macky::AdapterDeviceIdentifierString());
+        g.ex.WriteU32(cch, 64);
+        assert(g.Adv("RegEnumKeyExW", {dx, 1, name, cch, 0, 0, 0, 0}) == kErrorNoMoreItems);
+        const uint64_t ad = g.OpenW(dx, guid);
+        auto qword = [&](const char* v) {
+            const uint64_t t = g.Alloc(4), cb = g.Alloc(4), buf = g.Alloc(8);
+            g.ex.WriteU32(cb, 8);
+            assert(g.Adv("RegQueryValueExA", {ad, g.A(v), 0, t, buf, cb}) == 0 && g.R32(t) == macky::REG_QWORD &&
+                   g.R32(cb) == 8);
+            return g.R64(buf);
+        };
+        const macky::GpuAdapterIdentity& gpu = macky::HostGpuAdapterIdentity();
+        assert(qword("AdapterLuid") == macky::dxgi::kAdapterLuid.LowPart && macky::dxgi::kAdapterLuid.HighPart == 0);
+        assert(qword("DriverVersion") == macky::AdapterDriverVersionQuad());
+        assert(N(g.QueryW(ad, u"Description")) == gpu.name);
+        assert(g.QueryDword(ad, "VendorId") == gpu.vendor_id);
+        assert(g.QueryDword(ad, "VendorId") == 0x106Bu || std::getenv("MACKY_DXGI_VENDOR"));
+        assert(g.QueryDword(ad, "DeviceId") == gpu.device_id && gpu.device_id != 0);
+        assert(gpu.device_id == macky::dxgi::AppleGpuDeviceId(gpu.name));
+        g.Adv("RegCloseKey", {ad});
+    }
     assert(g.Adv("RegCloseKey", {dx}) == 0);
 
     // Windows NT\CurrentVersion: the build the executor reports (KUSER_SHARED_DATA NtBuildNumber).
@@ -280,6 +308,7 @@ void TestSharedWithX86() {
     Guest g;
     const uint64_t key = g.OpenW(kHkcu, u"SOFTWARE\\mackygames\\SHARED");
     assert(g.QueryW(key, u"desdex86") == u"escrito por x86 ñ");
+    assert(g.Adv("RegFlushKey", {key}) == 0); // ERROR_SUCCESS on HKCU, as x86
     const std::u16string from_x64 = u"escrito por x64";
     assert(g.Adv("RegSetValueExW", {key, g.W(u"DesdeX64"), 0, macky::REG_SZ, g.W(from_x64),
                                     2 * (from_x64.size() + 1)}) == 0);

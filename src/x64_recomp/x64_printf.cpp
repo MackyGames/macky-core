@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -441,6 +442,13 @@ void RegisterSprintf(X64HybridExecutor& ex, const char* name, Kind kind,
         auto reader = [&e](uint64_t va, void* dst, size_t n) { return e.ReadMem(va, dst, n); };
         const bool ok = X64FormatPrintf<C>(reader, fmt, va_list, options, kind == Kind::Positional, out, &err) &&
                         out.size() <= 0x7FFFFFFF;
+        static const bool trace = std::getenv("MACKY_X64_PRINTF_TRACE") != nullptr;
+        if (trace && (!ok || out.size() >= count)) {
+            std::string f8;
+            for (C ch : fmt) f8.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+            std::fprintf(stderr, "[x64 printf] %s fmt=\"%s\" options=0x%llx count=%llu len=%zu ok=%d err=%d\n", sizeof(C) == 2 ? "wide" : "narrow",
+                         f8.c_str(), static_cast<unsigned long long>(options), static_cast<unsigned long long>(count), out.size(), ok ? 1 : 0, err);
+        }
         if (!ok) {
             // Secure forms leave an empty string behind.
             if (secure && !StoreUnits<C>(e, buf, out, 0, true)) return false;
@@ -456,17 +464,21 @@ void RegisterSprintf(X64HybridExecutor& ex, const char* name, Kind kind,
                 if (count > 0 && !StoreUnits<C>(e, buf, out, static_cast<size_t>(std::min<uint64_t>(len, count - 1)), true)) return false;
                 return ret(ilen);
             }
-            // Legacy (_vsnprintf): at most count characters. Fits with room for the NUL -> NUL
-            // appended, return len. Exactly count characters -> no NUL, return len. More -> count
-            // characters stored (no NUL), return -1. LEGACY_VSPRINTF_NULL_TERMINATION (the _c forms)
-            // always terminates, so a full buffer keeps count-1 characters and returns -1.
+            // UCRT common_vsprintf (stdio/output.cpp): with no buffer the output is only counted
+            // (_vsnprintf(NULL, 0) returns the length). LEGACY_VSPRINTF_NULL_TERMINATION is what
+            // _vsnprintf / _vsnwprintf pass: fits -> NUL, len; exactly count characters -> no NUL,
+            // len; more -> count characters (no NUL), -1. Without it (_vsnprintf_c, vsprintf) a full
+            // buffer keeps count-1 characters + NUL and returns -2 (-1 when count is 0).
+            if (buf == 0) return ret(ilen);
             if (len < count) return StoreUnits<C>(e, buf, out, len, true) ? ret(ilen) : false;
             if (options & kCrtPrintfLegacyVsprintfNullTermination) {
-                if (count > 0 && !StoreUnits<C>(e, buf, out, static_cast<size_t>(count - 1), true)) return false;
-                return ret(-1);
+                if (count == 0) return ret(len == 0 ? 0 : -1);
+                if (!StoreUnits<C>(e, buf, out, static_cast<size_t>(count), false)) return false;
+                return len == count ? ret(ilen) : ret(-1);
             }
-            if (count > 0 && !StoreUnits<C>(e, buf, out, static_cast<size_t>(count), false)) return false;
-            return len == count ? ret(ilen) : ret(-1);
+            if (count == 0) return ret(-1);
+            if (!StoreUnits<C>(e, buf, out, static_cast<size_t>(count - 1), true)) return false;
+            return ret(-2);
         }
 
         // _s / _p: the whole text plus NUL must fit, otherwise buffer[0] = 0, ERANGE, -1.

@@ -1,12 +1,12 @@
-// steam_bridge: implementación host de steam_api64.dll contra el steamclient.dylib real.
-// Ver include/macky/steam_bridge/steam_bridge.hpp para el contexto y las reglas.
+// steam_bridge: host implementation of steam_api64.dll on top of the real steamclient.dylib.
+// See include/macky/steam_bridge/steam_bridge.hpp for context and rules.
 //
-// Procedencia de cada comportamiento (orden de autoridad de AGENTS.md):
-//   - Lista de 12 exportaciones: `rabin2 -ij AoMRT_s.exe` (aomretold-mac/docs/analisis.md §6).
-//   - Exportaciones de steamclient.dylib (arm64): `nm -gU` en esta máquina, 2026-11-30.
-//   - Índices de vtable, versiones de interfaz, códigos y textos de error, y la semántica de las
-//     12 exportaciones: desensamblado (r2, solo lectura) de steam_api64.dll que trae AoMRT,
-//     image base 0x13b400000. Cada comportamiento lleva su VA en el comentario.
+// Source of each behavior (authority order from AGENTS.md):
+//   - List of 12 exports: `rabin2 -ij AoMRT_s.exe` (aomretold-mac/docs/analisis.md §6).
+//   - steamclient.dylib exports (arm64): `nm -gU` on this machine, 2026-11-30.
+//   - Vtable indices, interface versions, error codes and texts, and the semantics of the
+//     12 exports: disassembly (r2, read-only) of the steam_api64.dll shipped with AoMRT,
+//     image base 0x13b400000. Each behavior carries its VA in the comment.
 
 #include "macky/steam_bridge/steam_bridge.hpp"
 
@@ -34,16 +34,16 @@ extern char** environ;
 namespace macky::steam_bridge {
 namespace {
 
-// Índices de vtable de ISteamClient021, leídos del desensamblado de steam_api64.dll de AoMRT
-// (VA con base 0x13b400000; MSVC y la ABI Itanium del cliente arm64 coinciden porque estas
-// interfaces no tienen destructores virtuales ni sobrecargas en los índices usados).
+// ISteamClient021 vtable indices, read from the disassembly of AoMRT's steam_api64.dll
+// (VA with base 0x13b400000; MSVC and the arm64 client's Itanium ABI agree because these
+// interfaces have no virtual destructors or overloads at the indices used).
 constexpr int kClientCreateSteamPipe = 0;               // call [rax]        0x13b406eae
 constexpr int kClientBReleaseSteamPipe = 1;             // call [rax+0x08]   0x13b408aea
 constexpr int kClientConnectToGlobalUser = 2;           // call [r8+0x10]    0x13b406ec2
 constexpr int kClientReleaseUser = 4;                   // call [rax+0x20]   0x13b408acd
 constexpr int kClientGetISteamUser = 5;                 // call [rax+0x28]   0x13b407024
 constexpr int kClientGetISteamGenericInterface = 12;    // call [rax+0x60]   0x13b406f7c, 0x13b408f49
-constexpr int kClientGetISteamApps = 15;                // no lo usa el original (ver DESVIACIÓN)
+constexpr int kClientGetISteamApps = 15;                // not used by the original (see DEVIATION)
 constexpr int kClientBShutdownIfAllPipesClosed = 23;    // call [rax+0xb8]   0x13b408b26
 // ISteamUtils010
 constexpr int kUtilsGetAppID = 9;                       // call [rax+0x48]   0x13b407091
@@ -53,7 +53,7 @@ constexpr int kUserGetSteamID = 2;                      // call [rax+0x10]   0x1
 // ISteamApps008
 constexpr int kAppsBIsSubscribedApp = 6;
 
-// Única versión que pide el original: lea r9, "SteamClient021" en 0x13b406deb.
+// Only version the original asks for: lea r9, "SteamClient021" at 0x13b406deb.
 constexpr const char* kClientVersion = "SteamClient021";
 constexpr const char* kUtilsVersion = "SteamUtils010";  // 0x13b406f69
 constexpr const char* kUserVersion = "SteamUser023";    // 0x13b40700d
@@ -73,8 +73,8 @@ struct State {
     Config config;
     ClientLibrary library;
     bool library_loaded = false;
-    // Espejo de los globales del original: [0x13b449820] client, [0x13b449828] módulo,
-    // [0x13b449830] pipe, [0x13b449834] user, [0x13b449838] contador de ContextInit.
+    // Mirror of the original's globals: [0x13b449820] client, [0x13b449828] module,
+    // [0x13b449830] pipe, [0x13b449834] user, [0x13b449838] ContextInit counter.
     void* client = nullptr;
     bool module_loaded = false;
     void* user_iface = nullptr;
@@ -82,22 +82,22 @@ struct State {
     Status status;
     uintptr_t context_counter = 0;
     CallbackMap callbacks;
-    CallbackMap::iterator dispatch_cursor;  // [r14+0x10]: iterador vivo durante el despacho
+    CallbackMap::iterator dispatch_cursor;  // [r14+0x10]: live iterator during dispatch
     bool dispatching = false;
     HSteamPipe dispatch_pipe = 0;           // [r14+0x1c]
     CallResultMap call_results;
-    // RunCallbacks: contador atómico [0x13b4498e0] y bandera "otra vuelta" [0x13b4498e4].
+    // RunCallbacks: atomic counter [0x13b4498e0] and "another round" flag [0x13b4498e4].
     std::atomic<int32_t> run_depth{0};
     std::atomic<bool> run_again{false};
 };
 
 State& S() {
-    static State* state = new State();  // nunca se destruye: puede usarse en atexit del juego
+    static State* state = new State();  // never destroyed: may be used from the game's atexit
     return *state;
 }
 
-// Handler interno de SteamAPICallCompleted_t (703) que el original registra como un CCallback
-// más la primera vez que se llama RegisterCallResult (0x13b403e2e..0x13b403e46).
+// Internal SteamAPICallCompleted_t (703) handler that the original registers as one more
+// CCallback the first time RegisterCallResult is called (0x13b403e2e..0x13b403e46).
 void OnCallCompleted(void* key, void* param);
 CallbackTarget g_call_completed{nullptr, OnCallCompleted, nullptr, nullptr, 0, 0};
 
@@ -106,7 +106,7 @@ void SetError(SteamErrMsg* out, const std::string& text) {
     std::snprintf(*out, sizeof(SteamErrMsg), "%s", text.c_str());
 }
 
-void DebugLog(const std::string& text) {  // OutputDebugStringA del original
+void DebugLog(const std::string& text) {  // the original's OutputDebugStringA
     std::fputs(text.c_str(), stderr);
 }
 
@@ -142,7 +142,7 @@ void SetEnvIfUnset(const char* name, const std::string& value) {
     if (!cur || !*cur) setenv(name, value.c_str(), 1);
 }
 
-// Cuerpo de SteamAPI_Shutdown (0x13b408a90). Requiere el mutex tomado.
+// Body of SteamAPI_Shutdown (0x13b408a90). Requires the mutex held.
 void ShutdownLocked(State& s) {
     if (s.client && s.status.pipe && s.status.user) {
         VCall<bool>(s.client, kClientReleaseUser, s.status.pipe, s.status.user);
@@ -150,16 +150,16 @@ void ShutdownLocked(State& s) {
     s.status.user = 0;
     if (s.client && s.status.pipe) VCall<bool>(s.client, kClientBReleaseSteamPipe, s.status.pipe);
     s.status.pipe = 0;
-    // PENDIENTE: el original también libera un segundo pipe [0x13b449848] que Init crea solo si
-    // aún no resolvió Steam_ReleaseThreadLocalMemory (0x13b406f47); aquí no se crea.
+    // PENDING: the original also releases a second pipe [0x13b449848] that Init creates only if
+    // it has not yet resolved Steam_ReleaseThreadLocalMemory (0x13b406f47); not created here.
     if (s.client) VCall<bool>(s.client, kClientBShutdownIfAllPipesClosed);
     s.client = nullptr;
     s.user_iface = nullptr;
     s.apps_iface = nullptr;
     if (s.module_loaded) {
-        // DESVIACIÓN (Mac): el original hace FreeLibrary(steamclient) aquí; dlclose de
-        // steamclient.dylib con hilos del cliente vivos no es seguro, así que queda cargado.
-        // El contador sí se incrementa igual que en 0x13b408b82..0x13b408b8c.
+        // DEVIATION (Mac): the original does FreeLibrary(steamclient) here; dlclose of
+        // steamclient.dylib with live client threads is not safe, so it stays loaded.
+        // The counter is still incremented, as in 0x13b408b82..0x13b408b8c.
         ++s.context_counter;
         s.module_loaded = false;
     }
@@ -170,7 +170,7 @@ void ShutdownLocked(State& s) {
 
 }  // namespace
 
-// --- Utilidades -------------------------------------------------------------------------------
+// --- Utilities --------------------------------------------------------------------------------
 
 std::string DefaultSteamClientPath() {
     const char* home = std::getenv("HOME");
@@ -200,7 +200,7 @@ std::vector<std::string> MachOArchitectures(const std::string& path) {
         std::vector<char> entry(entry_size);
         if (!in.read(entry.data(), static_cast<std::streamsize>(entry_size))) break;
         cpu_type_t cpu_be = 0;
-        std::memcpy(&cpu_be, entry.data(), sizeof(cpu_be));  // cputype es el primer campo
+        std::memcpy(&cpu_be, entry.data(), sizeof(cpu_be));  // cputype is the first field
         archs.emplace_back(CpuName(static_cast<cpu_type_t>(OSSwapBigToHostInt32(cpu_be))));
     }
     return archs;
@@ -229,13 +229,13 @@ bool LoadSteamClient(const std::string& path, ClientLibrary* out, std::string* e
         return false;
     };
     const auto archs = MachOArchitectures(path);
-    if (archs.empty()) return fail("No se encontró steamclient.dylib en " + path + " (¿Steam para macOS instalado?)");
+    if (archs.empty()) return fail("steamclient.dylib not found at " + path + " (is Steam for macOS installed?)");
     if (std::find(archs.begin(), archs.end(), "arm64") == archs.end()) {
-        return fail("steamclient.dylib no trae slice arm64 (solo " + archs.front() +
-                    "); no se carga con Rosetta: hace falta un cliente de Steam universal");
+        return fail("steamclient.dylib has no arm64 slice (only " + archs.front() +
+                    "); it cannot load under Rosetta: a universal Steam client is needed");
     }
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) return fail(std::string("dlopen de steamclient.dylib falló: ") + dlerror());
+    if (!handle) return fail(std::string("dlopen of steamclient.dylib failed: ") + dlerror());
 
     ClientLibrary lib;
     lib.dl_handle = handle;
@@ -245,10 +245,10 @@ bool LoadSteamClient(const std::string& path, ClientLibrary* out, std::string* e
     lib.get_api_call_result = reinterpret_cast<decltype(lib.get_api_call_result)>(dlsym(handle, "Steam_GetAPICallResult"));
     if (!lib.create_interface || !lib.get_callback || !lib.free_last_callback || !lib.get_api_call_result) {
         dlclose(handle);
-        return fail("steamclient.dylib no exporta CreateInterface / Steam_BGetCallback / "
+        return fail("steamclient.dylib does not export CreateInterface / Steam_BGetCallback / "
                     "Steam_FreeLastCallback / Steam_GetAPICallResult");
     }
-    // Opcionales (el original sigue si GetProcAddress devuelve NULL).
+    // Optional (the original carries on if GetProcAddress returns NULL).
     lib.is_known_interface = reinterpret_cast<decltype(lib.is_known_interface)>(dlsym(handle, "Steam_IsKnownInterface"));
     lib.notify_missing_interface =
         reinterpret_cast<decltype(lib.notify_missing_interface)>(dlsym(handle, "Steam_NotifyMissingInterface"));
@@ -256,11 +256,32 @@ bool LoadSteamClient(const std::string& path, ClientLibrary* out, std::string* e
     return true;
 }
 
+std::optional<std::vector<AppId_t>> OwnedApps(const std::vector<AppId_t>& ids, const Config& config) {
+    ClientLibrary library;
+    std::string error;
+    if (config.injected_library) library = *config.injected_library;
+    else if (!LoadSteamClient(ResolveClientPath(config), &library, &error)) return std::nullopt;
+    void* client = library.create_interface(kClientVersion, nullptr);
+    const auto pipe = client ? VCall<HSteamPipe>(client, kClientCreateSteamPipe) : HSteamPipe{0};
+    if (!pipe) return std::nullopt;
+    std::optional<std::vector<AppId_t>> owned;
+    if (const auto user = VCall<HSteamUser>(client, kClientConnectToGlobalUser, pipe)) {
+        if (void* apps = VCall<void*>(client, kClientGetISteamApps, user, pipe, kAppsVersion)) {
+            owned.emplace();
+            for (const AppId_t id : ids)
+                if (VCall<bool>(apps, kAppsBIsSubscribedApp, id)) owned->push_back(id);
+        }
+        VCall<void>(client, kClientReleaseUser, pipe, user);
+    }
+    VCall<bool>(client, kClientBReleaseSteamPipe, pipe);
+    return owned;
+}
+
 void Configure(const Config& config) {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
     s.config = config;
-    // Cambiar de backend obliga a reconectar (sobre todo entre pruebas con tablas inyectadas).
+    // Switching backend forces a reconnect (especially between tests with injected tables).
     if (s.client) ShutdownLocked(s);
     if (s.library_loaded && s.library.dl_handle == nullptr) s.library_loaded = false;
     if (config.injected_library) s.library_loaded = false;
@@ -273,27 +294,27 @@ Status GetStatus() {
 }
 
 
-// --- Las 12 exportaciones -----------------------------------------------------------------------
+// --- The 12 exports -----------------------------------------------------------------------------
 
-// 0x13b408fa0 -> núcleo 0x13b406dc0. Sin conteo de referencias: si ya hay cliente devuelve OK.
+// 0x13b408fa0 -> core 0x13b406dc0. No reference counting: if there is already a client, returns OK.
 InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_error) {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
-    std::string error;  // buffer de 1024 en cero (0x13b408fc5); se copia al salir (0x13b409014)
+    std::string error;  // 1024-byte zeroed buffer (0x13b408fc5); copied out on exit (0x13b409014)
     auto finish = [&](InitResult result) {
         SetError(out_error, error);
         return result;
     };
     if (s.client) return finish(InitResult::OK);  // 0x13b406dcb
 
-    // DESVIACIÓN (Mac): el cliente de Windows lee SteamAppId o steam_appid.txt del directorio
-    // actual del proceso; aquí steam_appid.txt vive en app_dir del guest, así que se publica en
-    // el entorno antes de conectar para que steamclient.dylib lo vea. El AppID que vale es el que
-    // devuelve el cliente (ISteamUtils::GetAppID), igual que el original.
+    // DEVIATION (Mac): the Windows client reads SteamAppId or steam_appid.txt from the process's
+    // current directory; here steam_appid.txt lives in the guest's app_dir, so it is published in
+    // the environment before connecting so steamclient.dylib sees it. The AppID that counts is the
+    // one the client returns (ISteamUtils::GetAppID), same as the original.
     if (const auto hinted = ResolveAppId(s.config.app_dir)) SetEnvIfUnset("SteamAppId", std::to_string(*hinted));
 
-    // 1. Módulo + CreateInterface("SteamClient021") (0x13b406e17). Cualquier fallo aquí: 1.
-    const std::string path = s.config.injected_library ? "<inyectado>" : ResolveClientPath(s.config);
+    // 1. Module + CreateInterface("SteamClient021") (0x13b406e17). Any failure here: 1.
+    const std::string path = s.config.injected_library ? "<injected>" : ResolveClientPath(s.config);
     if (s.config.injected_library) {
         s.library = *s.config.injected_library;
         s.library_loaded = true;
@@ -303,7 +324,7 @@ InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_er
     }
     s.status.steamclient_path = path;
     s.module_loaded = true;
-    ++s.context_counter;  // 0x13b4068d8..0x13b4068e2: cada carga del módulo abre generación
+    ++s.context_counter;  // 0x13b4068d8..0x13b4068e2: each module load opens a generation
     s.client = s.library.create_interface(kClientVersion, nullptr);
     if (!s.client) {
         error = std::string("No ") + kClientVersion;  // 0x13b4068f6 "No %s"
@@ -312,7 +333,7 @@ InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_er
     }
     s.status.client_interface = kClientVersion;
 
-    // 2. Pipe y usuario global (0x13b406eae..0x13b406edb).
+    // 2. Pipe and global user (0x13b406eae..0x13b406edb).
     s.status.pipe = VCall<HSteamPipe>(s.client, kClientCreateSteamPipe);
     s.status.user = VCall<HSteamUser>(s.client, kClientConnectToGlobalUser, s.status.pipe);
     if (!s.status.pipe) {  // 0x13b4073b0
@@ -320,7 +341,7 @@ InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_er
         ShutdownLocked(s);
         return finish(InitResult::NoSteamClient);
     }
-    if (!s.status.user) {  // 0x13b40736b: libera el pipe y devuelve 1
+    if (!s.status.user) {  // 0x13b40736b: releases the pipe and returns 1
         error = "ConnectToGlobalUser failed.";
         VCall<bool>(s.client, kClientBReleaseSteamPipe, s.status.pipe);
         ShutdownLocked(s);
@@ -335,23 +356,23 @@ InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_er
         return finish(InitResult::VersionMismatch);
     };
 
-    // 3. Interfaces que exige el juego: solo si el cliente exporta Steam_IsKnownInterface
-    //    (0x13b406ef4..0x13b406f45). El steamclient.dylib arm64 no lo exporta.
+    // 3. Interfaces the game requires: only if the client exports Steam_IsKnownInterface
+    //    (0x13b406ef4..0x13b406f45). The arm64 steamclient.dylib does not export it.
     if (versions && s.library.is_known_interface) {
         for (const char* v = versions; *v; v += std::strlen(v) + 1) {
             if (!s.library.is_known_interface(v)) return missing(v);
         }
     }
 
-    // 4. ISteamUtils010 con usuario 0 (0x13b406f77) e ISteamUser023 (0x13b407014). El original
-    //    pasa (pipe, user) a GetISteamUser: edx=[0x13b449830], r8d=[0x13b449834]. Se replica.
+    // 4. ISteamUtils010 with user 0 (0x13b406f77) and ISteamUser023 (0x13b407014). The original
+    //    passes (pipe, user) to GetISteamUser: edx=[0x13b449830], r8d=[0x13b449834]. Replicated.
     void* utils = VCall<void*>(s.client, kClientGetISteamGenericInterface, HSteamUser{0}, pipe, kUtilsVersion);
     if (!utils) return missing(kUtilsVersion);
     s.user_iface = VCall<void*>(s.client, kClientGetISteamUser, static_cast<HSteamUser>(pipe),
                                 static_cast<HSteamPipe>(user), kUserVersion);
     if (!s.user_iface) return missing(kUserVersion);
 
-    // 5. AppID del cliente (0x13b407091); 0 -> texto de 0x13b42ce20 y resultado 1.
+    // 5. Client AppID (0x13b407091); 0 -> text at 0x13b42ce20 and result 1.
     const AppId_t app_id = VCall<AppId_t>(utils, kUtilsGetAppID);
     if (app_id == 0) {
         error = "No appID found.  Either launch the game from Steam, or put the file steam_appid.txt "
@@ -363,27 +384,27 @@ InitResult SteamInternal_SteamAPI_Init(const char* versions, SteamErrMsg* out_er
     const std::string app_text = std::to_string(app_id);
     SetEnvIfUnset("SteamAppId", app_text);  // 0x13b407116 "%u"
     const char* game_id = std::getenv("SteamGameId");
-    if (!game_id || !*game_id) {  // 0x13b407157 "%llu": SteamGameId y SteamOverlayGameId
+    if (!game_id || !*game_id) {  // 0x13b407157 "%llu": SteamGameId and SteamOverlayGameId
         setenv("SteamGameId", app_text.c_str(), 1);
         setenv("SteamOverlayGameId", app_text.c_str(), 1);
     }
     SetEnvIfUnset("SteamOverlayGameId", app_text);  // 0x13b4071c8
-    // PENDIENTE (no se reimplementa): SetBreakpadAppID, carga de gameoverlayrenderer64.dll,
-    // client->vtable[32](0x13b403ce0) (0x13b407345) y fcn 0x13b407930 con el SteamID.
+    // PENDING (not reimplemented): SetBreakpadAppID, loading gameoverlayrenderer64.dll,
+    // client->vtable[32](0x13b403ce0) (0x13b407345) and fcn 0x13b407930 with the SteamID.
 
-    // 6. DESVIACIÓN deliberada de steam-bridge (no está en el original, que no consulta sesión
-    //    ni propiedad en Init): se exige sesión iniciada y que la cuenta posea el AppID.
+    // 6. Deliberate steam-bridge DEVIATION (not in the original, which checks neither session
+    //    nor ownership in Init): a signed-in session and ownership of the AppID are required.
     s.status.steam_id = VCall<uint64_t>(s.user_iface, kUserGetSteamID);
     s.status.logged_on = VCall<bool>(s.user_iface, kUserBLoggedOn);
     if (!s.status.logged_on || s.status.steam_id == 0) {
-        error = "Steam está abierto pero no hay una sesión iniciada";
+        error = "Steam is running but no user is signed in";
         ShutdownLocked(s);
         return finish(InitResult::FailedGeneric);
     }
     s.apps_iface = VCall<void*>(s.client, kClientGetISteamApps, user, pipe, kAppsVersion);
     s.status.owns_app = s.apps_iface && VCall<bool>(s.apps_iface, kAppsBIsSubscribedApp, app_id);
     if (!s.status.owns_app) {
-        error = "La cuenta de Steam con sesión iniciada no posee el AppID " + app_text;
+        error = "The signed-in Steam account does not own AppID " + app_text;
         ShutdownLocked(s);
         return finish(InitResult::FailedGeneric);
     }
@@ -400,8 +421,8 @@ bool SteamAPI_RestartAppIfNecessary(AppId_t own_app_id) {
     std::string args;
     {
         std::lock_guard<std::recursive_mutex> lock(s.mutex);
-        // SteamAppId (1..31 chars, atoi != 0) o steam_appid.txt con atoi != 0: sigue (false).
-        // DESVIACIÓN (Mac): steam_appid.txt se busca en app_dir, no en el directorio actual.
+        // SteamAppId (1..31 chars, atoi != 0) or steam_appid.txt with atoi != 0: carry on (false).
+        // DEVIATION (Mac): steam_appid.txt is looked up in app_dir, not the current directory.
         if (const char* env = std::getenv("SteamAppId")) {
             const size_t len = std::strlen(env);
             if (len >= 1 && len <= 31 && std::atoi(env) != 0) return false;  // 0x13b4083b0
@@ -416,8 +437,8 @@ bool SteamAPI_RestartAppIfNecessary(AppId_t own_app_id) {
         launcher = s.config.url_launcher ? s.config.url_launcher : DefaultUrlLauncher;
         args = s.config.command_line_args;
     }
-    // URL de 0x13b408473 / 0x13b408484: "steam://run/%u" sin argumentos; con argumentos,
-    // "steam://run/%u//" + argumentos con %XX salvo [A-Za-z0-9._-] (máscara 0x43ffffff01ffb).
+    // URL from 0x13b408473 / 0x13b408484: "steam://run/%u" without arguments; with arguments,
+    // "steam://run/%u//" + arguments with %XX except [A-Za-z0-9._-] (mask 0x43ffffff01ffb).
     std::string url = "steam://run/" + std::to_string(own_app_id);
     if (!args.empty()) {
         static const char kHex[] = "0123456789ABCDEF";
@@ -432,13 +453,13 @@ bool SteamAPI_RestartAppIfNecessary(AppId_t own_app_id) {
             }
         }
     }
-    // DESVIACIÓN (Mac): el original hace ShellExecuteW(steam.exe | "open", url) y devuelve si
-    // ShellExecute tuvo éxito (> 32, 0x13b40880e); aquí se abre la URL con /usr/bin/open.
+    // DEVIATION (Mac): the original does ShellExecuteW(steam.exe | "open", url) and returns whether
+    // ShellExecute succeeded (> 32, 0x13b40880e); here the URL is opened with /usr/bin/open.
     return launcher(url);
 }
 
-// 0x13b408ec0: GetProcAddress(módulo, "CreateInterface") y salto con (version, NULL). No exige
-// Init ni distingue versiones: cualquier nombre va directo al cliente mientras el módulo esté.
+// 0x13b408ec0: GetProcAddress(module, "CreateInterface") and jump with (version, NULL). Requires
+// neither Init nor a known version: any name goes straight to the client while the module is loaded.
 void* SteamInternal_CreateInterface(const char* version) {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
@@ -458,7 +479,7 @@ void* SteamInternal_FindOrCreateUserInterface(HSteamUser user, const char* versi
         DebugLog(text);
         return nullptr;
     }
-    // El usuario pasa tal cual (sin validar), con el pipe global (0x13b408f2f..0x13b408f49).
+    // The user is passed as is (unvalidated), with the global pipe (0x13b408f2f..0x13b408f49).
     void* iface = VCall<void*>(s.client, kClientGetISteamGenericInterface, user, s.status.pipe, version);
     if (!iface && s.library.notify_missing_interface) {  // 0x13b408f5d -> 0x13b407760
         s.library.notify_missing_interface(s.status.pipe, version);
@@ -466,15 +487,15 @@ void* SteamInternal_FindOrCreateUserInterface(HSteamUser user, const char* versi
     return iface;
 }
 
-// 0x13b408e40: struct {fn, counter, ctx}. Lectura sin lock; si el contador difiere, lock,
-// re-chequeo, fn(&ctx) con el lock tomado y counter = global. Devuelve &ctx (data + 0x10).
+// 0x13b408e40: struct {fn, counter, ctx}. Lock-free read; if the counter differs, lock,
+// re-check, fn(&ctx) with the lock held and counter = global. Returns &ctx (data + 0x10).
 void* SteamInternal_ContextInit(void* context_init_data) {
     struct ContextInitData {
         void (*fn)(void* ctx);
         uintptr_t counter;
     };
-    static_assert(sizeof(ContextInitData) == 0x10, "ctx empieza en +0x10 (0x13b408e78)");
-    if (!context_init_data) return nullptr;  // el original no lo valida; evita desreferenciar NULL
+    static_assert(sizeof(ContextInitData) == 0x10, "ctx starts at +0x10 (0x13b408e78)");
+    if (!context_init_data) return nullptr;  // the original does not check it; avoids dereferencing NULL
     auto* data = static_cast<ContextInitData*>(context_init_data);
     void* ctx = static_cast<char*>(context_init_data) + sizeof(ContextInitData);
     State& s = S();
@@ -483,7 +504,7 @@ void* SteamInternal_ContextInit(void* context_init_data) {
     }
     std::lock_guard<std::recursive_mutex> lock(s.mutex);  // EnterCriticalSection 0x13b408e65
     if (data->counter != s.context_counter) {
-        data->fn(ctx);  // call [rdi] con rcx = rdi+0x10 (0x13b408e7c)
+        data->fn(ctx);  // call [rdi] with rcx = rdi+0x10 (0x13b408e7c)
         __atomic_store_n(&data->counter, s.context_counter, __ATOMIC_RELEASE);
     }
     return ctx;
@@ -491,14 +512,14 @@ void* SteamInternal_ContextInit(void* context_init_data) {
 
 namespace {
 
-// Despacho de un mensaje (0x13b404240): recorre equal_range(id) con un cursor vivo que
-// UnregisterCallback adelanta si borra el nodo actual, y solo llama a los CCallback cuyo bit
-// "game server" coincide con el despacho de cliente (0). Requiere el lock; lo suelta al llamar.
+// Dispatch of one message (0x13b404240): walks equal_range(id) with a live cursor that
+// UnregisterCallback advances if it erases the current node, and only calls the CCallbacks whose
+// "game server" bit matches client dispatch (0). Requires the lock; releases it while calling.
 void DispatchMessage(State& s, std::unique_lock<std::recursive_mutex>& lock, const CallbackMsg& msg) {
     s.dispatch_cursor = s.callbacks.lower_bound(msg.callback_id);
     while (s.dispatch_cursor != s.callbacks.end() && s.dispatch_cursor->first == msg.callback_id) {
         CallbackTarget* t = s.dispatch_cursor->second;
-        ++s.dispatch_cursor;  // 0x13b4042d7 avanza antes de llamar
+        ++s.dispatch_cursor;  // 0x13b4042d7 advances before calling
         if ((t->flags & kCallbackFlagGameServer) != 0) continue;  // 0x13b4042e0..0x13b4042eb
         lock.unlock();
         if (t->run) t->run(t->key, msg.param);  // vtable[1] (0x13b4042ff)
@@ -507,10 +528,10 @@ void DispatchMessage(State& s, std::unique_lock<std::recursive_mutex>& lock, con
     s.dispatch_cursor = s.callbacks.end();
 }
 
-// SteamAPICallCompleted_t (0x13b4044d0). Para cada CCallResult con ese handle: tamaño y id del
-// propio objeto (vtable[2] y +0x0C), una sola lectura de Steam_GetAPICallResult con el tamaño
-// del primero, Run(buf, bFailed, call) y se borra. El valor de retorno de GetAPICallResult se
-// descarta: io_failure es solo bFailed.
+// SteamAPICallCompleted_t (0x13b4044d0). For each CCallResult with that handle: the object's own
+// size and id (vtable[2] and +0x0C), a single Steam_GetAPICallResult read with the first one's
+// size, Run(buf, bFailed, call), then it is erased. GetAPICallResult's return value is
+// discarded: io_failure is just bFailed.
 void OnCallCompleted(void*, void* param) {
     State& s = S();
     std::unique_lock<std::recursive_mutex> lock(s.mutex);
@@ -564,14 +585,14 @@ void SteamAPI_RunCallbacks() {
         pipe = s.status.pipe;
     }
     if (!pipe) return;  // 0x13b4088d6
-    // Reentrada (desde un callback u otro hilo): no despacha; marca otra vuelta y el que ya está
-    // despachando repite (lock xadd en 0x13b4088fc / 0x13b408968).
+    // Reentry (from a callback or another thread): does not dispatch; flags another round and the
+    // one already dispatching repeats (lock xadd at 0x13b4088fc / 0x13b408968).
     do {
         s.run_again = false;
         if (s.run_depth.fetch_add(1) == 0) {
-            // PENDIENTE: fcn 0x13b407820 bombea antes ISteamUtils010::RunFrame (vtable[14]),
-            // ISteamInput006::RunFrame(false) (vtable[3]) e ISteamController008::RunFrame
-            // (vtable[2]); no se reimplementa hasta verificarlo contra el cliente arm64.
+            // PENDING: fcn 0x13b407820 first pumps ISteamUtils010::RunFrame (vtable[14]),
+            // ISteamInput006::RunFrame(false) (vtable[3]) and ISteamController008::RunFrame
+            // (vtable[2]); not reimplemented until verified against the arm64 client.
             DispatchPipe(s, pipe);
         } else {
             s.run_again = true;
@@ -583,8 +604,8 @@ void SteamAPI_RunCallbacks() {
     }());
 }
 
-// 0x13b408300 -> 0x13b403f40: bit0 de flags, m_iCallback y multimap<id, CCallbackBase*>
-// (inserción al final de las claves iguales). Se permiten duplicados.
+// 0x13b408300 -> 0x13b403f40: flags bit0, m_iCallback and multimap<id, CCallbackBase*>
+// (inserted after equal keys). Duplicates are allowed.
 void SteamAPI_RegisterCallback(CallbackTarget* target, int32_t callback_id) {
     if (!target) return;
     State& s = S();
@@ -594,9 +615,9 @@ void SteamAPI_RegisterCallback(CallbackTarget* target, int32_t callback_id) {
     s.callbacks.emplace(callback_id, target);
 }
 
-// 0x13b408bb0 -> 0x13b404100: solo si el bit0 está prendido; lo apaga y borra UNA entrada
-// (la primera de equal_range(m_iCallback) que apunte a este objeto). Si el cursor de despacho
-// está en ese nodo, lo adelanta (0x13b404204).
+// 0x13b408bb0 -> 0x13b404100: only if bit0 is set; clears it and erases ONE entry
+// (the first in equal_range(m_iCallback) pointing to this object). If the dispatch cursor
+// is on that node, advances it (0x13b404204).
 void SteamAPI_UnregisterCallback(CallbackTarget* target) {
     if (!target) return;
     State& s = S();
@@ -612,9 +633,9 @@ void SteamAPI_UnregisterCallback(CallbackTarget* target) {
     }
 }
 
-// 0x13b4082d0 -> 0x13b403e00: la primera vez registra el handler interno de 703 como un
-// CCallback más; luego multimap<SteamAPICall_t, CCallbackBase*>. El original no rechaza el
-// handle 0 (k_uAPICallInvalid): simplemente nunca completa.
+// 0x13b4082d0 -> 0x13b403e00: the first time it registers the internal 703 handler as one more
+// CCallback; then multimap<SteamAPICall_t, CCallbackBase*>. The original does not reject
+// handle 0 (k_uAPICallInvalid): it simply never completes.
 void SteamAPI_RegisterCallResult(CallbackTarget* target, SteamAPICall_t call) {
     if (!target) return;
     State& s = S();
@@ -625,7 +646,7 @@ void SteamAPI_RegisterCallResult(CallbackTarget* target, SteamAPICall_t call) {
     s.call_results.emplace(call, target);
 }
 
-// 0x13b408ba0 -> 0x13b404850: borra TODAS las entradas (call, target).
+// 0x13b408ba0 -> 0x13b404850: erases ALL entries (call, target).
 void SteamAPI_UnregisterCallResult(CallbackTarget* target, SteamAPICall_t call) {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
@@ -635,15 +656,15 @@ void SteamAPI_UnregisterCallResult(CallbackTarget* target, SteamAPICall_t call) 
     }
 }
 
-// 0x13b407b00: mov eax, [0x13b449834]; ret. Sin chequeos.
+// 0x13b407b00: mov eax, [0x13b449834]; ret. No checks.
 HSteamUser SteamAPI_GetHSteamUser() {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
     return s.status.user;
 }
 
-// 0x13b408a90: sin conteo de referencias ni chequeo de "inicializado". Los registros de
-// callbacks y call results sobreviven (el original no los toca).
+// 0x13b408a90: no reference counting or "initialized" check. Callback and call result
+// registrations survive (the original does not touch them).
 void SteamAPI_Shutdown() {
     State& s = S();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);

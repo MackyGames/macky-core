@@ -75,7 +75,7 @@ public:
     //
     // What macOS answers, read from the layer (a private CAMetalLayer property, read only when it
     // exists, for diagnostics): 1 Direct, 0 Composited, -1 unknown (not in full screen, or no such
-    // property). Changes are logged once to stderr ("[present] pantalla completa: ...").
+    // property). Changes are logged once to stderr ("[present] full screen: ...").
     int DirectState() const;
     // Raw value behind DirectState (0 = direct), 0 when unknown.
     uint64_t CompositingStatus() const;

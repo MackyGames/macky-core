@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -246,13 +247,38 @@ ToolchainInfo DetectToolchain(const ToolchainProbe* probe) {
         std::error_code ec;
         return fs::exists(path, ec);
     };
-    if (!ok || dir.empty()) { t.why_not = "no developer directory selected (xcode-select -p)"; return t; }
-    t.developer_dir = dir;
-    t.cxx = dir + "/usr/bin/clang++";
-    if (!exists(t.cxx)) { t.why_not = "clang++ not found in " + dir; return t; }
-    // Command Line Tools carry the SDK in <dir>/SDKs, a full Xcode in Platforms/MacOSX.platform.
-    if (!exists(dir + "/SDKs") && !exists(dir + "/Platforms/MacOSX.platform")) { t.why_not = "no macOS SDK in " + dir; return t; }
-    t.available = true;
+    // Command Line Tools: <dir>/usr/bin/clang++ + <dir>/SDKs. Full Xcode: the compiler is in its default toolchain
+    // and the SDK in Platforms/MacOSX.platform. When the selected folder has neither (or none is selected), the
+    // Command Line Tools in their usual place still work.
+    constexpr const char* kCommandLineTools = "/Library/Developer/CommandLineTools";
+    auto layout = [&](const std::string& d, std::string* why) {
+        if (exists(d + "/usr/bin/clang++")) {
+            if (exists(d + "/SDKs/MacOSX.sdk")) {
+                t.developer_dir = d; t.cxx = d + "/usr/bin/clang++"; t.sdkroot = d + "/SDKs/MacOSX.sdk";
+                return true;
+            }
+            *why = "no macOS SDK in " + d;
+            return false;
+        }
+        const std::string xc = d + "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++";
+        if (exists(xc)) {
+            const std::string sdk = d + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+            if (exists(sdk)) {
+                t.developer_dir = d; t.cxx = xc; t.sdkroot = sdk;
+                return true;
+            }
+            *why = "no macOS SDK in " + d;
+            return false;
+        }
+        *why = "clang++ not found in " + d;
+        return false;
+    };
+    std::string why;
+    if (!ok || dir.empty()) why = "no developer directory selected (xcode-select -p)";
+    else if (layout(dir, &why)) { t.available = true; return t; }
+    std::string why_clt;
+    if (dir != kCommandLineTools && layout(kCommandLineTools, &why_clt)) { t.available = true; return t; }
+    t.why_not = why;
     return t;
 }
 
@@ -307,14 +333,15 @@ struct RecompJob::Impl {
     std::atomic<bool> running{false};
 };
 
+RecompJob::RecompJob() = default;
 RecompJob::~RecompJob() { Cancel(); }
 
 bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<void(bool)> on_exit) {
     if (impl_ && impl_->running.load()) return false;
     impl_ = std::make_unique<Impl>();
     Impl* im = impl_.get();
-    std::vector<std::string> args = {s.helper, s.exe, "--coverage", s.coverage_dir, "--out", s.out, "--work-dir", s.work_dir,
-                                     "--progress"};
+    std::vector<std::string> args = {s.helper, s.exe, "--out", s.out, "--work-dir", s.work_dir, "--progress"};
+    if (!s.coverage_dir.empty()) args.insert(args.end(), {"--coverage", s.coverage_dir}); // without it: static
     const unsigned jobs = s.jobs ? s.jobs : std::max(1u, std::thread::hardware_concurrency());
     args.push_back("--jobs");
     args.push_back(std::to_string(jobs));
@@ -327,6 +354,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     int pipefd[2];
     if (::pipe(pipefd) != 0) return false;
     const std::string cxx = s.cxx;
+    const std::string sdkroot = s.sdkroot;
     const int nice = s.nice;
     const pid_t pid = ::fork();
     if (pid < 0) { ::close(pipefd[0]); ::close(pipefd[1]); return false; }
@@ -338,6 +366,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
         ::close(pipefd[0]);
         ::close(pipefd[1]);
         if (!cxx.empty()) ::setenv("CXX", cxx.c_str(), 1);
+        if (!sdkroot.empty()) ::setenv("SDKROOT", sdkroot.c_str(), 1);
         ::execv(argv[0], argv.data());
         ::_exit(127);
     }
@@ -350,6 +379,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     im->running = true;
     im->reader = std::thread([im, on_progress, on_exit]() {
         std::string buf, tail;
+        double compile_start_s = -1.0, compile_start_fraction = 0.0;  // a build that goes on does not start from zero
         char chunk[4096];
         auto publish = [&](const std::string& line) {
             Stage st;
@@ -366,7 +396,9 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
                 im->prog.total = t;
                 im->prog.fraction = ProgressFraction(st, d, t);
                 im->prog.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - im->t0).count();
-                im->prog.eta_s = im->prog.fraction > 0.12f ? im->prog.elapsed_s * (1.0 - im->prog.fraction) / im->prog.fraction : -1.0;
+                if (st == Stage::Compiling && compile_start_s < 0) compile_start_s = im->prog.elapsed_s, compile_start_fraction = im->prog.fraction;
+                const double built = compile_start_s < 0 ? 0.0 : im->prog.fraction - compile_start_fraction;
+                im->prog.eta_s = built > 0.04 ? (im->prog.elapsed_s - compile_start_s) * (1.0 - im->prog.fraction) / built : -1.0;
                 p = im->prog;
             }
             if (on_progress) on_progress(p);
@@ -426,6 +458,61 @@ void RecompJob::Cancel() {
     if (impl_->fd >= 0) { ::close(impl_->fd); impl_->fd = -1; }
 }
 
+// ---- a module the guest maps in memory ----
+std::string TranslateMemoryModule(const MemoryModuleBuild& b, const std::vector<uint8_t>& pe_file, uint32_t code_hash) {
+    char key[32];
+    std::snprintf(key, sizeof(key), "mem-%08x-%08x", code_hash, X86StaticLifter::ModuleAbiVersion());
+    const fs::path dir = fs::path(b.state_dir) / "decrypted";
+    const fs::path out = dir / (std::string(key) + ".dylib");
+    std::error_code ec;
+    if (fs::exists(out, ec)) {
+        const ModuleProbe probe = ProbeModule(out.string());
+        if (probe.ok && probe.image_hash == code_hash && probe.abi == X86StaticLifter::ModuleAbiVersion()) return out.string();
+        fs::remove(out, ec);
+    }
+    auto fail = [&](const std::string& why) {
+        std::fprintf(stderr, "[prepare] protection module not translated, it runs in the interpreter: %s\n", why.c_str());
+        return std::string();
+    };
+    if (b.helper_path.empty() || !fs::exists(b.helper_path, ec)) return fail("no macky_recomp");
+    const ToolchainInfo tools = b.detect_toolchain ? b.detect_toolchain() : DetectToolchain();
+    if (!tools.available) return fail(tools.why_not.empty() ? "no Command Line Tools" : tools.why_not);
+    fs::create_directories(dir, ec);
+    ::chmod(dir.c_str(), 0700);
+    // The decrypted code and the C++ made from it live only while the build runs.
+    const fs::path work = dir / (std::string(key) + "." + std::to_string(::getpid()) + ".work");
+    struct Cleaner {
+        fs::path p;
+        ~Cleaner() { std::error_code e; fs::remove_all(p, e); }
+    } cleaner{work};
+    fs::create_directories(work, ec);
+    ::chmod(work.c_str(), 0700);
+    const fs::path pe = work / "module.bin", built = work / "module.dylib";
+    {
+        std::ofstream f(pe, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(pe_file.data()), static_cast<std::streamsize>(pe_file.size()));
+        if (!f) return fail("cannot write " + pe.string());
+    }
+    JobSpec js;
+    js.helper = b.helper_path;
+    js.exe = pe.string();
+    js.out = built.string();
+    js.work_dir = (work / "obj").string();
+    js.nice = 0; // the game waits for it
+    js.cxx = tools.cxx;
+    js.sdkroot = tools.sdkroot;
+    RecompJob job;
+    if (!job.Start(js)) return fail("cannot start macky_recomp");
+    job.Wait();
+    const Progress p = job.Poll();
+    if (!p.success) return fail(p.error);
+    fs::rename(built, out, ec);
+    if (ec) return fail("cannot move the module: " + ec.message());
+    ::chmod(out.c_str(), 0700);
+    std::fprintf(stderr, "[prepare] protection module translated in %.1f s (this Mac only)\n", p.elapsed_s);
+    return out.string();
+}
+
 // ---- orchestration ----
 Preparer::Preparer(Options options) : o_(std::move(options)) {}
 Preparer::~Preparer() { job_.Cancel(); }
@@ -462,7 +549,7 @@ Plan Preparer::Evaluate() {
     DecisionInput in;
     in.exe_sha256 = plan.exe_sha256;
     in.bundle_coverage = bundle_cov_fp_;
-    in.has_coverage = !bundle_dir.empty() || (!o_.local_coverage_dir.empty() && fs::exists(fs::path(o_.local_coverage_dir) / "exec.bin", ec));
+    in.has_coverage = o_.whole_program || !bundle_dir.empty() || (!o_.local_coverage_dir.empty() && fs::exists(fs::path(o_.local_coverage_dir) / "exec.bin", ec));
     in.abi = abi_;
     in.seed_flag = o_.seed_flag ? o_.seed_flag() : seed::RecompileFlagSet(o_.state_dir);
     in.module_exists = !o_.module_path.empty() && fs::exists(o_.module_path, ec);
@@ -494,18 +581,19 @@ bool Preparer::Start(ProgressFn on_progress) {
     const fs::path prep = fs::path(o_.state_dir) / "prepare";
     const std::string bundle_dir = BundleCoverageDir(o_.bundle_coverage_root, plan_.exe_sha256);
     merged_ = MergeCoverage({bundle_dir, o_.local_coverage_dir}, (prep / "coverage").string());
-    if (!merged_.ok) return false;
+    if (!merged_.ok && !o_.whole_program) return false;
     foreground_ = plan_.must_wait;
     JobSpec js;
     js.helper = o_.helper_path;
     js.exe = o_.exe_path;
-    js.coverage_dir = merged_.dir;
+    if (merged_.ok) js.coverage_dir = merged_.dir;
     js.out = o_.module_path + ".pending";
-    js.work_dir = (prep / "work").string();
+    js.work_dir = (prep / (o_.whole_program ? "work-" + plan_.exe_sha256.substr(0, 12) : std::string("work"))).string();
     js.extra_args = o_.recomp_args;
     js.jobs = o_.jobs;
     js.nice = o_.nice;
     js.cxx = plan_.toolchain.cxx;
+    js.sdkroot = plan_.toolchain.sdkroot;
     ModuleMeta meta;
     meta.exe_sha256 = plan_.exe_sha256;
     meta.bundle_coverage = bundle_cov_fp_;
@@ -515,10 +603,20 @@ bool Preparer::Start(ProgressFn on_progress) {
     std::error_code ec;
     fs::remove(pending, ec);
     fs::remove(meta_path, ec);
-    return job_.Start(js, std::move(on_progress), [meta, meta_path, pending](bool ok) {
+    std::string drop_work; // set: private while building, deleted after a good build
+    if (o_.whole_program) {
+        drop_work = js.work_dir;
+        fs::create_directories(drop_work, ec);
+        ::chmod(drop_work.c_str(), 0700);
+    }
+    return job_.Start(js, std::move(on_progress), [meta, meta_path, pending, drop_work](bool ok) {
         // Reader thread, before `finished` shows: the meta exists only for a complete module.
         std::error_code e;
         if (!ok || !fs::exists(pending, e)) return;
+        if (!drop_work.empty()) {
+            fs::remove_all(drop_work, e);
+            ::chmod(pending.c_str(), 0700);
+        }
         ModuleMeta m = meta;
         m.built_unix = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         WriteMeta(meta_path, m);

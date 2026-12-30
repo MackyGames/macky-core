@@ -295,12 +295,12 @@ struct StateTrace {
     void Summary() {
         if (printed || e.empty()) return;
         printed = true;
-        std::fprintf(stderr, "[x86 D3D9 estado] resumen al cerrar: %zu estados distintos\n", e.size());
+        std::fprintf(stderr, "[x86 D3D9 estado] summary at close: %zu distinct states\n", e.size());
         for (const auto& kv : e) {
             const uint32_t kind = kv.first >> 24, stage = (kv.first >> 16) & 0xFF, state = kv.first & 0xFFFF;
-            if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado]   RS %u %s: sets=%llu distintos=%llu valores:", state, Name(kind, state),
+            if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado]   RS %u %s: sets=%llu distinct=%llu values:", state, Name(kind, state),
                                         static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
-            else std::fprintf(stderr, "[x86 D3D9 estado]   %s s%u %u %s: sets=%llu distintos=%llu valores:", kind == 1 ? "TSS" : "SAMP", stage, state,
+            else std::fprintf(stderr, "[x86 D3D9 estado]   %s s%u %u %s: sets=%llu distinct=%llu values:", kind == 1 ? "TSS" : "SAMP", stage, state,
                               Name(kind, state), static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
             for (uint32_t x : kv.second.values) std::fprintf(stderr, " 0x%x", x);
             if (kv.second.distinct > kv.second.values.size()) std::fprintf(stderr, " ...");
@@ -519,11 +519,11 @@ struct Bridge {
         uint64_t total_draws = 0;
         for (const auto& kv : discard_causes) total_draws += kv.second.draws;
         if (discard_causes.empty() && shaders_failed == 0 && feedback_copied == 0 && feedback_unbound == 0) return;
-        std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: shaders sin traducir %llu de %llu, draws fuera de Metal %llu, causas=%zu\n",
+        std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: untranslated shaders %llu of %llu, draws outside Metal %llu, causes=%zu\n",
                      when, static_cast<unsigned long long>(dev.frames), static_cast<unsigned long long>(shaders_failed),
                      static_cast<unsigned long long>(shaders_created), static_cast<unsigned long long>(total_draws), discard_causes.size());
         if (feedback_copied || feedback_unbound) // drawn on Metal: informative, not a discard
-            std::fprintf(stderr, "[x86 D3D9 descartes]   feedback loop dibujado en Metal: leyendo el RT (copia previa)=%llu, RT ligado sin leer (blanco)=%llu\n",
+            std::fprintf(stderr, "[x86 D3D9 descartes]   feedback loop drawn in Metal: reading the RT (prior copy)=%llu, RT bound but unread (white)=%llu\n",
                          static_cast<unsigned long long>(feedback_copied), static_cast<unsigned long long>(feedback_unbound));
         std::vector<const std::pair<const std::string, DiscardCause>*> order;
         for (const auto& kv : discard_causes) order.push_back(&kv);
@@ -532,8 +532,8 @@ struct Bridge {
         });
         size_t shown = 0;
         for (auto* kv : order) {
-            if (++shown > 12) { std::fprintf(stderr, "[x86 D3D9 descartes]   ... y %zu causas mas\n", order.size() - 12); break; }
-            std::fprintf(stderr, "[x86 D3D9 descartes]   %s: shaders=%u draws=%llu (desde el cuadro %llu)%s%s\n", kv->first.c_str(),
+            if (++shown > 12) { std::fprintf(stderr, "[x86 D3D9 descartes]   ... and %zu more causes\n", order.size() - 12); break; }
+            std::fprintf(stderr, "[x86 D3D9 descartes]   %s: shaders=%u draws=%llu (since frame %llu)%s%s\n", kv->first.c_str(),
                          kv->second.shaders, static_cast<unsigned long long>(kv->second.draws),
                          static_cast<unsigned long long>(kv->second.first_frame), kv->second.example.empty() ? "" : " ej: ",
                          kv->second.example.c_str());
@@ -542,7 +542,7 @@ struct Bridge {
         discard_last_frame = dev.frames;
     }
     StateTrace state_trace;
-    ~Bridge() { PrintDiscards("al cerrar"); state_trace.Summary(); }
+    ~Bridge() { PrintDiscards("at close"); state_trace.Summary(); }
     std::unique_ptr<MetalBackend> gpu;
     void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
     // SetGammaRamp (D3DGAMMARAMP: red, green, blue x 256 WORDs); identity until the game sets one.
@@ -1984,7 +1984,8 @@ bool PresentParamsValid(const uint32_t* pp) {
 // The defaults d3d9 writes back into the caller's struct (Wine tests/device.c:1366-1385): a
 // BackBufferCount of 0 becomes 1, an unset hDeviceWindow becomes the focus window. `cur` holds
 // the values of the chain being replaced (Reset) or the implicit chain's (an additional chain),
-// used for what the host cannot tell us (the window's client size, the desktop format).
+// used for the desktop format and, when the window is not one of ours, its client size (the windows
+// of the guest go through FillWindowedBackBufferSize first).
 void NormalizePresentParams(uint32_t* pp, uint32_t focus_hwnd, const uint32_t* cur) {
     if (pp[3] == 0) pp[3] = 1u;
     if (pp[7] == 0) pp[7] = focus_hwnd;
@@ -2110,7 +2111,7 @@ uint32_t PresentFrame(Bridge& b) {
     if (b.discard_new ? (b.discard_prints < 8 || b.dev.frames - b.discard_last_frame >= 120)
                       : (!b.discard_causes.empty() && b.dev.frames - b.discard_last_frame >= 3600)) {
         ++b.discard_prints;
-        b.PrintDiscards("cuadro");
+        b.PrintDiscards("frame");
     }
     macky::devconsole::PublishFrame(b.dev.draws);
     PublishGpuCounters(b);
@@ -4882,10 +4883,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         e.ReadGuestBytes(a[1], pp, sizeof(pp));
         if (!pp[8] || !b->dev.init.pp[8]) return kInvalidCall;
         if (!PresentParamsValid(pp)) return kInvalidCall;
-        // The window size is the implicit chain's (the host reports no client area). hDeviceWindow 0
+        // Size 0 is the window's client area, else the implicit chain's size. hDeviceWindow 0
         // becomes the focus window in the chain (GetPresentParameters, Wine tests/device.c:1378-1388)
         // but the caller's struct gets it back as 0 (tests/device.c:1373).
         const uint32_t hwnd_in = pp[7];
+        FillWindowedBackBufferSize(e, pp, b->dev.init.focus_hwnd);
         NormalizePresentParams(pp, b->dev.init.focus_hwnd, b->dev.init.pp);
         LogPresentParams("CreateAdditionalSwapChain", pp, b->dev.init.behavior_flags);
         Bridge::AddChain chain;
@@ -4937,9 +4939,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         // stale slot must not release a reused id later.
         UnbindAll(*b);
         uint32_t* cur = b->dev.init.pp;
-        // Width / Height / BackBufferFormat 0 (windowed: window size / desktop format) keep the
-        // current value, BackBufferCount 0 is 1, hDeviceWindow 0 is the focus window; everything
+        // Width / Height 0 (windowed) take the window's client area as it is now; without a window
+        // they keep the current value, like BackBufferFormat 0. BackBufferCount 0 is 1, hDeviceWindow 0 is the focus window; everything
         // else is taken as given. The defaults go back into the caller's struct, as in CreateDevice.
+        FillWindowedBackBufferSize(e, pp, b->dev.init.focus_hwnd);
         NormalizePresentParams(pp, b->dev.init.focus_hwnd, cur);
         std::memcpy(cur, pp, sizeof(pp));
         e.WriteGuestBytes(a[1], pp, sizeof(pp));
@@ -5899,6 +5902,22 @@ uint32_t D3d9SampleCount(uint32_t d3dfmt, uint32_t type, uint32_t quality, uint3
     if (type > 16u || !supported(type)) return 0; // 3, 5, 6 ... samples: no Metal count
     if (quality_levels) *quality_levels = 1;
     return quality == 0u ? type : 0u;
+}
+
+void FillWindowedBackBufferSize(X86HybridExecutor& exec, uint32_t* pp, uint32_t focus_hwnd) {
+    if (!pp[8] || (pp[0] && pp[1])) return;
+    const uint32_t hwnd = pp[7] ? pp[7] : focus_hwnd;
+    uint32_t w = 0, h = 0;
+    if (hwnd == 0x00010004u) { // GetDesktopWindow (kDesktopHwnd, x86_shims_win32_wnd.cpp)
+        GetHostPrimaryDisplaySize(w, h);
+    } else {
+        win32wnd::Window win;
+        if (!exec.Windows().Snapshot(hwnd, &win)) return;
+        w = static_cast<uint32_t>(std::max(win.ClientW(), 0));
+        h = static_cast<uint32_t>(std::max(win.ClientH(), 0));
+    }
+    if (pp[0] == 0) pp[0] = w ? w : 8u;
+    if (pp[1] == 0) pp[1] = h ? h : 8u;
 }
 
 uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceInit& init) {

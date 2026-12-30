@@ -13,7 +13,7 @@
 // c_dfDIKeyboard / c_dfDIMouse(2) / c_dfDIJoystick(2) and custom formats all land on the right
 // offsets, and GetDeviceData reports dwOfs in the game's format.
 //
-// Mac adaptations (desviaciones documentadas):
+// Mac adaptations (documented deviations):
 // - Every game controller is presented as the Xbox 360 controller as Windows' HID driver shows
 //   it to DirectInput: X/Y left stick, Rx/Ry right stick, Z = both triggers on one axis, 10
 //   buttons, one hat (Microsoft Learn, "XInput and DirectInput features"). SDL2 maps any pad to
@@ -282,7 +282,7 @@ bool ReadJoystick(State& st, JoyRaw& out) {
     out.axes[0] = ax(SDL_CONTROLLER_AXIS_LEFTX);
     out.axes[1] = ax(SDL_CONTROLLER_AXIS_LEFTY); // SDL and DirectInput both grow downwards
     // Z: both triggers on one axis, left towards the maximum and right towards the minimum
-    // (the 360 pad under joy.cpl; por verificar contra un Windows real).
+    // (the 360 pad under joy.cpl; to be checked against a real Windows).
     out.axes[2] = std::clamp(ax(SDL_CONTROLLER_AXIS_TRIGGERLEFT) - ax(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), -32768, 32767);
     out.axes[3] = ax(SDL_CONTROLLER_AXIS_RIGHTX);
     out.axes[4] = ax(SDL_CONTROLLER_AXIS_RIGHTY);
@@ -829,13 +829,13 @@ std::vector<Handler> DeviceSlots(const StatePtr& st) {
     s[10] = dev(5, [](State& S, Device& d, const uint32_t* a) { return GetDeviceData(S, d, a[1], a[2], a[3], a[4]); });
     // 11 SetDataFormat(lpdf)
     s[11] = dev(2, [](State& S, Device& d, const uint32_t* a) { return SetDataFormat(S, d, a[1]); });
-    // 12 SetEventNotification(hEvent): pendiente, the handle is never signaled.
+    // 12 SetEventNotification(hEvent): pending, the handle is never signaled.
     s[12] = dev(2, [](State& S, Device& d, const uint32_t* a) -> uint32_t {
         if (d.acquired) return DIERR_ACQUIRED;
         d.event = a[1];
         if (a[1] && !S.warned_event) {
             S.warned_event = true;
-            std::fprintf(stderr, "[dinput8] SetEventNotification(0x%x): pendiente, el evento no se señala\n", a[1]);
+            std::fprintf(stderr, "[dinput8] SetEventNotification(0x%x): pending, the event is never signalled\n", a[1]);
         }
         return DI_OK;
     });
@@ -898,8 +898,8 @@ std::vector<Handler> DeviceSlots(const StatePtr& st) {
     s[26] = Method(5, Ret(DIERR_UNSUPPORTED));     // SendDeviceData(cbObjectData, rgdod, pdwInOut, fl)
     s[27] = Method(5, Ret(DIERR_UNSUPPORTED));     // EnumEffectsInFile(lpszFileName, pec, pvRef, dwFlags)
     s[28] = Method(5, Ret(DIERR_UNSUPPORTED));     // WriteEffectToFile(lpszFileName, dwEntries, rgDiFileEft, dwFlags)
-    s[29] = Method(4, Ret(DIERR_UNSUPPORTED));     // BuildActionMap(lpdiaf, lpszUserName, dwFlags): pendiente
-    s[30] = Method(4, Ret(DIERR_UNSUPPORTED));     // SetActionMap(lpdiActionFormat, lptszUserName, dwFlags): pendiente
+    s[29] = Method(4, Ret(DIERR_UNSUPPORTED));     // BuildActionMap(lpdiaf, lpszUserName, dwFlags): pending
+    s[30] = Method(4, Ret(DIERR_UNSUPPORTED));     // SetActionMap(lpdiActionFormat, lptszUserName, dwFlags): pending
     s[31] = Method(2, Ret(DIERR_UNSUPPORTED));     // GetImageInfo(lpdiDevImageInfoHeader)
     return s;
 }
@@ -1009,8 +1009,8 @@ std::vector<Handler> DirectInputSlots(const StatePtr& st) {
         return DI_OK;
     });
     s[8] = Method(4, Ret(DIERR_DEVICENOTREG)); // FindDevice(rguidClass, ptszName, pguidInstance)
-    s[9] = Method(6, Ret(DIERR_UNSUPPORTED));  // EnumDevicesBySemantics(...): pendiente (action mapping)
-    s[10] = Method(5, Ret(DIERR_UNSUPPORTED)); // ConfigureDevices(...): pendiente (action mapping)
+    s[9] = Method(6, Ret(DIERR_UNSUPPORTED));  // EnumDevicesBySemantics(...): pending (action mapping)
+    s[10] = Method(5, Ret(DIERR_UNSUPPORTED)); // ConfigureDevices(...): pending (action mapping)
     return s;
 }
 
@@ -1130,7 +1130,7 @@ void RegisterDInput8Shims(X86HybridExecutor& exec, DInputHostState* host_state) 
         DI_GUID g{};
         if (!ReadGuid(e, a[2], g)) return DIERR_INVALIDPARAM;
         if (g != IID_IDirectInput8A && g != IID_IUnknown_DI) {
-            if (g == IID_IDirectInput8W) std::fprintf(stderr, "[dinput8] DirectInput8Create: IID_IDirectInput8W no implementado\n");
+            if (g == IID_IDirectInput8W) std::fprintf(stderr, "[dinput8] DirectInput8Create: IID_IDirectInput8W not implemented\n");
             return DIERR_NOINTERFACE;
         }
         if (!a[0]) return DIERR_INVALIDPARAM;

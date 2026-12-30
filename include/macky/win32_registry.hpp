@@ -88,14 +88,14 @@ public:
     /**
      * Every key and value a guest tried to read and did not exist, once each, in order:
      * "HKLM\SOFTWARE\Foo" for a key, "HKLM\SOFTWARE\Foo [Bar]" for a value. Each one is also
-     * printed once to stderr as "[registro] falta clave ..." / "[registro] falta valor ...".
+     * printed once to stderr as "[registro] missing key ..." / "[registro] missing value ...".
      */
     std::vector<std::string> MissingReads() const;
 
     /**
      * Declares a key or value that a clean Windows also lacks (same format as MissingReads:
      * "HKLM\SOFTWARE\Foo" or "HKLM\SOFTWARE\Foo [Bar]", case-insensitive). A read of it still
-     * fails as on Windows, but is logged as "[registro] ausente como en Windows: ..." and is not
+     * fails as on Windows, but is logged as "[registro] absent as on Windows: ..." and is not
      * listed by MissingReads() nor as pending in the dev console. For a game's own probes of
      * editions or keys that do not exist on a real install (document why in the game). Survives
      * Clear(). Windows-wide ones (D3DXDoNotMute) are built in.
@@ -151,6 +151,8 @@ inline constexpr uint32_t kX64WindowsBuildNumber = 19045; // Windows 10 22H2
 struct WindowsRegistryIdentity {
     std::string gpu_name = "Apple GPU";       // DXGI_ADAPTER_DESC1::Description, KMTQAITYPE 8
     uint32_t gpu_vendor_id = 0x106Bu;         // DXGI_ADAPTER_DESC1::VendorId
+    uint32_t gpu_device_id = 0;               // DXGI_ADAPTER_DESC1::DeviceId (dxgi::AppleGpuDeviceId)
+    uint64_t gpu_luid = 0x00004D4Bu;          // DXGI_ADAPTER_DESC1::AdapterLuid (dxgi::kAdapterLuid)
     std::string cpu_name;                     // empty: the host's machdep.cpu.brand_string
     std::string machine_model;                // empty: the host's hw.model
     WindowsGuestArch arch = WindowsGuestArch::X64; // picks the CPUID signature of CentralProcessor\0
@@ -186,6 +188,11 @@ uint64_t AdapterDriverVersionQuad();        // D3D9 / DirectDraw LARGE_INTEGER
 inline constexpr uint8_t kAdapterDeviceIdentifier[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11,
                                                          0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
 std::string AdapterDeviceIdentifierString();   // "{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}"
+// HKLM\SOFTWARE\Microsoft\DirectX\<adapter GUID>: the per-adapter key Windows 10 keeps for every
+// GPU (AdapterLuid QWORD, Description SZ, VendorId / DeviceId DWORD, DriverVersion QWORD). A game
+// finds its DXGI adapter there by AdapterLuid (AoM Retold's D3D12Manager::checkMinimumSpec reads
+// VendorId / DeviceId from it; without the key it reports "VendorID: 0 DeviceID: 0").
+std::string DirectXAdapterKey();
 
 struct GpuAdapterIdentity {
     std::string name = "Apple GPU";   // DxgiAdapter::Name() ("Apple M4 Max"); "Apple GPU" without Metal
@@ -309,6 +316,8 @@ LSTATUS RegQueryInfoKey(HKEY hKey, bool wide, RegKeyInfo* out);
 // True for a handle that RegOpenKeyEx / RegCreateKeyEx returned and RegCloseKey has not closed
 // (not for the predefined roots). Handle values are 2 mod 4.
 bool RegIsKeyHandle(HKEY hKey);
+// Every key handle RegOpenKeyEx / RegCreateKeyEx / NtOpenKey returned and not yet closed, ascending (predefined roots excluded).
+std::vector<uint64_t> RegListOpenKeyHandles();
 // The key's path as created, root first ("HKLM\SOFTWARE\Foo"); ERROR_INVALID_HANDLE if hKey is
 // neither an open key nor a predefined root.
 LSTATUS RegGetKeyPath(HKEY hKey, std::string* path);

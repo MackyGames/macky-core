@@ -52,7 +52,13 @@ struct GuestSteamClientOptions {
     // AppID of the game (SteamAppId / SteamGameId in the host environment when unset, as Steam sets them when it
     // launches a game: the native client ties the pipe to that app). 0: leave the environment alone.
     uint32_t app_id = 0;
+    // What ISteamApps::GetCurrentGameLanguage answers: the language chosen in our app (SteamLanguageName), so a
+    // game that asks Steam speaks the same one as the launcher. Empty: the language set for the game in Steam.
+    std::string game_language;
 };
+
+// Steam's name for a BCP 47 code of macky::locale ("es" -> "spanish", "zh-Hans" -> "schinese"); "" if Steam has none.
+std::string SteamLanguageName(const std::string& code);
 
 // What the guest asked for (diagnostics and tests): interface versions, translated calls, and the
 // first untranslated method (empty while there is none).

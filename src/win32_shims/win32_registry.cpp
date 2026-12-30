@@ -86,7 +86,7 @@ struct RegistryStore {
     std::set<std::string> missing_seen;
     std::vector<std::string> missing;
     // Entries a clean Windows also lacks (lower-case, MissingReads format). A read of one is logged
-    // once as "[registro] ausente como en Windows: ..." and kept out of MissingReads(), so the dev
+    // once as "[registro] absent as on Windows: ..." and kept out of MissingReads(), so the dev
     // console's pending list shows only what the emulation really lacks. Survives Clear().
     std::set<std::string> expected_absent = {
         // D3DX9 debug switch (d3dx9_*.dll reads it to unmute its debug output); absent on a clean
@@ -146,11 +146,11 @@ struct RegistryStore {
         const std::string low = ToLowerAscii(entry);
         if (!missing_seen.insert(low).second) return;
         if (expected_absent.count(low)) {
-            std::fprintf(stderr, "[registro] ausente como en Windows: %s %s\n", what.c_str(), entry.c_str());
+            std::fprintf(stderr, "[registro] absent as on Windows: %s %s\n", what.c_str(), entry.c_str());
             return;
         }
         missing.push_back(entry);
-        std::fprintf(stderr, "[registro] falta %s %s\n", what.c_str(), entry.c_str());
+        std::fprintf(stderr, "[registro] missing %s %s\n", what.c_str(), entry.c_str());
     }
 
     // Creates every missing key along base\segs; returns the full (lower-case) path.
@@ -260,7 +260,7 @@ LSTATUS OpenKey(HKEY hKey, const std::string* sub, PHKEY out) {
     const std::vector<std::string> segs = sub ? SplitSubKey(*sub) : std::vector<std::string>{};
     const std::string path = ToLowerAscii(Join(base, segs));
     if (s.keys.find(path) == s.keys.end()) {
-        s.LogMissing("clave", RegistryStore::Pretty(Join(s.DisplayOf(base), segs)));
+        s.LogMissing("key", RegistryStore::Pretty(Join(s.DisplayOf(base), segs)));
         return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     }
     *out = s.AllocateHandle(path);
@@ -293,7 +293,7 @@ LSTATUS GetValue(HKEY hKey, const std::string& name, DWORD* type, std::vector<BY
     if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     auto vit = kit->second.values.find(ToLowerAscii(name));
     if (vit == kit->second.values.end()) {
-        s.LogMissing("valor", RegistryStore::Pretty(s.DisplayOf(path)) + " [" + name + "]");
+        s.LogMissing("value", RegistryStore::Pretty(s.DisplayOf(path)) + " [" + name + "]");
         return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     }
     *type = vit->second.type;
@@ -759,6 +759,23 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
         SetValue(k, "InstalledVersion", REG_BINARY, {0, 0, 0, 9, 0, 0, 0, 0});
         RegCloseKey(k);
     }
+    // The adapter's own subkey, as Windows 10 writes one per GPU (and Wine's win32u since MR 9432:
+    // AdapterLuid, DriverVersion, Description, DeviceId, VendorId). Same identity as DXGI and
+    // D3DKMT: the LUID a game matches against IDXGIAdapter::GetDesc, the Apple vendor and DeviceId,
+    // and the display class key's driver version packed like D3D9's LARGE_INTEGER.
+    if (HKEY k = SeedKey(DirectXAdapterKey().c_str())) {
+        auto seed_qword = [k](const char* name, uint64_t v) {
+            std::vector<BYTE> b(8);
+            std::memcpy(b.data(), &v, 8);
+            SetValue(k, name, REG_QWORD, std::move(b));
+        };
+        seed_qword("AdapterLuid", id.gpu_luid);
+        seed_qword("DriverVersion", AdapterDriverVersionQuad());
+        SeedSz(k, "Description", id.gpu_name);
+        SeedDword(k, "VendorId", id.gpu_vendor_id);
+        SeedDword(k, "DeviceId", id.gpu_device_id);
+        RegCloseKey(k);
+    }
     // Direct3D: on a clean Windows 10 22H2 the key exists. The values the D3D runtime reads there
     // (LoadDebugRuntime, DisableMMX, FlipNoVsync, ...) are absent unless a developer tool sets them,
     // and absent means the runtime default, so the key stays empty.
@@ -897,6 +914,9 @@ WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch) {
     const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
     id.gpu_name = gpu.name;
     id.gpu_vendor_id = gpu.vendor_id;
+    id.gpu_device_id = gpu.device_id;
+    id.gpu_luid = (static_cast<uint64_t>(static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart)) << 32) |
+                  dxgi::kAdapterLuid.LowPart;
     return id;
 }
 
@@ -922,6 +942,8 @@ std::string AdapterDeviceIdentifierString() {
     return buf;
 }
 
+std::string DirectXAdapterKey() { return "SOFTWARE\\Microsoft\\DirectX\\" + AdapterDeviceIdentifierString(); }
+
 long GpuVendorOverride() {
     static const long vendor = [] {
         const char* v = std::getenv("MACKY_DXGI_VENDOR");
@@ -932,7 +954,7 @@ long GpuVendorOverride() {
             std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR=%s ignored (expected 0x0000..0xFFFF)\n", v);
             return -1L;
         }
-        std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostico; por defecto 0x106B)\n", id);
+        std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostic; default 0x106B)\n", id);
         return id;
     }();
     return vendor;
@@ -1016,6 +1038,16 @@ bool RegIsKeyHandle(HKEY hKey) {
     RegistryStore& store = GetStore();
     std::lock_guard<std::mutex> lock(store.mutex);
     return store.open_handles.count(hKey) != 0;
+}
+
+std::vector<uint64_t> RegListOpenKeyHandles() {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    std::vector<uint64_t> out;
+    out.reserve(store.open_handles.size());
+    for (const auto& kv : store.open_handles) out.push_back(reinterpret_cast<uint64_t>(kv.first));
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 LSTATUS RegGetKeyPath(HKEY hKey, std::string* path) {

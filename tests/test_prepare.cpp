@@ -84,9 +84,9 @@ static void TestDecide() {
 static void TestToolchain() {
     ToolchainProbe p;
     p.developer_dir = [](std::string*) { return false; };
-    p.exists = [](const std::string&) { return true; };
+    p.exists = [](const std::string&) { return false; };
     ToolchainInfo t = DetectToolchain(&p);
-    assert(!t.available && !t.why_not.empty());
+    assert(!t.available && !t.why_not.empty());  // nothing selected, no Command Line Tools
     p.developer_dir = [](std::string* d) { *d = "/Library/Developer/CommandLineTools"; return true; };
     p.exists = [](const std::string& path) { return path.find("clang++") == std::string::npos ? true : false; };
     assert(!DetectToolchain(&p).available);  // dir selected but no clang++
@@ -95,6 +95,35 @@ static void TestToolchain() {
     p.exists = [](const std::string&) { return true; };
     t = DetectToolchain(&p);
     assert(t.available && t.cxx == "/Library/Developer/CommandLineTools/usr/bin/clang++");
+    assert(t.sdkroot == "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+
+    // Full Xcode selected: clang++ lives in its default toolchain and needs SDKROOT (macky-core#107).
+    const std::string xcode = "/Applications/Xcode.app/Contents/Developer";
+    p.developer_dir = [xcode](std::string* d) { *d = xcode; return true; };
+    p.exists = [xcode](const std::string& path) {
+        return path == xcode + "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++" ||
+               path == xcode + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+    };
+    t = DetectToolchain(&p);
+    assert(t.available && t.developer_dir == xcode);
+    assert(t.cxx == xcode + "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++");
+    assert(t.sdkroot == xcode + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+
+    // Xcode selected but its toolchain is unusable, Command Line Tools installed: they are used.
+    p.exists = [](const std::string& path) { return path.rfind("/Library/Developer/CommandLineTools/", 0) == 0; };
+    t = DetectToolchain(&p);
+    assert(t.available && t.cxx == "/Library/Developer/CommandLineTools/usr/bin/clang++");
+
+    // Nothing selected but Command Line Tools installed: they are used too.
+    p.developer_dir = [](std::string*) { return false; };
+    t = DetectToolchain(&p);
+    assert(t.available && t.developer_dir == "/Library/Developer/CommandLineTools");
+
+    // Neither: the reason names the selected folder.
+    p.developer_dir = [xcode](std::string* d) { *d = xcode; return true; };
+    p.exists = [](const std::string&) { return false; };
+    t = DetectToolchain(&p);
+    assert(!t.available && t.why_not == "clang++ not found in " + xcode);
 }
 
 static void TestProgress() {
@@ -262,6 +291,27 @@ static void TestPreparer(const fs::path& tmp) {
         Preparer p(o);
         Plan plan = p.Evaluate();
         assert(plan.decision.reason == Reason::NoCoverage && plan.interpreter_only && !plan.tools_missing);
+    }
+    // 6b. whole_program needs no coverage: builds with the extra arguments only, and leaves no objects behind.
+    {
+        const fs::path h = tmp / "fake_static.sh";
+        Write(h, "#!/bin/sh\nst=0\n"
+                 "while [ $# -gt 0 ]; do case \"$1\" in --out) out=\"$2\"; shift;; --work-dir) work=\"$2\"; shift;; "
+                 "--coverage) exit 4;; --static) st=1;; esac; shift; done\n"
+                 "[ $st = 1 ] || exit 5\nmkdir -p \"$work\" && echo obj > \"$work/a.o\"\nprintf module > \"$out\"\n");
+        fs::permissions(h, fs::perms::owner_all);
+        Options o = MakeOptions(tmp, "p6b", h.string());
+        o.recomp_args = {"--static"};
+        o.whole_program = true;
+        Preparer p(o);
+        Plan plan = p.Evaluate();
+        assert(plan.decision.reason == Reason::NoModule && plan.must_wait && plan.build_possible);
+        assert(p.Start() && p.Finish());
+        assert(p.ModuleToLoad() == o.module_path && Read(o.module_path) == "module");
+        for (const auto& it : fs::directory_iterator(fs::path(o.state_dir) / "prepare"))
+            assert(it.path().filename().string().rfind("work", 0) != 0);
+        Plan next = Preparer(o).Evaluate();
+        assert(next.decision.reason == Reason::UpToDate && next.module_to_load == o.module_path);
     }
     // 7. No helper (outside a bundle): interpreter.
     {

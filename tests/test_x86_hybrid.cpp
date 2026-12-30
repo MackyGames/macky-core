@@ -1370,7 +1370,7 @@ void TestSehUnhandled() {
 
 /**
  * FindFirstFileA/FindNextFileA, CreateDirectoryA and CopyFileA through the x86 shims on a VFS
- * game root. FindFirstFile: case-insensitive "*.sc4" (a.SC4, b.sc4; not c.txt, not AppleDouble
+ * game root. FindFirstFile: case-insensitive "*.sc4" (._e.sc4, a.SC4, b.sc4; not c.txt, not AppleDouble
  * "._d.sc4"), NTFS name order (N001 before N002 though created after), FILE_ATTRIBUTE_ARCHIVE
  * (0x20) for files and DIRECTORY (0x10) for folders, and failure on a trailing backslash.
  * CreateDirectoryA / CopyFileA were always-TRUE stubs that created and copied nothing: The Sims 2
@@ -1385,6 +1385,8 @@ void TestFindAndCopyFiles() {
     for (const char* f : {"b.sc4", "a.SC4", "c.txt", "._d.sc4"}) {
         std::ofstream(root / "T" / f, std::ios::binary) << "terrain:" << f;
     }
+    std::ofstream(root / "T" / "._d.sc4", std::ios::binary) << std::string("\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ", 24);
+    std::ofstream(root / "T" / "._e.sc4", std::ios::binary) << "terrain, not AppleDouble"; // the name alone hides nothing
     macky::Win32Vfs::Instance().SetGameRoot(root.string());
     macky::Win32Vfs::Instance().ClearCache();
 
@@ -1425,9 +1427,10 @@ void TestFindAndCopyFiles() {
     assert(res.halted_cleanly);
     auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
     auto name4 = [&](uint32_t va) { char n[5] = {}; assert(exec.ReadGuestBytes(va, n, 4)); return std::string(n); };
-    assert(rd(0x00402000u) == 2u);
-    assert(rd(0x00402004u) == 0x20u && name4(0x00402008u) == "a.SC");
-    assert(rd(0x0040200Cu) == 0x20u && name4(0x00402010u) == "b.sc");
+    assert(rd(0x00402000u) == 3u);
+    assert(rd(0x00402004u) == 0x20u && name4(0x00402008u) == "._e.");
+    assert(rd(0x0040200Cu) == 0x20u && name4(0x00402010u) == "a.SC");
+    assert(rd(0x00402014u) == 0x20u && name4(0x00402018u) == "b.sc");
     assert(rd(0x00402040u) == 2u);
     assert(rd(0x00402044u) == 0x10u && name4(0x00402048u) == "N001");
     assert(rd(0x0040204Cu) == 0x10u && name4(0x00402050u) == "N002");
@@ -2063,6 +2066,50 @@ void TestVirtualAllocNoLeakAndLargeAddressAware() {
               << " x 16 MB); LAA " << n << " x 16 MB (" << upper << " above 0x81000000) OK.\n";
 }
 
+/**
+ * EA's re-release of The Sims 2 is based at 0xA0000000. Its memory still has to come from the first
+ * 2 GB, as on Windows: D3DX9 keeps handles as negated pointers, so a heap above 0x80000000 turns a
+ * handle into a "string" at a random address (SIGBUS when choosing a neighborhood).
+ */
+void TestHighImageAllocatesLow() {
+    const std::vector<uint8_t> code = {
+        0x6A, 0x40, 0x6A, 0x00, 0x68, 0x00, 0x00, 0x00, 0x7D, // push 64; push 0; push ProcessHeap
+        0xFF, 0x15, 0x60, 0x30, 0x00, 0xA0,                   // call [HeapAlloc]
+        0xA3, 0x00, 0x20, 0x00, 0xA0,                         // mov [0xA0002000], eax
+        0xC7, 0x00, 0x78, 0x56, 0x34, 0x12,                   // mov dword [eax], 0x12345678
+        0x6A, 0x04, 0x68, 0x00, 0x30, 0x00, 0x00,             // PAGE_READWRITE; MEM_COMMIT | MEM_RESERVE
+        0x68, 0x00, 0x00, 0x00, 0x01, 0x6A, 0x00,             // 16 MB; NULL
+        0xFF, 0x15, 0x64, 0x30, 0x00, 0xA0,                   // call [VirtualAlloc]
+        0xA3, 0x04, 0x20, 0x00, 0xA0,                         // mov [0xA0002004], eax
+        0xC7, 0x00, 0x21, 0x43, 0x65, 0x87,                   // mov dword [eax], 0x87654321
+        0x89, 0x25, 0x08, 0x20, 0x00, 0xA0,                   // mov [0xA0002008], esp
+        0x31, 0xC0, 0xC3,                                     // xor eax, eax; ret
+    };
+    for (const bool laa : {false, true}) {
+        auto bytes = BuildImportPe32(code, {"HeapAlloc", "VirtualAlloc"});
+        WriteU32(bytes, 0x98 + 28, 0xA0000000u);
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        exec.SetLargeAddressAware(laa);
+        assert(exec.LoadPe(pe, 0x70000000u));
+        const auto res = exec.RunFromEntry(100000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] high image: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        uint32_t heap = 0, block = 0, esp = 0, v = 0;
+        assert(exec.ReadGuestU32(0xA0002000u, heap) && exec.ReadGuestU32(0xA0002004u, block) && exec.ReadGuestU32(0xA0002008u, esp));
+        assert(heap >= 0x10000u && heap < 0x7D000000u && exec.ReadGuestU32(heap, v) && v == 0x12345678u);
+        assert(block >= 0x10000u && block < 0x7D000000u && exec.ReadGuestU32(block, v) && v == 0x87654321u);
+        assert(esp > 0xA0004000u && exec.IsGuestRangeMapped(esp, 4)); // the main stack stays next to the image
+        // The usual home of a DLL stays free; the heap has the room a low image gives it.
+        for (const uint32_t home : {0x10000000u, 0x38000000u, 0x3B400000u}) assert(!exec.IsGuestRangeMapped(home, 4));
+        uint32_t big = 0;
+        for (uint32_t i = 0; i < 50; ++i) { big = exec.HeapAllocBlock(0x01000000u, false); assert(big && big < 0x7D000000u); }
+        assert(!exec.IsGuestRangeMapped(0x80000000u, 4) && !exec.IsGuestRangeMapped(0xB0000000u, 4));
+    }
+    std::cout << "[test_x86_hybrid] Image at 0xA0000000: heap and VirtualAlloc below 2 GB OK.\n";
+}
+
 namespace {
 void Put16(std::vector<uint8_t>& v, uint32_t x) { v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF); }
 void Put32(std::vector<uint8_t>& v, uint32_t x) { Put16(v, x & 0xFFFF); Put16(v, x >> 16); }
@@ -2673,6 +2720,113 @@ void TestLiftedAbandonByReturn() {
     std::cout << "[test_x86_hybrid] LiftedAbandon by plain return through a lifted frame (and by host throw) OK.\n";
 }
 
+// SecuROM-style indirect jump (`jmp [slot]`) from the middle of a lifted function (esp != frame_esp)
+// into another lifted entry: InterpFromLifted dispatches directly to native with the same sentinel
+// (no nested RunLoop), handles nested direct jumps with distinct sentinels, and still falls back to
+// RunNested if the native target returns before reaching frame_esp's sentinel.
+namespace securom_direct {
+constexpr uint32_t kOuter = 0x00401040u;
+constexpr uint32_t kMid = 0x00401060u;
+constexpr uint32_t kInner = 0x00401080u;
+constexpr uint32_t kPartialOuter = 0x004010A0u;
+constexpr uint32_t kPartialTarget = 0x004010C0u;
+constexpr uint32_t kPartialAfter = 0x004010D0u;
+
+void Outer(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp;
+    // Push a saved value (esp != frame_esp), then hand off to kMid via s.interp.
+    s.esp -= 4u;
+    const uint32_t saved = 0x11223344u;
+    std::memcpy(s.guest_mem + s.esp, &saved, 4);
+    s.icount += 1;
+    s.interp(s, kMid, frame_esp);
+}
+
+void Mid(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp + 4u; // caller pushed 1 word above original frame_esp
+    // Push another word and chain directly into kInner (tests nested_depth_ sentinel separation).
+    s.esp -= 4u;
+    const uint32_t saved2 = 0x55667788u;
+    std::memcpy(s.guest_mem + s.esp, &saved2, 4);
+    s.icount += 1;
+    s.interp(s, kInner, frame_esp);
+}
+
+void Inner(macky_lifted::X86State& s) {
+    // Verify the two pushed values are intact, pop both, set eax, and RET through frame_esp's sentinel.
+    uint32_t v2 = 0, v1 = 0;
+    std::memcpy(&v2, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+    std::memcpy(&v1, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+    s.eax = (v1 == 0x11223344u && v2 == 0x55667788u) ? 0x1337CAFEu : 0xBAD00001u;
+    s.icount += 3;
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+void PartialOuter(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp;
+    // Push a local return address pointing to interpreted tail kPartialAfter, then jump to kPartialTarget.
+    s.esp -= 4u;
+    std::memcpy(s.guest_mem + s.esp, &kPartialAfter, 4);
+    s.icount += 1;
+    s.interp(s, kPartialTarget, frame_esp);
+}
+
+void PartialTarget(macky_lifted::X86State& s) {
+    // Returns to kPartialAfter (not frame_esp's sentinel): InterpFromLifted must continue in RunNested.
+    s.eax = 0x40u;
+    s.icount += 2;
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+bool Call(macky_lifted::X86State* s, uint32_t va) {
+    if (va == kOuter) { Outer(*s); return true; }
+    if (va == kMid) { Mid(*s); return true; }
+    if (va == kInner) { Inner(*s); return true; }
+    if (va == kPartialOuter) { PartialOuter(*s); return true; }
+    if (va == kPartialTarget) { PartialTarget(*s); return true; }
+    return false;
+}
+} // namespace securom_direct
+
+void TestInterpFromLiftedDirectNativeJump() {
+    std::vector<uint8_t> code(0xE0, 0xCC);
+    // Entry 0x401000: call kOuter (0x401040); mov [0x402000], eax; call kPartialOuter (0x4010A0); ret
+    const uint8_t main_code[] = {
+        0xE8, 0x3B, 0x00, 0x00, 0x00,       // call 0x401040
+        0xA3, 0x00, 0x20, 0x40, 0x00,       // mov [0x402000], eax
+        0xE8, 0x91, 0x00, 0x00, 0x00,       // call 0x4010A0
+        0xC3};                              // ret
+    // Interpreted tail at 0x4010D0: add eax, 2; ret (pops frame_esp's sentinel)
+    const uint8_t tail_code[] = {0x83, 0xC0, 0x02, 0xC3};
+    std::memcpy(code.data(), main_code, sizeof(main_code));
+    std::memcpy(code.data() + 0xD0, tail_code, sizeof(tail_code));
+    auto bytes = BuildImportPe32(code, {"GetTickCount"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    exec.RegisterLiftedFunctions(
+        &securom_direct::Call,
+        {securom_direct::kOuter, securom_direct::kMid, securom_direct::kInner,
+         securom_direct::kPartialOuter, securom_direct::kPartialTarget});
+    auto res = exec.RunFromEntry(10000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] securom direct jump: " << res.error << "\n";
+    assert(res.halted_cleanly && res.error.empty());
+    uint32_t out1 = 0;
+    assert(exec.ReadGuestU32(0x00402000u, out1));
+    assert(out1 == 0x1337CAFEu);
+    assert(res.exit_eax == 0x42u);
+    const auto& st = exec.GetLiftedStats();
+    // All 5 lifted functions ran natively (kMid, kInner, kPartialTarget via direct dispatch in InterpFromLifted).
+    assert(st.native_calls == 5);
+    assert(st.interp_handoffs == 3);
+    std::cout << "[test_x86_hybrid] InterpFromLifted direct native jump (esp != frame_esp + nested + partial tail) OK.\n";
+}
+
 /**
  * ReadFile on a FILE_FLAG_OVERLAPPED handle leaves OVERLAPPED.hEvent signaled (success and EOF), so
  * WaitForSingleObject(hEvent, INFINITE) does not block; GetOverlappedResult reports the bytes, or
@@ -2836,6 +2990,7 @@ int main() {
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
     TestLiftedAbandonByReturn();
+    TestInterpFromLiftedDirectNativeJump();
     TestSehContinueExecution();
     TestSehUnhandled();
     TestFindAndCopyFiles();
@@ -2848,6 +3003,7 @@ int main() {
     TestUnlimitedSteps();
     TestVirtualAllocWholeWindowAndRelease();
     TestVirtualAllocNoLeakAndLargeAddressAware();
+    TestHighImageAllocatesLow();
     TestLoadLibraryByName();
     TestChangeNotificationBlocksUntilStop();
     TestX87EnvironmentAndSave();

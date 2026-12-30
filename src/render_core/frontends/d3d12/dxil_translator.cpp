@@ -1,6 +1,8 @@
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/shader_prep.hpp"
 
+#include <dlfcn.h>
+
 #include <atomic>
 #include <cstdio>
 
@@ -64,7 +66,7 @@ public:
         t.error = "DXIL -> Metal translator not available in this build (Metal Shader Converter not linked)";
         t.reason = "translator unavailable";
         if (logged_.fetch_add(1) < 8) {
-            std::fprintf(stderr, "[dxil] pendiente: %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage),
+            std::fprintf(stderr, "[dxil] pending: %s shader (%zu bytes) not translated: %s\n", ShaderStageName(stage),
                          size, t.error.c_str());
         }
         return t;
@@ -81,7 +83,10 @@ std::unique_ptr<DxilTranslator> CreateUnavailableDxilTranslator() {
 }
 
 #if MACKY_HAS_METAL_IRCONVERTER
-bool MetalShaderConverterLinked() { return true; }
+bool MetalShaderConverterLinked() {
+    static const bool there = ::dlsym(RTLD_DEFAULT, "IRCompilerCreate") != nullptr;  // linked weak: this Mac may not have it
+    return there;
+}
 // CreateMetalShaderConverterTranslator lives in dxil_translator_msc.cpp.
 #else
 bool MetalShaderConverterLinked() { return false; }

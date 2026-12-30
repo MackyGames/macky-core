@@ -1,137 +1,137 @@
-# Estudio DXMT / airconv y diseño de `render_core/gpu/` sobre Metal 4
+# DXMT / airconv study and design of `render_core/gpu/` on Metal 4
 
-Informe técnico para el ítem del Kanban *"Estudio `DXMT`/`airconv` + diseño de `render_core/gpu/` en Metal 4"*. Parte de [directx-arquitectura.md](directx-arquitectura.md), [render_core.hpp](../include/macky/render_core.hpp), [shader_ir.hpp](../include/macky/shader_ir.hpp) y del estado real de [metal_backend.mm](../src/render_core/metal_backend.mm) (2 387 líneas, Objective-C++ con ARC).
+Technical report for the board item *"Study `DXMT`/`airconv` + design of `render_core/gpu/` on Metal 4"*. It starts from [directx-arquitectura.md](directx-arquitectura.md), [render_core.hpp](../include/macky/render_core.hpp), [shader_ir.hpp](../include/macky/shader_ir.hpp) and the real state of [metal_backend.mm](../src/render_core/metal_backend.mm) (2,387 lines, Objective-C++ with ARC).
 
-**Fuentes y nivel de certeza**
+**Sources and level of certainty**
 
-| Dato | Fuente | Certeza |
+| Data | Source | Certainty |
 |---|---|---|
-| Licencia, requisitos, opciones de `dxmt.conf`, MetalFX en DXMT | README, wiki y `dxmt.conf` de `3Shain/dxmt`, leídos el 2026-11-30 | Verificado |
-| Nombres y disponibilidad de API de Metal 4 y MetalFX | Headers de `MacOSX.sdk` (Xcode instalado): `MTL4*.h`, `MTLResidencySet.h`, `MTLSampler.h`, `MTL4FXSpatialScaler.h` | Verificado |
-| Funcionamiento interno de DXMT (airconv, argument buffers, GS/teselación por mesh shaders, hilo de encoding) | Lectura previa del código fuente. La documentación pública **no lo describe** | **A verificar** contra el commit actual antes de copiar un diseño |
+| License, requirements, `dxmt.conf` options, MetalFX in DXMT | README, wiki and `dxmt.conf` of `3Shain/dxmt`, read on 2026-11-30 | Verified |
+| Names and availability of Metal 4 and MetalFX APIs | `MacOSX.sdk` headers (installed Xcode): `MTL4*.h`, `MTLResidencySet.h`, `MTLSampler.h`, `MTL4FXSpatialScaler.h` | Verified |
+| DXMT internals (airconv, argument buffers, GS/tessellation via mesh shaders, encoding thread) | Earlier reading of the source code. The public documentation **does not describe it** | **To verify** against the current commit before copying a design |
 
 ---
 
-## 0. Resumen ejecutivo
+## 0. Executive summary
 
-1. **DXMT confirma la arquitectura que ya elegimos:** D3D11 directo a Metal, sin Vulkan, con estado en caché y un hilo que codifica Metal aparte del hilo del juego. Lo que vale copiar son **ideas**, no código: DXMT es LGPL-2.1 y está atado a Wine.
-2. **Shaders: nos quedamos con `DXBC/SM1-3 → macky::ir → MSL`.** airconv (DXBC → AIR con LLVM 15) existe para bajar la latencia de compilar *en partida*. Nosotros compilamos todo al instalar, así que esa ventaja desaparece y quedan sus costos: AIR no está documentado, depende de una versión exacta de LLVM y puede romperse con cada macOS. El único camino a AIR que adoptamos es el oficial: **DXIL → Metal Shader Converter** para DX12.
-3. **`gpu/` se escribe sobre Metal 4** con cinco piezas que cambian el backend de hoy: `MTL4CommandAllocator` por frame en vuelo, `MTL4ArgumentTable` en vez de `set*Buffer`/`set*Bytes`, un `MTLResidencySet` único, un `MTLSharedEvent` como línea de tiempo, y `MTL4Compiler` con pipelines **no especializadas** (blend y máscara de escritura se especializan después, sin recompilar el shader).
-4. **La migración se hace detrás de `MetalBackend`**, sin cambiar su API pública. `sims2-mac` solo llega al backend por `x86_d3d9_bridge.cpp`, así que mientras `render_core.hpp` siga compilando igual, el juego no se entera. Son 9 pasos y cada uno se cierra con 12/12 en `ctest`, `MTL_DEBUG_LAYER=1` y una prueba en `.app`.
-5. **MetalFX Spatial no es una adaptación de Retina: es un mod.** Cambia la imagen del original (inventa detalle y deja halos en texto y pixel art). La adaptación que sí está permitida es el escalado que ya tenemos (Nearest / Integer / Bilinear). MetalFX queda como mod opcional para juegos 3D, apagado por defecto, y solo cuando el port fiel esté terminado ([§3.3](#33-metalfx-spatial-upscaling-mod-no-adaptación)).
+1. **DXMT confirms the architecture we already chose:** D3D11 directly to Metal, without Vulkan, with cached state and a thread that encodes Metal apart from the game thread. What is worth copying is **ideas**, not code: DXMT is LGPL-2.1 and tied to Wine.
+2. **Shaders: we stay with `DXBC/SM1-3 → macky::ir → MSL`.** airconv (DXBC → AIR with LLVM 15) exists to lower the latency of compiling *in game*. We compile everything at install time, so that advantage disappears and its costs remain: AIR is undocumented, depends on an exact LLVM version and can break with every macOS. The only path to AIR we adopt is the official one: **DXIL → Metal Shader Converter** for DX12.
+3. **`gpu/` is written on Metal 4** with five pieces that change today's backend: one `MTL4CommandAllocator` per frame in flight, `MTL4ArgumentTable` instead of `set*Buffer`/`set*Bytes`, a single `MTLResidencySet`, an `MTLSharedEvent` as the timeline, and `MTL4Compiler` with **unspecialized** pipelines (blend and write mask are specialized later, without recompiling the shader).
+4. **The migration is done behind `MetalBackend`**, without changing its public API. `sims2-mac` only reaches the backend through `x86_d3d9_bridge.cpp`, so as long as `render_core.hpp` keeps compiling the same, the game does not notice. There are 9 steps and each one closes with 12/12 in `ctest`, `MTL_DEBUG_LAYER=1` and a test in the `.app`.
+5. **MetalFX Spatial is not a Retina adaptation: it is a mod.** It changes the original's image (it invents detail and leaves halos on text and pixel art). The adaptation that is allowed is the scaling we already have (Nearest / Integer / Bilinear). MetalFX stays as an optional mod for 3D games, off by default, and only once the faithful port is finished ([§3.3](#33-metalfx-spatial-upscaling-a-mod-not-an-adaptation)).
 
 ---
 
-## 1. Qué aprender de DXMT y airconv
+## 1. What to learn from DXMT and airconv
 
-### 1.1 Cómo traduce D3D10/11 directo a Metal
+### 1.1 How it translates D3D10/11 directly to Metal
 
-| Aspecto | DXMT | Lección para `macky-core` |
+| Aspect | DXMT | Lesson for `macky-core` |
 |---|---|---|
-| **Capas** | `d3d11.dll` / `dxgi.dll` (PE, compilados con mingw) → `winemetal.dll` → *unix call* de Wine → `winemetal.so` (Mach-O x86_64) → Metal. `d3d10core` es una fachada sobre `d3d11`. | Igual que nuestro plan para DX10. Nos ahorramos el salto PE↔Unix: el shim `x86_*` ya corre nativo en ARM64. |
-| **Grabar y reproducir** *(a verificar)* | El hilo del juego graba los comandos D3D11 en *chunks* propios. Un hilo aparte los convierte en encoders Metal al hacer `Flush`/`Present`. | Es la regla 2 de [PLAN.md](../PLAN.md). Confirma que `cmd_stream` tiene que existir antes de D3D11, no después. |
-| **Fusión de pasadas** *(a verificar)* | Junta *render passes* consecutivos con los mismos attachments y convierte un `ClearRenderTargetView` al inicio de la pasada en `loadAction = Clear`. | **Adoptar ya en D3D9.** Hoy `ClearRenderTarget` dibuja un cuadrado con `clear_pipelines`. En las GPU de Apple (TBDR: el render se resuelve por *tiles* en memoria del chip), un clear de pantalla completa como `loadAction` sale casi gratis; un cuadrado dibujado no. |
-| **`Map(DISCARD)`** | Renombra el buffer usando un *staging* en anillo. | Ya lo tenemos (`BufferUpdate::Discard` + `GpuRingBuffer`). |
-| **Perillas de fidelidad** (`dxmt.conf`) | `d3d11.defuseFma` (evita que el compilador funda `mul+add` en `fma`), `d3d11.sampleNaNToZero`, `d3d11.maxTessFactor`, `dxgi.customVendorId`/`DeviceId`. | **Las dos primeras son bugs de fidelidad que también nos van a salir.** `fma` cambia el último bit de las posiciones: aparecen *z-fighting* (parpadeo entre superficies casi coplanares) y grietas entre mallas que en D3D quedaban selladas. Hoy compilamos MSL con `MTLCompileOptions` por defecto, que permite matemática rápida. Ver acción A3. |
-| **Caché de shaders** | `DXMT_SHADER_CACHE`, `DXMT_SHADER_CACHE_PATH`. Compila en partida y guarda el resultado. | Nosotros compilamos al instalar (`ShaderAotPreparer`). Lo único que copiamos es la variable para apagar la caché en mediciones; ya existe como `MACKY_NO_SHADER_CACHE`. |
+| **Layers** | `d3d11.dll` / `dxgi.dll` (PE, built with mingw) → `winemetal.dll` → Wine *unix call* → `winemetal.so` (Mach-O x86_64) → Metal. `d3d10core` is a facade over `d3d11`. | Same as our plan for DX10. We save the PE↔Unix hop: the `x86_*` shim already runs natively on ARM64. |
+| **Record and replay** *(to verify)* | The game thread records D3D11 commands into its own *chunks*. A separate thread turns them into Metal encoders on `Flush`/`Present`. | It is rule 2 of [PLAN.md](../PLAN.md). It confirms that `cmd_stream` has to exist before D3D11, not after. |
+| **Pass merging** *(to verify)* | It joins consecutive *render passes* with the same attachments and turns a `ClearRenderTargetView` at the start of the pass into `loadAction = Clear`. | **Adopt now in D3D9.** Today `ClearRenderTarget` draws a quad with `clear_pipelines`. On Apple GPUs (TBDR: rendering is resolved by *tiles* in on-chip memory), a full-screen clear as a `loadAction` comes almost for free; a drawn quad does not. |
+| **`Map(DISCARD)`** | Renames the buffer using a ring *staging* buffer. | We already have it (`BufferUpdate::Discard` + `GpuRingBuffer`). |
+| **Fidelity knobs** (`dxmt.conf`) | `d3d11.defuseFma` (prevents the compiler from fusing `mul+add` into `fma`), `d3d11.sampleNaNToZero`, `d3d11.maxTessFactor`, `dxgi.customVendorId`/`DeviceId`. | **The first two are fidelity bugs we are going to hit too.** `fma` changes the last bit of positions: *z-fighting* shows up (flicker between nearly coplanar surfaces) and cracks between meshes that were sealed in D3D. Today we compile MSL with default `MTLCompileOptions`, which allows fast math. See action A3. |
+| **Shader cache** | `DXMT_SHADER_CACHE`, `DXMT_SHADER_CACHE_PATH`. Compiles in game and stores the result. | We compile at install time (`ShaderAotPreparer`). The only thing we copy is the variable to turn the cache off for measurements; it already exists as `MACKY_NO_SHADER_CACHE`. |
 
-### 1.2 Argument Buffers y bindless
+### 1.2 Argument Buffers and bindless
 
-*(Mecánica interna a verificar en el código de DXMT.)* DXMT no llama `setBuffer`/`setTexture` por slot. Por cada etapa arma un *argument buffer*: un bloque de memoria GPU donde escribe directamente las direcciones (`gpuAddress`) de los constant buffers y los identificadores (`gpuResourceID`) de texturas y samplers. Después declara los recursos usados (`useResource`) para que Metal los mantenga en memoria. Las ventajas: una sola llamada de enlace por draw y nada de validación de Metal por slot.
+*(Internal mechanics to verify in DXMT's code.)* DXMT does not call `setBuffer`/`setTexture` per slot. For each stage it builds an *argument buffer*: a block of GPU memory where it writes the addresses (`gpuAddress`) of the constant buffers and the identifiers (`gpuResourceID`) of textures and samplers directly. Then it declares the resources used (`useResource`) so Metal keeps them in memory. The advantages: a single binding call per draw and no Metal validation per slot.
 
-**En Metal 4 esto ya no se emula: es la API.** `MTL4ArgumentTable` (verificado en `MTL4ArgumentTable.h`) recibe exactamente esas tres cosas:
+**In Metal 4 this is no longer emulated: it is the API.** `MTL4ArgumentTable` (verified in `MTL4ArgumentTable.h`) takes exactly those three things:
 
 ```objc
 [table setAddress:buf.gpuAddress + off atIndex:i];                      // CB / VB / ring
-[table setAddress:vb.gpuAddress attributeStride:stride atIndex:i];      // vertex buffer con stride
+[table setAddress:vb.gpuAddress attributeStride:stride atIndex:i];      // vertex buffer with stride
 [table setTexture:tex.gpuResourceID atIndex:i];
 [table setSamplerState:smp.gpuResourceID atIndex:i];
 ```
 
-La residencia pasa de `useResource` por encoder a un `MTLResidencySet` que se agrega una vez a la cola (`addResidencySet:`).
+Residency goes from `useResource` per encoder to an `MTLResidencySet` that is added once to the queue (`addResidencySet:`).
 
-**Consecuencias para nosotros:**
+**Consequences for us:**
 
-- **D3D9/DDraw:** no hace falta *bindless* real. Una `MTL4ArgumentTable` por etapa, con los slots fijos que ya usa el emisor MSL (`kMslVsConstBuffer`, `kMslPsConstBuffer`, samplers 0-15), alcanza. Ganamos lo mismo que DXMT sin tocar el MSL generado.
-- **`setVertexBytes`/`setFragmentBytes` no existen en Metal 4.** Hoy los usamos para `MslShaderMisc` y para los uniforms de función fija (`metal_backend.mm:1667, 2107, 2116, 2131, 2159`). Todo eso pasa al ring y se enlaza por dirección. Es un cambio mecánico, pero obligatorio.
-- **DX12:** heap plano de descriptores = un `MTLBuffer` de `IRDescriptorTableEntry` (formato de Metal Shader Converter), enlazado como argument buffer de nivel superior. Mapeo casi 1:1, como ya dice [directx-arquitectura.md](directx-arquitectura.md).
-- **DX11:** argument buffer por etapa reconstruido solo cuando cambia un slot (bits sucios), con el mismo patrón de DXMT.
+- **D3D9/DDraw:** real *bindless* is not needed. One `MTL4ArgumentTable` per stage, with the fixed slots the MSL emitter already uses (`kMslVsConstBuffer`, `kMslPsConstBuffer`, samplers 0-15), is enough. We gain the same as DXMT without touching the generated MSL.
+- **`setVertexBytes`/`setFragmentBytes` do not exist in Metal 4.** Today we use them for `MslShaderMisc` and for the fixed-function uniforms (`metal_backend.mm:1667, 2107, 2116, 2131, 2159`). All of that moves to the ring and is bound by address. It is a mechanical change, but mandatory.
+- **DX12:** flat descriptor heap = an `MTLBuffer` of `IRDescriptorTableEntry` (Metal Shader Converter format), bound as the top-level argument buffer. Almost 1:1 mapping, as [directx-arquitectura.md](directx-arquitectura.md) already says.
+- **DX11:** per-stage argument buffer rebuilt only when a slot changes (dirty bits), with the same pattern as DXMT.
 
-### 1.3 Teselación, geometry shaders y stream output en Metal
+### 1.3 Tessellation, geometry shaders and stream output in Metal
 
-Metal no tiene geometry shaders. Su teselación nativa es distinta a la de D3D11: los factores salen de un *compute kernel*, el *domain shader* se vuelve una *post-tessellation vertex function*, no hay `isoline` y el factor máximo es 64.
+Metal has no geometry shaders. Its native tessellation differs from D3D11's: the factors come from a *compute kernel*, the *domain shader* becomes a *post-tessellation vertex function*, there is no `isoline` and the maximum factor is 64.
 
-| Etapa D3D11 | Opción A: emulación con compute | Opción B: mesh shaders *(lo que entendemos que hace DXMT; a verificar)* | Nuestra elección |
+| D3D11 stage | Option A: emulation with compute | Option B: mesh shaders *(what we understand DXMT does; to verify)* | Our choice |
 |---|---|---|---|
-| **Geometry shader** | Un compute escribe vértices a un buffer y después se dibuja. Dos pasadas, memoria intermedia y orden de primitivas a mano. | **Object shader** = VS por primitiva. **Mesh shader** = GS, que emite hasta N vértices/primitivas a la etapa de rasterizado. Una sola pasada. | **B.** Todo Apple Silicon (M1 en adelante, Apple7+) soporta mesh shaders (`MTL4MeshRenderPipeline.h`), y solo apuntamos a Apple Silicon. |
-| **Hull + Domain** | Teselación nativa: kernel de factores + post-tessellation VF. No cubre `isoline` ni todos los modos de partición de D3D. | Object shader = VS + HS (factores). Mesh shader = teselador fijo en software + DS. Cubre todos los modos a cambio de más ALU. | **Nativa primero** cuando el juego use tri/quad con partición soportada; **B** para lo demás. `maxTessFactor` = 64 como en DXMT. |
-| **Stream output** | Vertex function sin rasterizado que escribe a un `device` buffer. | Igual. | Igual. |
+| **Geometry shader** | A compute kernel writes vertices to a buffer and then it is drawn. Two passes, intermediate memory and primitive order by hand. | **Object shader** = per-primitive VS. **Mesh shader** = GS, which emits up to N vertices/primitives to the rasterization stage. A single pass. | **B.** All Apple Silicon (M1 onward, Apple7+) supports mesh shaders (`MTL4MeshRenderPipeline.h`), and we only target Apple Silicon. |
+| **Hull + Domain** | Native tessellation: factor kernel + post-tessellation VF. Does not cover `isoline` or all of D3D's partitioning modes. | Object shader = VS + HS (factors). Mesh shader = fixed tessellator in software + DS. Covers all modes at the cost of more ALU. | **Native first** when the game uses tri/quad with supported partitioning; **B** for the rest. `maxTessFactor` = 64 as in DXMT. |
+| **Stream output** | Vertex function without rasterization that writes to a `device` buffer. | Same. | Same. |
 
-**Hoy no aplica a nada:** ningún juego actual (D3D9) usa GS ni teselación. Lo que sí hay que hacer ya es **reservar en `macky::ir` las etapas `Geometry`, `Hull` y `Domain`** (ver [§1.5](#15-lo-que-le-falta-a-macky-ir-para-dxbc)), para que el hash del manifiesto no cambie de formato cuando lleguen.
+**Today it applies to nothing:** no current game (D3D9) uses GS or tessellation. What does have to be done now is **reserve the `Geometry`, `Hull` and `Domain` stages in `macky::ir`** (see [§1.5](#15-what-mackyir-is-missing-for-dxbc)), so that the manifest hash does not change format when they arrive.
 
 ### 1.4 DXBC → AIR (airconv) vs DXBC → `macky::ir` → MSL
 
-airconv construye directamente un módulo LLVM con intrínsecos y metadatos AIR, lo empaqueta como `metallib` en memoria y se lo pasa a Metal (`newLibraryWithData`). Así se salta el frontend de MSL (parseo y optimización de Clang). El requisito de compilación de DXMT, *"LLVM 15 (exact major version)"*, es consistente con esto.
+airconv directly builds an LLVM module with AIR intrinsics and metadata, packages it as an in-memory `metallib` and hands it to Metal (`newLibraryWithData`). That way it skips the MSL frontend (Clang parsing and optimization). DXMT's build requirement, *"LLVM 15 (exact major version)"*, is consistent with this.
 
-| Criterio | airconv (DXBC → AIR) | Nuestro camino (→ IR → MSL) |
+| Criterion | airconv (DXBC → AIR) | Our path (→ IR → MSL) |
 |---|---|---|
-| Tiempo de compilación | **Gana**: se salta el frontend de MSL (no medimos cuánto; habría que medirlo antes de usarlo como argumento). | Más lento, pero **ocurre al instalar**, nunca en partida. |
-| Estabilidad entre versiones de macOS | AIR es formato interno de Apple, sin documentación. Un cambio de versión de AIR rompe el traductor. | MSL es API pública y estable. |
-| Dependencias | LLVM con versión exacta (decenas de MB enlazados y compilación del proyecto mucho más lenta). | Ninguna: `MTL4Compiler` ya viene en el sistema. |
-| Depuración | Bitcode: hay que desensamblar con `llvm-dis`. | MSL legible; se abre en la captura de frames de Xcode. |
-| Control fino (`precise`, `invariant`, NaN) | Total, a nivel de instrucción. | Suficiente: `[[invariant]]`, `precise::`, `MTLMathModeSafe`. |
-| Licencia | airconv es parte de DXMT (LGPL-2.1). Copiar código obliga a cumplirla. | Código propio. |
+| Compile time | **Wins**: it skips the MSL frontend (we did not measure by how much; it would have to be measured before using it as an argument). | Slower, but **it happens at install time**, never in game. |
+| Stability across macOS versions | AIR is an internal Apple format, undocumented. A change of AIR version breaks the translator. | MSL is a public, stable API. |
+| Dependencies | LLVM at an exact version (tens of MB linked and a much slower project build). | None: `MTL4Compiler` already ships with the system. |
+| Debugging | Bitcode: it has to be disassembled with `llvm-dis`. | Readable MSL; it opens in Xcode's frame capture. |
+| Fine control (`precise`, `invariant`, NaN) | Total, at instruction level. | Enough: `[[invariant]]`, `precise::`, `MTLMathModeSafe`. |
+| License | airconv is part of DXMT (LGPL-2.1). Copying code requires complying with it. | Our own code. |
 
-**Recomendación: MSL para SM1-3 y DXBC. AIR solo vía Metal Shader Converter para DXIL (DX12).** Revisaría esta decisión con un único criterio medible: si "Preparando shaders" pasa de ~60 s en el juego DX11 más pesado en un M1 base, se prueba **MSC sobre DXBC convertido** antes que escribir un airconv propio.
+**Recommendation: MSL for SM1-3 and DXBC. AIR only via Metal Shader Converter for DXIL (DX12).** I would revisit this decision with a single measurable criterion: if "Preparing shaders" (*Preparando shaders*) goes over ~60 s for the heaviest DX11 game on a base M1, try **MSC on converted DXBC** before writing our own airconv.
 
-### 1.5 Lo que le falta a `macky::ir` para DXBC
+### 1.5 What `macky::ir` is missing for DXBC
 
-`shader_ir.hpp` está pensado para SM1-3. Para que el mismo IR sirva para SM4/SM5 sin romper el hash más adelante, faltan:
+`shader_ir.hpp` is designed for SM1-3. For the same IR to serve SM4/SM5 without breaking the hash later, it is missing:
 
-1. **Versión del IR dentro del hash** (`kIrVersion` como primer campo de `HashIrProgram`), para que un cambio de formato invalide el manifiesto en vez de chocar en silencio.
-2. **Etapas:** `Geometry`, `Hull`, `Domain` en `ir::ShaderStage`.
-3. **Archivos de registro de SM4+:** `ConstBuffer` (cb#[n], con slot y offset), `Texture` (t#, separado de `Sampler`), `Uav` (u#), `ThreadGroupShared` (g#), `IndexableTemp` (x#).
-4. **Tipos en las operaciones:** SM4 es entero/float sin tipo en los registros. Hacen falta `IAdd`, `UDiv`, `And`, `Or`, `Xor`, `Shl`, `Ushr`, `Itof`, `Ftoi`, `Bfi`, `Ubfe`, `Countbits`, comparaciones `IEq`/`ULt`, etc. Bastan un campo `IrType` por instrucción y un grupo de opcodes enteros.
-5. **Recursos:** `Load`, `Sample*` con offset, `Gather`, `ResInfo`, `LdStructured`, `StoreRaw`, atómicos y `Sync`.
-6. **Interpolación y valores de sistema:** `IrInterp` (`linear`, `centroid`, `sample`, `nointerpolation`) y `SV_*` en `IrSemantic` (`ClipDistance`, `CullDistance`, `RenderTargetArrayIndex`, `SampleIndex`, `Coverage`, `PrimitiveId`).
-7. **`precise` por instrucción** (DXBC lo marca), para emitir `precise::`/`fma` explícita y no depender del modo de matemática global.
+1. **IR version inside the hash** (`kIrVersion` as the first field of `HashIrProgram`), so a format change invalidates the manifest instead of colliding silently.
+2. **Stages:** `Geometry`, `Hull`, `Domain` in `ir::ShaderStage`.
+3. **SM4+ register files:** `ConstBuffer` (cb#[n], with slot and offset), `Texture` (t#, separate from `Sampler`), `Uav` (u#), `ThreadGroupShared` (g#), `IndexableTemp` (x#).
+4. **Types in operations:** SM4 is untyped integer/float in registers. It needs `IAdd`, `UDiv`, `And`, `Or`, `Xor`, `Shl`, `Ushr`, `Itof`, `Ftoi`, `Bfi`, `Ubfe`, `Countbits`, `IEq`/`ULt` comparisons, etc. An `IrType` field per instruction and a group of integer opcodes are enough.
+5. **Resources:** `Load`, `Sample*` with offset, `Gather`, `ResInfo`, `LdStructured`, `StoreRaw`, atomics and `Sync`.
+6. **Interpolation and system values:** `IrInterp` (`linear`, `centroid`, `sample`, `nointerpolation`) and `SV_*` in `IrSemantic` (`ClipDistance`, `CullDistance`, `RenderTargetArrayIndex`, `SampleIndex`, `Coverage`, `PrimitiveId`).
+7. **`precise` per instruction** (DXBC marks it), to emit `precise::`/explicit `fma` and not depend on the global math mode.
 
 ---
 
-## 2. Diseño de `render_core/gpu/` sobre Metal 4
+## 2. Design of `render_core/gpu/` on Metal 4
 
-### 2.1 Decisiones de base
+### 2.1 Base decisions
 
-- **Header C++17 puro, implementación Objective-C++ (`.mm`) con ARC.** El backend actual ya es ObjC++. La API de Metal 4 sale primero en Objective-C y ARC (conteo automático de referencias) nos libra de retener y liberar a mano, que es la fuente típica de fugas con `metal-cpp`. Los tipos de Metal quedan detrás de *pimpl* (una clase pública que solo guarda un puntero a su implementación privada), como ya hace `MetalBackend` (C++ Core Guidelines I.27, `kb: cpp/core-guidelines#interfaces`). **Desviación a decidir:** [PLAN.md](../PLAN.md) y `AGENTS.md` dicen "Metal vía `metal-cpp`". Recomiendo corregir esa línea para que diga "headers C++ puros; implementación ObjC++/ARC". No la toco en este cambio.
-- **Ningún enum de Direct3D en `gpu/`.** Los `D3DBLEND`, `D3DCMPFUNC`, `D3DTADDRESS`, etc. se traducen en `frontends/d3d9/d3d9_to_gpu.cpp`, que es C++ puro y se puede probar sin GPU. La función fija, el alpha test y la niebla tampoco son conceptos de GPU: son **especializaciones de shader** que decide el frontend.
-- **Objetos por puntero opaco, sin `unordered_map` por draw.** Hoy `Draw` busca cada handle `uint64_t` en un `unordered_map` (buffers, texturas, targets). `gpu/` entrega punteros estables con los datos calientes en campos públicos (`gpu_address`, `resource_id`, `cpu`). El frontend D3D9 guarda el puntero en su objeto COM: cero búsquedas por draw.
-- **Línea de tiempo única:** un `MTLSharedEvent` con un valor de 64 bits que sube en cada `Submit`. Reemplaza al `completed` atómico y a los `addCompletedHandler` (que `MTL4CommandBuffer` no tiene). Todo lo que hoy se libera "cuando termine el command buffer" (bloques del ring, recursos destruidos, allocators) se libera "cuando el evento llegue a N".
-- **Liberación diferida:** `Destroy*` encola el objeto con el valor actual de la línea de tiempo y lo suelta cuando la GPU lo pasa. D3D9 libera texturas que todavía están en vuelo.
+- **Pure C++17 header, Objective-C++ (`.mm`) implementation with ARC.** The current backend is already ObjC++. The Metal 4 API comes out first in Objective-C, and ARC (automatic reference counting) frees us from retaining and releasing by hand, which is the typical source of leaks with `metal-cpp`. Metal types stay behind *pimpl* (a public class that only holds a pointer to its private implementation), as `MetalBackend` already does (C++ Core Guidelines I.27, `kb: cpp/core-guidelines#interfaces`). **Deviation to decide:** [PLAN.md](../PLAN.md) and `AGENTS.md` say "Metal via `metal-cpp`". I recommend correcting that line to say "pure C++ headers; ObjC++/ARC implementation". I do not touch it in this change.
+- **No Direct3D enum in `gpu/`.** `D3DBLEND`, `D3DCMPFUNC`, `D3DTADDRESS`, etc. are translated in `frontends/d3d9/d3d9_to_gpu.cpp`, which is pure C++ and can be tested without a GPU. Fixed function, alpha test and fog are not GPU concepts either: they are **shader specializations** that the frontend decides.
+- **Objects by opaque pointer, no `unordered_map` per draw.** Today `Draw` looks up each `uint64_t` handle in an `unordered_map` (buffers, textures, targets). `gpu/` hands out stable pointers with the hot data in public fields (`gpu_address`, `resource_id`, `cpu`). The D3D9 frontend stores the pointer in its COM object: zero lookups per draw.
+- **Single timeline:** an `MTLSharedEvent` with a 64-bit value that goes up on each `Submit`. It replaces the atomic `completed` and the `addCompletedHandler`s (which `MTL4CommandBuffer` does not have). Everything that today is released "when the command buffer finishes" (ring blocks, destroyed resources, allocators) is released "when the event reaches N".
+- **Deferred release:** `Destroy*` enqueues the object with the current timeline value and drops it when the GPU passes it. D3D9 releases textures that are still in flight.
 
-### 2.2 Archivos
+### 2.2 Files
 
 ```text
 include/macky/gpu/
-  gpu_types.hpp        enums neutrales + descriptores POD (sin Metal, sin D3D)
+  gpu_types.hpp        neutral enums + POD descriptors (no Metal, no D3D)
   gpu_device.hpp       GpuDevice, GpuBuffer, GpuTexture, GpuSampler, GpuDepthStencilState
   gpu_pipeline.hpp     GpuShader, GpuPipelineDesc, GpuPipeline, GpuCompiler
-  gpu_commands.hpp     GpuCommandList, GpuRenderPassDesc, barreras
+  gpu_commands.hpp     GpuCommandList, GpuRenderPassDesc, barriers
   gpu_ring.hpp         GpuRingBuffer
   gpu_presenter.hpp    GpuPresenter
 src/render_core/gpu/
   gpu_device.mm  gpu_residency.mm  gpu_commands.mm  gpu_compiler.mm
   gpu_ring.mm    gpu_presenter.mm  gpu_formats.mm (gpu_types → MTL*)
 src/render_core/frontends/d3d9/
-  d3d9_to_gpu.cpp      D3DBLEND/D3DCMPFUNC/... → gpu_types (puro, con test)
-  d3d9_backend.mm      lo que hoy es MetalBackend, ahora sobre gpu/
+  d3d9_to_gpu.cpp      D3DBLEND/D3DCMPFUNC/... → gpu_types (pure, with test)
+  d3d9_backend.mm      what is MetalBackend today, now on top of gpu/
 ```
 
-### 2.3 Interfaz propuesta (resumen)
+### 2.3 Proposed interface (summary)
 
 ```cpp
 namespace macky::gpu {
 
-// ---- gpu_types.hpp: vocabulario neutral -------------------------------------------------
+// ---- gpu_types.hpp: neutral vocabulary ------------------------------------------------
 enum class GpuFormat : uint16_t { Invalid, BGRA8, BGRA8_sRGB, RGBA8, RGBA16F, RGBA32F, R16Uint,
                                   BC1, BC1_sRGB, BC2, BC2_sRGB, BC3, BC3_sRGB, D32F_S8, /*...*/ };
 enum class GpuVertexFormat : uint8_t { Invalid, Float1, Float2, Float3, Float4, UChar4N_BGRA,
@@ -151,16 +151,16 @@ enum class GpuPrimitive : uint8_t { Points, Lines, LineStrip, Triangles, Triangl
 enum class GpuTextureType : uint8_t { Tex2D, Tex2DArray, Cube, Tex3D };
 enum GpuUsage : uint8_t { kUsageSampled = 1, kUsageRenderTarget = 2, kUsageStorage = 4 };
 enum GpuStage : uint8_t { kStageVertex = 1, kStageFragment = 2, kStageCompute = 4, kStageBlit = 8,
-                          kStageObject = 16, kStageMesh = 32 };       // para barreras y tablas
-using GpuTimeline = uint64_t;                                         // valor del MTLSharedEvent
+                          kStageObject = 16, kStageMesh = 32 };       // for barriers and tables
+using GpuTimeline = uint64_t;                                         // MTLSharedEvent value
 
 // ---- gpu_device.hpp ---------------------------------------------------------------------
-struct GpuBuffer  { uint64_t gpu_address; void* cpu; size_t size; /* privado: id<MTLBuffer> */ };
-struct GpuTexture { uint64_t resource_id; GpuTextureDesc desc;      /* privado: id<MTLTexture>, vista sRGB */ };
-struct GpuSampler { uint64_t resource_id; };                          // cacheado por GpuSamplerDesc
-struct GpuDepthStencilState;                                          // cacheado por GpuDepthStencilDesc
+struct GpuBuffer  { uint64_t gpu_address; void* cpu; size_t size; /* private: id<MTLBuffer> */ };
+struct GpuTexture { uint64_t resource_id; GpuTextureDesc desc;      /* private: id<MTLTexture>, sRGB view */ };
+struct GpuSampler { uint64_t resource_id; };                          // cached by GpuSamplerDesc
+struct GpuDepthStencilState;                                          // cached by GpuDepthStencilDesc
 
-struct GpuSamplerDesc {           // POD, hash por bytes
+struct GpuSamplerDesc {           // POD, hashed by bytes
     GpuAddress u, v, w; GpuFilter mag, min; GpuMipFilter mip;
     uint8_t max_anisotropy; float lod_min_clamp, lod_bias; uint32_t border_rgba; GpuCompare compare;
 };
@@ -168,64 +168,64 @@ struct GpuSamplerDesc {           // POD, hash por bytes
 class GpuDevice {
 public:
     static std::unique_ptr<GpuDevice> Create();                       // MTLCreateSystemDefaultDevice + MTL4CommandQueue
-    GpuBuffer*  CreateBuffer(size_t bytes, bool cpu_visible);         // Shared o Private; entra al residency set
+    GpuBuffer*  CreateBuffer(size_t bytes, bool cpu_visible);         // Shared or Private; enters the residency set
     GpuTexture* CreateTexture(const GpuTextureDesc&);
     GpuTexture* WrapGuestMemory(void* page_aligned, size_t bytes, const GpuTextureDesc&); // DDraw bytesNoCopy
-    GpuSampler* GetSampler(const GpuSamplerDesc&);                    // caché, vive lo que el device
+    GpuSampler* GetSampler(const GpuSamplerDesc&);                    // cache, lives as long as the device
     GpuDepthStencilState* GetDepthStencil(const GpuDepthStencilDesc&);
-    void Destroy(GpuBuffer*); void Destroy(GpuTexture*);              // diferido hasta CompletedValue()
+    void Destroy(GpuBuffer*); void Destroy(GpuTexture*);              // deferred until CompletedValue()
 
     GpuCompiler& Compiler();
-    GpuCommandList* BeginCommandList();                               // allocator del frame en vuelo
+    GpuCommandList* BeginCommandList();                               // allocator of the frame in flight
     GpuTimeline Submit(GpuCommandList*);                              // commit + signal(timeline)
     GpuTimeline CompletedValue() const;                               // MTLSharedEvent.signaledValue
-    void Wait(GpuTimeline);                                           // solo readback y tests
-    void BeginFrame();                                                // espera el slot (3 en vuelo) y resetea su allocator
+    void Wait(GpuTimeline);                                           // readback and tests only
+    void BeginFrame();                                                // waits for the slot (3 in flight) and resets its allocator
 
     std::string Name() const; uint64_t RecommendedWorkingSet() const; bool SupportsBC() const;
 };
 
-// ---- gpu_ring.hpp: igual que hoy, pero se retira por línea de tiempo -----------------------
+// ---- gpu_ring.hpp: same as today, but retired by timeline -------------------------------
 struct GpuAllocation { void* cpu; uint64_t gpu_address; };
 class GpuRingBuffer {
 public:
     GpuAllocation Allocate(size_t bytes, size_t align = 256);
-    void Retire(GpuTimeline);       // los bloques usados vuelven a la lista libre cuando CompletedValue() >= t
+    void Retire(GpuTimeline);       // used blocks go back to the free list when CompletedValue() >= t
 };
 
 // ---- gpu_pipeline.hpp --------------------------------------------------------------------
-struct GpuShader;                   // MTLFunction (+ MTLLibrary); hash = HashIrProgram o hash de bytecode
+struct GpuShader;                   // MTLFunction (+ MTLLibrary); hash = HashIrProgram or bytecode hash
 struct GpuVertexLayout { struct Attr { uint8_t location, stream; GpuVertexFormat fmt; uint16_t offset; };
                          Attr attrs[16]; uint8_t attr_count; uint16_t strides[16]; uint16_t stream_mask; };
 struct GpuColorAttachment { GpuFormat format; bool blend; GpuBlendFactor src_rgb, dst_rgb, src_a, dst_a;
                             GpuBlendOp op_rgb, op_a; uint8_t write_mask; };
-struct GpuPipelineDesc {            // POD sin padding: lo que hoy es PipelineKey, ya sin enums D3D
+struct GpuPipelineDesc {            // POD without padding: what PipelineKey is today, now without D3D enums
     uint64_t vertex_shader, fragment_shader;
-    uint32_t specialization;        // bits de function constants (función fija, alpha test, fog)
+    uint32_t specialization;        // function constant bits (fixed function, alpha test, fog)
     GpuVertexLayout layout;
     GpuColorAttachment color[4]; uint8_t color_count;
     GpuFormat depth_stencil_format; uint8_t sample_count; GpuPrimitive topology_class;
 };
 struct GpuPipeline;
 
-class GpuCompiler {                 // envuelve MTL4Compiler
+class GpuCompiler {                 // wraps MTL4Compiler
 public:
     GpuShader* CompileMsl(const std::string& msl, const char* entry, uint64_t hash);   // MTL4LibraryDescriptor
-    GpuShader* LoadMetallib(const void* data, size_t size, const char* entry, uint64_t hash); // DXIL vía MSC
-    GpuPipeline* GetPipeline(const GpuPipelineDesc&);           // caché; especializa sobre la base no especializada
-    void PrewarmAsync(const GpuPipelineDesc*, size_t n, std::function<void(size_t done)>); // "Preparando shaders"
+    GpuShader* LoadMetallib(const void* data, size_t size, const char* entry, uint64_t hash); // DXIL via MSC
+    GpuPipeline* GetPipeline(const GpuPipelineDesc&);           // cache; specializes on top of the unspecialized base
+    void PrewarmAsync(const GpuPipelineDesc*, size_t n, std::function<void(size_t done)>); // "Preparing shaders"
     bool OpenArchive(const std::string& path);                  // MTL4Archive → lookupArchives
-    bool SerializeArchive(const std::string& path);             // MTL4PipelineDataSetSerializer, escritura atómica
+    bool SerializeArchive(const std::string& path);             // MTL4PipelineDataSetSerializer, atomic write
 };
 
-// ---- gpu_commands.hpp: envuelve MTL4CommandBuffer + encoders + MTL4ArgumentTable ---------
+// ---- gpu_commands.hpp: wraps MTL4CommandBuffer + encoders + MTL4ArgumentTable -----------
 struct GpuRenderPassDesc {
     struct Color { GpuTexture* tex; bool clear; float rgba[4]; bool store = true; } color[4]; uint8_t color_count;
     GpuTexture* depth_stencil; bool clear_depth, clear_stencil; float depth; uint8_t stencil;
 };
 class GpuCommandList {
 public:
-    void BeginRenderPass(const GpuRenderPassDesc&);   // fusiona con la anterior si los attachments coinciden
+    void BeginRenderPass(const GpuRenderPassDesc&);   // merges with the previous one if the attachments match
     void SetPipeline(GpuPipeline*);
     void SetDepthStencil(GpuDepthStencilState*, uint32_t front_ref, uint32_t back_ref);
     void SetRasterState(GpuCull, GpuWinding, float depth_bias, float slope_bias, bool wireframe);
@@ -247,107 +247,107 @@ public:
 };
 
 // ---- gpu_presenter.hpp -------------------------------------------------------------------
-enum class GpuScale : uint8_t { Nearest, Integer, Bilinear, MetalFXSpatial /* mod, apagado */ };
+enum class GpuScale : uint8_t { Nearest, Integer, Bilinear, MetalFXSpatial /* mod, off */ };
 class GpuPresenter {
 public:
     explicit GpuPresenter(GpuDevice&);
-    void Attach(void* ca_metal_layer);                  // nullptr = soltar
+    void Attach(void* ca_metal_layer);                  // nullptr = release
     bool Present(GpuCommandList*, const GpuTexture* src, GpuScale, const float* p8_palette = nullptr);
-    // waitForDrawable → pasada de escala (o MTL4FXSpatialScaler) → signalDrawable → present
+    // waitForDrawable → scaling pass (or MTL4FXSpatialScaler) → signalDrawable → present
 };
 
 } // namespace macky::gpu
 ```
 
-### 2.4 Cómo se mapea cada pieza a Metal 4
+### 2.4 How each piece maps to Metal 4
 
-| Pieza | Metal 4 (verificado en el SDK) | Detalle que importa |
+| Piece | Metal 4 (verified in the SDK) | Detail that matters |
 |---|---|---|
-| Cola y envío | `MTL4CommandQueue`, `commit:count:options:` | `MTL4CommitOptions addFeedbackHandler:` da tiempos de GPU para el arnés de medición contra CrossOver. |
-| `GpuCommandList` | `MTL4CommandBuffer` + `MTL4CommandAllocator` | **3 allocators** (uno por frame en vuelo). `BeginFrame` espera a que `timeline >= frame-3` y llama `reset`. Un allocator por hilo permite grabar en paralelo: base para los contextos diferidos de D3D11. |
-| Enlaces | `MTL4ArgumentTable` (`setAddress:`, `setAddress:attributeStride:`, `setTexture:`, `setSamplerState:`) | Una tabla por etapa, reutilizada entre draws. Solo se reescriben los slots sucios. |
-| Residencia | `MTLResidencySet` + `addResidencySet:` en la cola | Un set de larga vida: todo `CreateBuffer`/`CreateTexture` entra, `Destroy` sale al retirarse. `commit` del set una vez por `Submit`, solo si cambió. Los bloques del ring entran al crearse y no salen mientras estén en la lista libre. |
-| Peligros (*hazards*) | `barrierAfterQueueStages:beforeStages:visibilityOptions:` | **Metal 4 no rastrea peligros solo.** Hoy Metal nos protege en dos casos que en Metal 4 hay que cubrir a mano: (1) **render-to-texture** (RT escrito y después muestreado: barrera `Fragment → Fragment\|Vertex` al cerrar la pasada) y (2) **subidas por blit** (`UploadTextureLevel`, `GenerateMipmaps`: barrera `Blit → Vertex\|Fragment`). Al principio, barrera conservadora en cada límite de pasada; se afina con Metal System Trace. |
-| Sincronización CPU | `MTLSharedEvent` | `signalEvent:value:` en la cola al final de cada `Submit`. `Wait` = `waitUntilSignaledValue:timeoutMS:`. Reemplaza `waitUntilCompleted`. |
-| Compilación | `MTL4Compiler` (`newLibraryWithDescriptor:`, `newRenderPipelineStateWithDescriptor:compilerTaskOptions:`) | `MTL4CompilerTaskOptions.lookupArchives` lee `MTL4Archive`. `MTL4CompilerDescriptor.pipelineDataSetSerializer` recolecta lo compilado para escribir el archivo al instalar. **Reemplaza `MTLBinaryArchive`.** |
-| Pipelines no especializadas | `MTL4BlendStateUnspecialized`, `MTLPixelFormatUnspecialized`, `newRenderPipelineStateBySpecializationWithDescriptor:` | **La ganancia más grande para D3D9.** Hoy cada combinación de blend y máscara de escritura compila una pipeline completa. Con Metal 4 se compila una base por shader + layout, y blend/`writeMask`/formato se especializan sin volver a pasar por el compilador. En la práctica, el manifiesto de AOT deja de explotar con los estados de blend. |
-| Samplers | `MTLSamplerDescriptor.lodBias` (`API_AVAILABLE(macos(26.0))`) | **Cierra el pendiente de `D3DSAMP_MIPMAPLODBIAS`** documentado en `render_core.hpp`: el bias va en el sampler y no en el shader. |
-| Presentación | `waitForDrawable:` / `signalDrawable:` en la cola | El presentador ya no necesita un command buffer aparte por frame. |
+| Queue and submission | `MTL4CommandQueue`, `commit:count:options:` | `MTL4CommitOptions addFeedbackHandler:` gives GPU times for the measurement harness against CrossOver. |
+| `GpuCommandList` | `MTL4CommandBuffer` + `MTL4CommandAllocator` | **3 allocators** (one per frame in flight). `BeginFrame` waits until `timeline >= frame-3` and calls `reset`. One allocator per thread allows recording in parallel: the basis for D3D11 deferred contexts. |
+| Bindings | `MTL4ArgumentTable` (`setAddress:`, `setAddress:attributeStride:`, `setTexture:`, `setSamplerState:`) | One table per stage, reused between draws. Only dirty slots are rewritten. |
+| Residency | `MTLResidencySet` + `addResidencySet:` on the queue | One long-lived set: every `CreateBuffer`/`CreateTexture` enters, `Destroy` leaves on retirement. `commit` of the set once per `Submit`, only if it changed. Ring blocks enter when created and do not leave while they are on the free list. |
+| Hazards | `barrierAfterQueueStages:beforeStages:visibilityOptions:` | **Metal 4 does not track hazards on its own.** Today Metal protects us in two cases that in Metal 4 have to be covered by hand: (1) **render-to-texture** (RT written and then sampled: `Fragment → Fragment\|Vertex` barrier when closing the pass) and (2) **blit uploads** (`UploadTextureLevel`, `GenerateMipmaps`: `Blit → Vertex\|Fragment` barrier). At first, a conservative barrier at every pass boundary; it is refined with Metal System Trace. |
+| CPU synchronization | `MTLSharedEvent` | `signalEvent:value:` on the queue at the end of each `Submit`. `Wait` = `waitUntilSignaledValue:timeoutMS:`. Replaces `waitUntilCompleted`. |
+| Compilation | `MTL4Compiler` (`newLibraryWithDescriptor:`, `newRenderPipelineStateWithDescriptor:compilerTaskOptions:`) | `MTL4CompilerTaskOptions.lookupArchives` reads `MTL4Archive`. `MTL4CompilerDescriptor.pipelineDataSetSerializer` collects what was compiled to write the archive at install time. **Replaces `MTLBinaryArchive`.** |
+| Unspecialized pipelines | `MTL4BlendStateUnspecialized`, `MTLPixelFormatUnspecialized`, `newRenderPipelineStateBySpecializationWithDescriptor:` | **The biggest gain for D3D9.** Today each combination of blend and write mask compiles a full pipeline. With Metal 4 one base is compiled per shader + layout, and blend/`writeMask`/format are specialized without going through the compiler again. In practice, the AOT manifest stops exploding with blend states. |
+| Samplers | `MTLSamplerDescriptor.lodBias` (`API_AVAILABLE(macos(26.0))`) | **Closes the pending `D3DSAMP_MIPMAPLODBIAS` item** documented in `render_core.hpp`: the bias goes in the sampler and not in the shader. |
+| Presentation | `waitForDrawable:` / `signalDrawable:` on the queue | The presenter no longer needs a separate command buffer per frame. |
 
-### 2.5 Plan de migración de `metal_backend.mm` a `gpu/`
+### 2.5 Migration plan from `metal_backend.mm` to `gpu/`
 
-**Contrato que no se rompe:** la API pública de `MetalBackend` en `render_core.hpp`, que usan `x86_d3d9_bridge.cpp`, `d3d9_device.cpp` (demo congelada) y dos tests. `sims2-mac` no incluye nada de `render_core` directamente: todo pasa por el puente.
+**Contract that does not break:** the public API of `MetalBackend` in `render_core.hpp`, used by `x86_d3d9_bridge.cpp`, `d3d9_device.cpp` (frozen demo) and two tests. `sims2-mac` includes nothing from `render_core` directly: everything goes through the bridge.
 
-**Cierre de cada paso (todos obligatorios):**
-1. `ctest` 12/12 en Metal real (`win32_vfs`, `x86_recomp`, `shader_translator`, `audio_winmm`, `win32_system`, `x86_hybrid`, `ddraw_blit`, `d3d9_bridge`, `ddraw`, `ddraw_presenter`, `shader_aot`, `softraster`).
-2. `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` sin errores en `d3d9_bridge` y `ddraw_presenter`.
-3. `sims2-mac` empaquetado: entrar al barrio y a un lote, con captura comparada contra la del paso anterior y el contador `fallbacks=0`.
-4. Un commit por paso, con la medición en el mensaje.
+**Closing each step (all mandatory):**
+1. `ctest` 12/12 on real Metal (`win32_vfs`, `x86_recomp`, `shader_translator`, `audio_winmm`, `win32_system`, `x86_hybrid`, `ddraw_blit`, `d3d9_bridge`, `ddraw`, `ddraw_presenter`, `shader_aot`, `softraster`).
+2. `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` with no errors in `d3d9_bridge` and `ddraw_presenter`.
+3. Packaged `sims2-mac`: enter the neighborhood and a lot, with a capture compared against the previous step's and the counter `fallbacks=0`.
+4. One commit per step, with the measurement in the message.
 
-| # | Paso | Qué cambia | Riesgo y cómo se contiene |
+| # | Step | What changes | Risk and how it is contained |
 |---|---|---|---|
-| **0** | **Red de seguridad** | `test_d3d9_bridge` guarda imágenes de referencia (BGRA + profundidad) de sus escenas actuales y compara byte a byte, con tolerancia de 1 LSB solo en filtrado. Se agrega `test_d3d9_to_gpu` (test 13, sin GPU). | Ninguno: solo pruebas. Sin este paso no se puede saber si un paso posterior cambió la imagen. |
-| **1** | **Vocabulario neutral** | Se crea `gpu_types.hpp`. Se escribe `d3d9_to_gpu.cpp` con las funciones que hoy están en `metal_backend.mm:847-971` (`ToMtlBlend`, `ToMtlCompare`, `ToMtlStencilOp`…) partidas en dos: D3D→gpu (frontend) y gpu→MTL (`gpu_formats.mm`). `MetalBackend::Draw` llama ambas. | Bajo. `test_d3d9_to_gpu` cubre cada valor D3D, incluidos `D3DBLEND_BOTHSRCALPHA` y `BOTHINVSRCALPHA` (`ResolveBothBlend`). |
-| **2** | **Extraer sin cambiar Metal** | `GpuRingBuffer`, `PipelineKey`→`GpuPipelineDesc`, `shader_cache` y las cachés de sampler/depth-stencil pasan a `src/render_core/gpu/` **todavía sobre Metal 3** (`MTLCommandQueue`). `MetalBackend::Impl` las usa. | Bajo: es mover código. `metal_backend.mm` debería bajar de ~2 400 a ~1 400 líneas. |
-| **3** | **Handles → punteros** | `Impl` guarda `GpuBuffer*`/`GpuTexture*` en vez de `id<MTL…>` en sus `unordered_map`. El puente sigue viendo `uint64_t`: el mapa queda solo en la frontera de `MetalBackend` y `Draw` resuelve una vez por recurso. **Recomendado** (no imprescindible): el puente guarda el puntero en su objeto COM y se elimina la búsqueda. | Medio: aquí aparece el renombrado (`Busy`/`last_use`). Se conserva tal cual, ahora sobre `GpuTimeline`. |
-| **4** | **Línea de tiempo** | `MTLSharedEvent` reemplaza `completed` + `addCompletedHandler` (líneas 268 y 560). `Destroy*` diferido. `ring.Retire(t)`. | Medio. Validar con ASan que no hay *use-after-free* de texturas en vuelo (D3D9 libera texturas que la GPU todavía lee). |
-| **5** | **Todo por el ring** | Desaparecen `setVertexBytes`/`setFragmentBytes` (líneas 1667, 2107, 2116, 2131, 2159): los uniforms de función fija y `MslShaderMisc` van al ring y se enlazan por dirección. | Bajo. Se puede hacer todavía en Metal 3 y comparar imágenes. |
-| **6** | **Envío Metal 4** | `GpuDevice`/`GpuCommandList` reales: `MTL4CommandQueue`, 3 allocators, `MTL4ArgumentTable`, `MTLResidencySet` y barreras conservadoras en cada límite de pasada y después de cada blit. `MetalBackend` pasa a ser una fachada sobre `GpuDevice`. Durante este paso se mantiene `MACKY_GPU_LEGACY=1` para volver al camino Metal 3 y comparar en la `.app`. | **Alto.** Errores típicos: recurso fuera del residency set (textura negra o *GPU fault*) y barreras faltantes (parpadeos en render-to-texture). Se contiene con el debug layer, las imágenes del paso 0 y el interruptor legacy. |
-| **7** | **Compilador Metal 4** | `GpuCompiler` sobre `MTL4Compiler`: pipelines base **no especializadas** + especialización de blend/`writeMask`. `MTL4Archive` + `MTL4PipelineDataSetSerializer` reemplazan a `metal_pipelines_v<N>.binarchive` (se sube `N` para invalidar los archivos viejos). `ShaderAotPreparer` y el manifiesto pasan a la nueva clave. `lodBias` al sampler. Se compila con `MTLMathModeSafe` (acción A3). | Medio. La primera ejecución recompila todo: avisar en "Preparando shaders". Medir el tiempo de AOT antes y después en el mismo Mac. |
-| **8** | **Presentación** | `GpuPresenter` con `waitForDrawable`/`signalDrawable`. `PresentRenderTargetToLayer` y `ddraw_presenter.mm` se apoyan en él (la paleta P8 y el color key no cambian). | Medio: `test_ddraw_presenter` y la ruta `bytesNoCopy` (`WrapGuestMemory`) tienen que seguir sin copias. |
-| **9** | **Limpieza y medición** | Se borra el camino Metal 3 y `MACKY_GPU_LEGACY` (confirmar con Esteban antes de borrar). Medición completa contra CrossOver/Sikarugir con `sims2-mac` (FPS promedio y 1 % bajo, ms de CPU en `Draw`, memoria y energía). | Sin medición no se da por terminado (regla de rendimiento). |
+| **0** | **Safety net** | `test_d3d9_bridge` stores reference images (BGRA + depth) of its current scenes and compares byte by byte, with a 1 LSB tolerance only in filtering. `test_d3d9_to_gpu` is added (test 13, no GPU). | None: tests only. Without this step there is no way to know whether a later step changed the image. |
+| **1** | **Neutral vocabulary** | `gpu_types.hpp` is created. `d3d9_to_gpu.cpp` is written with the functions that today live in `metal_backend.mm:847-971` (`ToMtlBlend`, `ToMtlCompare`, `ToMtlStencilOp`…) split in two: D3D→gpu (frontend) and gpu→MTL (`gpu_formats.mm`). `MetalBackend::Draw` calls both. | Low. `test_d3d9_to_gpu` covers every D3D value, including `D3DBLEND_BOTHSRCALPHA` and `BOTHINVSRCALPHA` (`ResolveBothBlend`). |
+| **2** | **Extract without changing Metal** | `GpuRingBuffer`, `PipelineKey`→`GpuPipelineDesc`, `shader_cache` and the sampler/depth-stencil caches move to `src/render_core/gpu/` **still on Metal 3** (`MTLCommandQueue`). `MetalBackend::Impl` uses them. | Low: it is moving code. `metal_backend.mm` should drop from ~2,400 to ~1,400 lines. |
+| **3** | **Handles → pointers** | `Impl` stores `GpuBuffer*`/`GpuTexture*` instead of `id<MTL…>` in its `unordered_map`s. The bridge still sees `uint64_t`: the map stays only at the `MetalBackend` boundary and `Draw` resolves once per resource. **Recommended** (not essential): the bridge stores the pointer in its COM object and the lookup is removed. | Medium: renaming (`Busy`/`last_use`) shows up here. It is kept as is, now on top of `GpuTimeline`. |
+| **4** | **Timeline** | `MTLSharedEvent` replaces `completed` + `addCompletedHandler` (lines 268 and 560). Deferred `Destroy*`. `ring.Retire(t)`. | Medium. Validate with ASan that there is no *use-after-free* of textures in flight (D3D9 releases textures the GPU is still reading). |
+| **5** | **Everything through the ring** | `setVertexBytes`/`setFragmentBytes` disappear (lines 1667, 2107, 2116, 2131, 2159): fixed-function uniforms and `MslShaderMisc` go to the ring and are bound by address. | Low. It can still be done on Metal 3 and the images compared. |
+| **6** | **Metal 4 submission** | Real `GpuDevice`/`GpuCommandList`: `MTL4CommandQueue`, 3 allocators, `MTL4ArgumentTable`, `MTLResidencySet` and conservative barriers at every pass boundary and after every blit. `MetalBackend` becomes a facade over `GpuDevice`. During this step `MACKY_GPU_LEGACY=1` is kept to go back to the Metal 3 path and compare in the `.app`. | **High.** Typical errors: a resource outside the residency set (black texture or *GPU fault*) and missing barriers (flicker in render-to-texture). It is contained with the debug layer, the step 0 images and the legacy switch. |
+| **7** | **Metal 4 compiler** | `GpuCompiler` on `MTL4Compiler`: **unspecialized** base pipelines + blend/`writeMask` specialization. `MTL4Archive` + `MTL4PipelineDataSetSerializer` replace `metal_pipelines_v<N>.binarchive` (`N` is bumped to invalidate old archives). `ShaderAotPreparer` and the manifest move to the new key. `lodBias` to the sampler. Compiled with `MTLMathModeSafe` (action A3). | Medium. The first run recompiles everything: announce it in "Preparing shaders". Measure AOT time before and after on the same Mac. |
+| **8** | **Presentation** | `GpuPresenter` with `waitForDrawable`/`signalDrawable`. `PresentRenderTargetToLayer` and `ddraw_presenter.mm` rely on it (the P8 palette and color key do not change). | Medium: `test_ddraw_presenter` and the `bytesNoCopy` path (`WrapGuestMemory`) must stay copy-free. |
+| **9** | **Cleanup and measurement** | The Metal 3 path and `MACKY_GPU_LEGACY` are deleted (confirm with Esteban before deleting). Full measurement against CrossOver/Sikarugir with `sims2-mac` (average FPS and 1 % low, CPU ms in `Draw`, memory and energy). | Without measurement it is not considered done (performance rule). |
 
-**Orden y paralelismo:** 0 → 1 → 2 son la base. 3, 4 y 5 son independientes entre sí y se pueden hacer en cualquier orden. 6 necesita 3-5. 7 y 8 necesitan 6 y son independientes entre sí. El ítem del Kanban *"Desacoplar `gpu/` de enums D3D9"* corresponde a los pasos 1-2.
+**Order and parallelism:** 0 → 1 → 2 are the base. 3, 4 and 5 are independent of each other and can be done in any order. 6 needs 3-5. 7 and 8 need 6 and are independent of each other. The board item *"Decouple `gpu/` from D3D9 enums"* corresponds to steps 1-2.
 
-**Cruce con trabajo abierto:** el ítem en curso *"D3D9 P1 (8 luces FFP + point sprites)"* toca `Draw` y los uniforms de función fija. Conviene cerrarlo **antes** del paso 5, o hacerlo directamente sobre el ring, para no migrar dos veces el mismo bloque.
+**Crossover with open work:** the in-progress item *"D3D9 P1 (8 FFP lights + point sprites)"* touches `Draw` and the fixed-function uniforms. It is best to close it **before** step 5, or do it directly on the ring, so the same block is not migrated twice.
 
 ---
 
-## 3. Qué NO aplica y qué sí adoptar
+## 3. What does NOT apply and what to adopt
 
-### 3.1 No aplica a `macky-core`
+### 3.1 Does not apply to `macky-core`
 
-| Patrón de DXMT | Por qué no |
+| DXMT pattern | Why not |
 |---|---|
-| `winemetal` (PE ↔ *unix call* ↔ `.so`), compilar con mingw, `WINEDLLOVERRIDES`, parchear la visibilidad de `winemac` | No hay Wine. Nuestros shims corren nativos en el mismo proceso ARM64. |
-| Binario x86_64 bajo Rosetta 2 | Prohibido por la regla de rendimiento. |
-| Manejo de WoW64 y punteros de 32 bits en el lado Unix | El guest de 32 bits ya vive en las arenas de `x86_recomp`. Metal nunca ve punteros del guest, salvo `bytesNoCopy`, que ya resolvimos con páginas alineadas. |
-| Ventanas de `winemac`/`macdrv` para obtener la `CAMetalLayer` | La capa sale de SDL/Cocoa directamente (`SetPresentLayer`). |
-| Compilar en partida con caché en disco como camino principal | Nosotros compilamos todo al instalar. La caché en partida solo cubre lo que se le escapó al manifiesto, y eso cuenta como bug del manifiesto. |
-| `dxgi.customVendorId`/`DeviceId` configurables por el usuario | Si un juego necesita un vendor ID concreto, se documenta en su `AGENTS.md` con evidencia del ejecutable (regla de fidelidad). No es una perilla. |
-| Soporte Intel/AMD y Metal 3.1/3.2 (`shaderMetalVersion`) | Solo Apple Silicon y macOS 26 (decisión cerrada). |
-| airconv / LLVM embebido | Ver [§1.4](#14-dxbc--air-airconv-vs-dxbc--mackyir--msl). |
-| Copiar código fuente | LGPL-2.1: enlazar o copiar trae obligaciones de licencia para el `.app`. Estudiamos el diseño y escribimos el nuestro. |
+| `winemetal` (PE ↔ *unix call* ↔ `.so`), building with mingw, `WINEDLLOVERRIDES`, patching `winemac` visibility | There is no Wine. Our shims run natively in the same ARM64 process. |
+| x86_64 binary under Rosetta 2 | Forbidden by the performance rule. |
+| Handling WoW64 and 32-bit pointers on the Unix side | The 32-bit guest already lives in the `x86_recomp` arenas. Metal never sees guest pointers, except `bytesNoCopy`, which we already solved with aligned pages. |
+| `winemac`/`macdrv` windows to get the `CAMetalLayer` | The layer comes directly from SDL/Cocoa (`SetPresentLayer`). |
+| Compiling in game with a disk cache as the main path | We compile everything at install time. The in-game cache only covers what slipped past the manifest, and that counts as a manifest bug. |
+| User-configurable `dxgi.customVendorId`/`DeviceId` | If a game needs a specific vendor ID, it is documented in its `AGENTS.md` with evidence from the executable (fidelity rule). It is not a knob. |
+| Intel/AMD support and Metal 3.1/3.2 (`shaderMetalVersion`) | Only Apple Silicon and macOS 26 (closed decision). |
+| airconv / embedded LLVM | See [§1.4](#14-dxbc--air-airconv-vs-dxbc--mackyir--msl). |
+| Copying source code | LGPL-2.1: linking or copying brings license obligations for the `.app`. We study the design and write our own. |
 
-### 3.2 Sí adoptar (acciones concretas)
+### 3.2 Do adopt (concrete actions)
 
-| # | Acción | Dónde | Cuándo |
+| # | Action | Where | When |
 |---|---|---|---|
-| **A1** | Clear al inicio de la pasada → `loadAction = Clear` en vez de dibujar un cuadrado. Fusionar pasadas consecutivas con los mismos attachments. | `ClearRenderTarget` → `GpuCommandList::BeginRenderPass` | Paso 6 (o antes, en Metal 3: el beneficio es el mismo) |
-| **A2** | `MTL4ArgumentTable` + `MTLResidencySet` | `gpu/` | Paso 6 |
-| **A3** | **Fidelidad numérica:** compilar MSL con `MTLMathModeSafe`, marcar la posición de salida del VS con `[[invariant]]` y emitir `precise::` donde el IR lo pida. Equivale a `defuseFma` de DXMT y evita *z-fighting* cuando un juego dibuja la misma malla en varias pasadas con `D3DCMP_EQUAL` o `LESSEQUAL`. | Emisor MSL, `metal_backend.mm:673`, `shader_aot.mm:428` | Paso 7. Antes, verificar con una captura si ya hay *z-fighting* en `sims2-mac` |
-| **A4** | Muestrear NaN como 0 (`sampleNaNToZero`) **solo si** un juego lo necesita y con evidencia de que el hardware D3D original lo hacía. | Emisor MSL, opción por juego | Cuando aparezca el síntoma; registrarlo en [sintomas.md](sintomas.md) |
-| **A5** | Hilo de encoding aparte del hilo del juego, alimentado por `cmd_stream` | `gpu/cmd_stream` | Antes de D3D11. Para D3D9 primero se mide si `Draw` pesa en el hilo del juego |
-| **A6** | GS y teselación por mesh shaders, con teselación nativa cuando alcance | `shader/msl` + `gpu/` | Cuando un juego DX10/11 lo pida en su Fase 0 |
-| **A7** | Variables de depuración equivalentes a las de DXMT: `MACKY_CAPTURE_FRAME=<n>` (captura GPU de Xcode en el frame n) y `MACKY_LOG_LEVEL` | `gpu_device.mm` | Paso 6: ayuda a depurar las barreras |
-| **A8** | `lodBias` en el sampler (macOS 26) | `GetSampler` | Paso 7 |
+| **A1** | Clear at the start of the pass → `loadAction = Clear` instead of drawing a quad. Merge consecutive passes with the same attachments. | `ClearRenderTarget` → `GpuCommandList::BeginRenderPass` | Step 6 (or earlier, on Metal 3: the benefit is the same) |
+| **A2** | `MTL4ArgumentTable` + `MTLResidencySet` | `gpu/` | Step 6 |
+| **A3** | **Numeric fidelity:** compile MSL with `MTLMathModeSafe`, mark the VS output position with `[[invariant]]` and emit `precise::` where the IR asks for it. Equivalent to DXMT's `defuseFma` and avoids *z-fighting* when a game draws the same mesh in several passes with `D3DCMP_EQUAL` or `LESSEQUAL`. | MSL emitter, `metal_backend.mm:673`, `shader_aot.mm:428` | Step 7. Before that, check with a capture whether there is already *z-fighting* in `sims2-mac` |
+| **A4** | Sample NaN as 0 (`sampleNaNToZero`) **only if** a game needs it and with evidence that the original D3D hardware did it. | MSL emitter, per-game option | When the symptom shows up; record it in [sintomas.md](sintomas.md) |
+| **A5** | Encoding thread separate from the game thread, fed by `cmd_stream` | `gpu/cmd_stream` | Before D3D11. For D3D9, first measure whether `Draw` weighs on the game thread |
+| **A6** | GS and tessellation via mesh shaders, with native tessellation when it is enough | `shader/msl` + `gpu/` | When a DX10/11 game asks for it in its Phase 0 |
+| **A7** | Debug variables equivalent to DXMT's: `MACKY_CAPTURE_FRAME=<n>` (Xcode GPU capture at frame n) and `MACKY_LOG_LEVEL` | `gpu_device.mm` | Step 6: it helps debug the barriers |
+| **A8** | `lodBias` in the sampler (macOS 26) | `GetSampler` | Step 7 |
 
-### 3.3 MetalFX Spatial Upscaling: mod, no adaptación
+### 3.3 MetalFX Spatial Upscaling: a mod, not an adaptation
 
-DXMT lo ofrece en el *swapchain* (`DXMT_METALFX_SPATIAL_SWAPCHAIN=1` + `d3d11.metalSpatialUpscaleFactor`). El SDK de macOS 26 trae `MTL4FXSpatialScaler`, que se crea con nuestro mismo `MTL4Compiler`, así que técnicamente cabe en `GpuPresenter` como un modo más de escalado.
+DXMT offers it in the *swapchain* (`DXMT_METALFX_SPATIAL_SWAPCHAIN=1` + `d3d11.metalSpatialUpscaleFactor`). The macOS 26 SDK ships `MTL4FXSpatialScaler`, which is created with our same `MTL4Compiler`, so technically it fits in `GpuPresenter` as one more scaling mode.
 
-**Mi recomendación: no usarlo como adaptación de Retina. Clasificarlo como mod.**
+**My recommendation: do not use it as a Retina adaptation. Classify it as a mod.**
 
-- **Fidelidad:** el escalador espacial *reconstruye* bordes y agrega nitidez. El resultado tiene detalle que el original nunca dibujó. Según la regla principal, eso es un cambio de diseño. La única adaptación permitida es la que exige el Mac: mostrar el frame original en una pantalla Retina, y para eso ya están Nearest, Integer y Bilinear (`ddraw_presenter`).
-- **Calidad en juegos clásicos:** MetalFX está entrenado para escenas 3D modernas con antialiasing. En la interfaz y el texto de *Los Sims 2*, y sobre todo en pixel art y DirectDraw de 8 bits (*Los Sims 1*, *Tarzán*), deja halos y bordes con *ringing* (ondas claras y oscuras junto a los bordes). Ahí el escalado entero es más fiel y más nítido.
-- **Rendimiento:** estos juegos renderizan a 640×480-1280×1024. La GPU sobra para pedir al juego su resolución nativa más alta (la elección de resolución ya la maneja `macky-store`). Eso es fiel y no necesita un escalador.
-- **Cuándo sí:** como mod apagado por defecto (`GpuScale::MetalFXSpatial`), solo para juegos 3D, solo cuando el port fiel esté terminado y solo si Esteban lo pide. Se aplica a la escena 3D antes de componer la interfaz si el juego permite separarlas; si no, a todo el frame, avisando que el texto pierde nitidez. Se descarta para DirectDraw.
+- **Fidelity:** the spatial scaler *reconstructs* edges and adds sharpness. The result has detail the original never drew. Under the main rule, that is a design change. The only allowed adaptation is the one the Mac requires: showing the original frame on a Retina screen, and for that we already have Nearest, Integer and Bilinear (`ddraw_presenter`).
+- **Quality in classic games:** MetalFX is trained for modern 3D scenes with antialiasing. On the interface and text of *The Sims 2*, and above all on pixel art and 8-bit DirectDraw (*The Sims 1*, *Tarzan*), it leaves halos and edges with *ringing* (light and dark waves next to edges). There, integer scaling is more faithful and sharper.
+- **Performance:** these games render at 640×480-1280×1024. The GPU has plenty of headroom to ask the game for its highest native resolution (resolution choice is already handled by `macky-store`). That is faithful and needs no scaler.
+- **When yes:** as a mod off by default (`GpuScale::MetalFXSpatial`), only for 3D games, only once the faithful port is finished and only if Esteban asks for it. It is applied to the 3D scene before compositing the interface if the game allows separating them; otherwise, to the whole frame, warning that text loses sharpness. It is ruled out for DirectDraw.
 
 ---
 
-## 4. Decisiones que necesitan a Esteban
+## 4. Decisions that need Esteban
 
-1. **`metal-cpp` vs ObjC++/ARC** ([§2.1](#21-decisiones-de-base)): recomiendo ObjC++ detrás de headers C++ puros y corregir `PLAN.md`/`AGENTS.md`.
-2. **Interruptor `MACKY_GPU_LEGACY` durante el paso 6:** recomiendo mantenerlo hasta medir el paso 9 y después borrarlo (es un borrado de código: se confirma antes).
-3. **Clasificar MetalFX como mod** ([§3.3](#33-metalfx-spatial-upscaling-mod-no-adaptación)) y anotarlo en el Kanban como idea para después del port fiel.
-4. **Paso 3 opcional** (el puente guarda punteros `GpuBuffer*`): recomiendo hacerlo porque elimina las búsquedas en `unordered_map` de `Draw`. Cambia `x86_d3d9_bridge.cpp`, no solo el backend.
+1. **`metal-cpp` vs ObjC++/ARC** ([§2.1](#21-base-decisions)): I recommend ObjC++ behind pure C++ headers and correcting `PLAN.md`/`AGENTS.md`.
+2. **`MACKY_GPU_LEGACY` switch during step 6:** I recommend keeping it until step 9 is measured and then deleting it (it is a code deletion: confirm first).
+3. **Classify MetalFX as a mod** ([§3.3](#33-metalfx-spatial-upscaling-a-mod-not-an-adaptation)) and note it on the board as an idea for after the faithful port.
+4. **Optional step 3** (the bridge stores `GpuBuffer*` pointers): I recommend doing it because it removes the `unordered_map` lookups in `Draw`. It changes `x86_d3d9_bridge.cpp`, not just the backend.

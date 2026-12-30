@@ -2,6 +2,7 @@
 
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 
 #include <algorithm>
@@ -33,6 +34,53 @@ uint64_t ReadSysctl(const std::string& name) {
     if (sysctlbyname(name.c_str(), &v, &len, nullptr, 0) != 0) return 0;
     if (len == 4) { uint32_t w; std::memcpy(&w, &v, 4); return w; }
     return v;
+}
+
+// ---- memory ---------------------------------------------------------------------------------------
+
+constexpr uint64_t kTotalVirtualX64 = 0x00007FFFFFFE0000ull; // user address space of Windows x64 (128 TiB - 128 KiB)
+constexpr uint64_t kPageFileFloor = 4ull << 30;               // macOS swap grows on demand; never report less than this
+
+struct MemSnapshot {
+    uint64_t total_phys, avail_phys, total_page_file, avail_page_file, total_virtual, avail_virtual;
+    uint32_t load;
+};
+
+// Real numbers from the Mac: hw.memsize, host_statistics64 (free + inactive + speculative + purgeable, what the
+// system can hand out without paging), vm.swapusage and the task's own virtual size.
+MemSnapshot QueryMemory() {
+    MemSnapshot m{};
+    m.total_phys = ReadSysctl("hw.memsize");
+    if (m.total_phys == 0) m.total_phys = 8ull << 30;
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    uint64_t avail = 0;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &cnt) == KERN_SUCCESS) {
+        vm_size_t page = 0;
+        host_page_size(mach_host_self(), &page);
+        if (page == 0) page = 16384;
+        avail = (static_cast<uint64_t>(vs.free_count) + vs.inactive_count + vs.speculative_count + vs.purgeable_count) * page;
+    } else {
+        avail = m.total_phys / 2;
+    }
+    m.avail_phys = std::min(avail, m.total_phys);
+    xsw_usage sw{};
+    size_t swlen = sizeof(sw);
+    uint64_t swap_total = 0, swap_avail = 0;
+    if (sysctlbyname("vm.swapusage", &sw, &swlen, nullptr, 0) == 0) { swap_total = sw.xsu_total; swap_avail = sw.xsu_avail; }
+    const uint64_t page_total = std::max(swap_total, kPageFileFloor);
+    const uint64_t page_avail = std::min(swap_avail, swap_total) + (page_total - std::min(swap_total, page_total)); // the floor counts as free
+    m.total_page_file = m.total_phys + page_total;
+    m.avail_page_file = std::min(m.total_page_file, m.avail_phys + page_avail);
+    m.total_virtual = kTotalVirtualX64;
+    task_vm_info_data_t ti{};
+    mach_msg_type_number_t tcnt = TASK_VM_INFO_COUNT;
+    uint64_t used_virtual = 0;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&ti), &tcnt) == KERN_SUCCESS) used_virtual = ti.virtual_size;
+    m.avail_virtual = m.total_virtual - std::min(used_virtual, m.total_virtual);
+    m.load = static_cast<uint32_t>((m.total_phys - m.avail_phys) * 100 / m.total_phys);
+    if (m.load > 100) m.load = 100;
+    return m;
 }
 
 // ---- flattened plan -------------------------------------------------------------------------------
@@ -298,6 +346,115 @@ void RegisterX64SysinfoShims(X64HybridExecutor& ex, std::optional<X64CpuTopology
             Ret(cpu, 0);
             return true;
         }
+        Ret(cpu, 1);
+        return true;
+    });
+    // GROUP_AFFINITY (16 bytes: uint64_t Mask, uint16_t Group, uint16_t Reserved[3]).
+    auto write_ga = [plan](X64HybridExecutor& e, uint64_t va, uint64_t mask) {
+        return e.WriteU64(va, mask ? mask : plan->all_mask) && e.WriteU64(va + 8, 0);
+    };
+    ex.RegisterImport("GetThreadGroupAffinity", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1) || !write_ga(e, e.Arg(1), plan->all_mask)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadGroupAffinity", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        if (e.Arg(2) && !write_ga(e, e.Arg(2), plan->all_mask)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetProcessGroupAffinity", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint16_t cnt = 0;
+        if (!e.Arg(1) || !e.ReadMem(e.Arg(1), &cnt, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const uint16_t one = 1, zero = 0;
+        if (cnt < 1 || !e.Arg(2)) {
+            e.WriteMem(e.Arg(1), &one, 2);
+            SetLastError(e, 122); // ERROR_INSUFFICIENT_BUFFER
+            Ret(cpu, 0);
+            return true;
+        }
+        e.WriteMem(e.Arg(1), &one, 2);
+        e.WriteMem(e.Arg(2), &zero, 2);
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaNodeProcessorMaskEx", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if ((e.Arg(0) & 0xFFFF) != 0 || !e.Arg(1) || !write_ga(e, e.Arg(1), plan->all_mask)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0);
+            return true;
+        }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaProcessorNodeEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint16_t zero = 0;
+        if (!e.Arg(0) || !e.Arg(1) || !e.WriteMem(e.Arg(1), &zero, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaProximityNodeEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint16_t zero = 0;
+        if (!e.Arg(1) || !e.WriteMem(e.Arg(1), &zero, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetThreadIdealProcessorEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1) || !e.WriteU32(e.Arg(1), 0)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadIdealProcessorEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        if (e.Arg(2) && !e.WriteU32(e.Arg(2), 0)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadAffinityMask", [plan](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, plan->all_mask); return true; });
+    ex.RegisterImport("SetProcessAffinityMask", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 1); return true; });
+    ex.RegisterImport("GetCurrentProcessorNumber", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
+    ex.RegisterImport("GetCurrentProcessorNumberEx", [](X64CpuState&, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.WriteU32(e.Arg(0), 0);
+        return true;
+    });
+
+    // BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX): 64 bytes, dwLength must be exactly 64.
+    ex.RegisterImport("GlobalMemoryStatusEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint32_t len = 0;
+        if (e.Arg(0) == 0 || !e.ReadU32(e.Arg(0), len) || len != 64) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const MemSnapshot m = QueryMemory();
+        uint8_t b[64] = {};
+        auto put64 = [&](size_t at, uint64_t v) { std::memcpy(b + at, &v, 8); };
+        std::memcpy(b, &len, 4);
+        std::memcpy(b + 4, &m.load, 4);
+        put64(0x08, m.total_phys);
+        put64(0x10, m.avail_phys);
+        put64(0x18, m.total_page_file);
+        put64(0x20, m.avail_page_file);
+        put64(0x28, m.total_virtual);
+        put64(0x30, m.avail_virtual);
+        put64(0x38, 0); // ullAvailExtendedVirtual
+        if (!e.WriteMem(e.Arg(0), b, sizeof(b))) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    // VOID GlobalMemoryStatus(LPMEMORYSTATUS): legacy layout, SIZE_T fields are 8 bytes on x64 (56 bytes).
+    ex.RegisterImport("GlobalMemoryStatus", [](X64CpuState&, X64HybridExecutor& e) {
+        if (e.Arg(0) == 0) return true;
+        const MemSnapshot m = QueryMemory();
+        uint8_t b[56] = {};
+        const uint32_t len = sizeof(b);
+        std::memcpy(b, &len, 4);
+        std::memcpy(b + 4, &m.load, 4);
+        const uint64_t f[6] = {m.total_phys, m.avail_phys, m.total_page_file, m.avail_page_file, m.total_virtual, m.avail_virtual};
+        std::memcpy(b + 8, f, sizeof(f));
+        e.WriteMem(e.Arg(0), b, sizeof(b));
+        return true;
+    });
+    // BOOL GetPhysicallyInstalledSystemMemory(PULONGLONG TotalMemoryInKilobytes)
+    ex.RegisterImport("GetPhysicallyInstalledSystemMemory", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (e.Arg(0) == 0 || !e.WriteU64(e.Arg(0), QueryMemory().total_phys / 1024)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
         Ret(cpu, 1);
         return true;
     });

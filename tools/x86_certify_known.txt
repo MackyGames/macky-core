@@ -1,0 +1,81 @@
+# Known failures of tools/x86_certify: "interp <form>" or "lifter <form>"; ctest fails only for the ones not listed here.
+# All are 8/16-bit forms the interpreter does not implement (the lifter hands 16-bit shld/shrd to the interpreter).
+# When one is implemented, the certifier says "PASSES NOW": remove it from this list.
+interp imul ax,cx,imm
+interp imul ax,cx,imm8
+interp imul si,word [m],imm
+interp imul si,word [m],imm8
+interp bt ax,cx
+interp bt si,dx
+interp bt word [m],bx
+interp bt ax,7
+interp bt ax,35
+interp bt word [m],7
+interp bt word [m],35
+interp bts ax,cx
+interp bts si,dx
+interp bts word [m],bx
+interp bts ax,7
+interp bts ax,35
+interp bts word [m],7
+interp bts word [m],35
+interp btr ax,cx
+interp btr si,dx
+interp btr word [m],bx
+interp btr ax,7
+interp btr ax,35
+interp btr word [m],7
+interp btr word [m],35
+interp btc ax,cx
+interp btc si,dx
+interp btc word [m],bx
+interp btc ax,7
+interp btc ax,35
+interp btc word [m],7
+interp btc word [m],35
+interp bsf ax,cx
+interp bsf bx,si
+interp bsf bp,word [m]
+interp bsr ax,cx
+interp bsr bx,si
+interp bsr bp,word [m]
+interp shld ax,dx,4
+interp shld ax,dx,20
+interp shld ax,dx,cl
+interp shld word [m],dx,4
+interp shld word [m],dx,20
+interp shld word [m],dx,cl
+interp shrd ax,dx,4
+interp shrd ax,dx,20
+interp shrd ax,dx,cl
+interp shrd word [m],dx,4
+interp shrd word [m],dx,20
+interp shrd word [m],dx,cl
+interp xadd al,cl
+interp cmpxchg al,cl
+interp xadd ah,bh
+interp cmpxchg ah,bh
+interp xadd byte [m],dl
+interp cmpxchg byte [m],dl
+interp xadd ax,cx
+interp cmpxchg ax,cx
+interp xchg ax,cx
+interp xadd bx,si
+interp cmpxchg bx,si
+interp xchg bx,si
+interp xadd word [m],dx
+interp cmpxchg word [m],dx
+interp xchg word [m],dx
+interp lea ax,[ecx+edx*4+127]
+lifter shld ax,dx,4
+lifter shld ax,dx,20
+lifter shld ax,dx,cl
+lifter shld word [m],dx,4
+lifter shld word [m],dx,20
+lifter shld word [m],dx,cl
+lifter shrd ax,dx,4
+lifter shrd ax,dx,20
+lifter shrd ax,dx,cl
+lifter shrd word [m],dx,4
+lifter shrd word [m],dx,20
+lifter shrd word [m],dx,cl

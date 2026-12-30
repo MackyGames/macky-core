@@ -1,6 +1,7 @@
 #pragma once
 
 #include "macky/dxgi/dxgi_types.hpp"
+#include "macky/dxgi/present_dump.hpp"
 #include "macky/gpu/gpu_device.hpp"
 
 #include <cstdint>
@@ -65,6 +66,13 @@ uint64_t ProcessPhysFootprint();
 // keeps DXGI (DXGI_ADAPTER_DESC1, EnumAdapterByLuid, ID3D12Device::GetAdapterLuid) and D3DKMT
 // (D3DKMTEnumAdapters2/3, x64_d3d12_bridge) pointing at the same adapter.
 constexpr LUID kAdapterLuid{0x00004D4Bu, 0};
+
+// DXGI_ADAPTER_DESC1::DeviceId of an Apple GPU. Metal publishes no PCI device id, and a game that
+// reads 0 calls the GPU unknown (AoM Retold's checkMinimumSpec). A stable FNV-1a of the adapter's
+// name, low 16 bits, never 0: the same Mac always reports the same id, it tells the GPUs apart and
+// it borrows no other vendor's device id. Every API that names the adapter (DXGI, D3DKMT, D3D9,
+// the registry) reads it through DxgiAdapter / HostGpuAdapterIdentity.
+uint32_t AppleGpuDeviceId(const std::string& name);
 
 // ---- Outputs: the Mac's displays, main display first ---------------------------------------
 // EnumerateOutputs() is the single display source of the x64 runtime: IDXGIOutput here and the
@@ -183,6 +191,11 @@ public:
     gpu::GpuPresenter* Presenter() const { return presenter_.get(); }
     gpu::GpuTimeline LastPresentTimeline() const { return last_present_timeline_; }
 
+    // Back buffer dump at Present (present_dump.hpp). The factory turns it on from
+    // MACKY_DUMP_PRESENT_DIR; tests pass a config. A disabled config removes it (flushing first).
+    void EnableDump(PresentDumpConfig config);
+    PresentDumper* Dumper() const { return dumper_.get(); }
+
 private:
     friend class DxgiFactory;
     DxgiSwapChain(gpu::GpuDevice& device, const DXGI_SWAP_CHAIN_DESC1& desc);
@@ -198,6 +211,7 @@ private:
     uint64_t dropped_frames_ = 0;
     gpu::GpuTimeline last_present_timeline_ = 0;
     std::unique_ptr<gpu::GpuPresenter> presenter_;
+    std::unique_ptr<PresentDumper> dumper_;   // nullptr = off (the normal case)
 };
 
 // ---- Factory ---------------------------------------------------------------------------------

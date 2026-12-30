@@ -214,16 +214,18 @@ std::string NormalizePendingText(const std::string& in) {
 
 bool ParsePendingLine(const std::string& line, std::string* key) {
     const std::string tag = Tag(line);
-    // "[x64 d3d12] pendientes: N calls to M pending entries (top: ...)": a summary of lines already
-    // counted one by one.
-    if (line.find("] pendientes") != std::string::npos) return false;
+    // "[x64 d3d12] pending summary: N calls to M pending entries (top: ...)": a summary of lines
+    // already counted one by one. The Spanish forms ("pendientes", "pendiente", "falta") are what
+    // builds before 2026-12-10 printed; they are still read so older logs parse the same.
+    if (line.find("] pending summary") != std::string::npos || line.find("] pendientes") != std::string::npos)
+        return false;
     auto done = [&](const std::string& t) {
         if (t.empty()) return false;
         if (key) *key = t;
         return true;
     };
-    // "[tag] pendiente (una vez): X" / "[tag] pendiente: X [-> 0xHRESULT]".
-    for (const char* marker : {"pendiente (una vez):", "pendiente:"}) {
+    // "[tag] pending (once): X" / "[tag] pending: X [-> 0xHRESULT]".
+    for (const char* marker : {"pending (once):", "pending:", "pendiente (una vez):", "pendiente:"}) {
         const size_t at = line.find(marker);
         if (at == std::string::npos) continue;
         std::string text = line.substr(at + std::strlen(marker));
@@ -231,17 +233,19 @@ bool ParsePendingLine(const std::string& line, std::string* key) {
         if (arrow != std::string::npos) text.resize(arrow);
         return done(Trim(text).empty() ? "" : Keyed(tag, text));
     }
-    // "[dinput8] Foo(0x1c): pendiente, ...": the function, without its arguments.
-    const size_t mid = line.find(": pendiente,");
+    // "[dinput8] Foo(0x1c): pending, ...": the function, without its arguments.
+    size_t mid = line.find(": pending,");
+    if (mid == std::string::npos) mid = line.find(": pendiente,");
     if (mid != std::string::npos) {
         std::string head = Trim(line.substr(tag.size(), mid - tag.size()));
         const size_t paren = head.find('(');
         if (paren != std::string::npos) head.resize(paren);
         return done(Trim(head).empty() ? "" : Keyed(tag, head));
     }
-    // "[registro] falta clave|valor X".
-    const std::string kRegistro = "[registro] falta ";
-    if (line.compare(0, kRegistro.size(), kRegistro) == 0) return done(Keyed(tag, line.substr(tag.size())));
+    // "[registro] missing key|value X".
+    for (const char* registro : {"[registro] missing ", "[registro] falta "}) {
+        if (line.compare(0, std::strlen(registro), registro) == 0) return done(Keyed(tag, line.substr(tag.size())));
+    }
     // x64: "stop UnsupportedImport: unsupported import KERNEL32.dll!Foo (...)" (any framing); x86:
     // "Unsupported wrapped import: X".
     const std::string low = Lower(line);
@@ -271,6 +275,7 @@ bool ParsePendingLine(const std::string& line, std::string* key) {
 bool IsPendingOrError(const std::string& line) {
     if (ParsePendingLine(line, nullptr)) return true;
     const std::string low = Lower(line);
+    // The Spanish words catch lines from guests and older builds that log in Spanish.
     for (const char* w : {"error", "fail", "falla", "falló", "fatal", "exception", "excepción", "unsupported", "crash"})
         if (low.find(w) != std::string::npos) return true;
     return false;

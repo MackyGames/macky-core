@@ -36,7 +36,12 @@ namespace {
 
 Options g_options;
 std::atomic<bool> g_clean_exit{false};
-thread_local std::string g_last_send = "ninguno"; // last HTTP status / error, for the exit log
+// Last HTTP status / error of this thread, for the exit log. Never destroyed: ExitHook runs after the
+// main thread's thread_local objects are gone.
+std::string& LastSend() {
+    static thread_local std::string* s = new std::string("none");
+    return *s;
+}
 bool g_installed = false;
 
 NSURLSession* EphemeralSession(double timeout) {
@@ -56,19 +61,19 @@ void ExitHook() {
         const std::string sha = diag::Sha256File(g_options.exe_path);
         if (sha.empty()) return;
         const RunStats st = RunUpload(g_options, sha, HttpSender(g_options.endpoint_url));
-        std::fprintf(stderr, "[cache] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
+        std::fprintf(stderr, "[cache] chunks=%u sent=%u dropped=%u queued=%u pso+=%u dir+=%llu edges+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
         if (st.still_queued > 0 || st.dropped > 0)
-            std::fprintf(stderr, "[cache] cola no vaciada: motivo=%s ultimo_envio=%s\n", *st.stop_reason ? st.stop_reason : "-", g_last_send.c_str());
+            std::fprintf(stderr, "[cache] queue not drained: reason=%s last_send=%s\n", *st.stop_reason ? st.stop_reason : "-", LastSend().c_str());
     }
 }
 
 }  // namespace
 
-Sender HttpSender(const std::string& endpoint_url) {
+Sender HttpSender(const std::string& endpoint_url, const std::string& path) {
     std::string base = endpoint_url;
     while (!base.empty() && base.back() == '/') base.pop_back();
-    const std::string url = base + "/v1/upload";
+    const std::string url = base + path;
     // One session for the whole batch: keep-alive, so TLS is negotiated once (a send cost ~1.2 s with a new session each time).
     NSURLSession* session = EphemeralSession(30.0);
     return [url, session](const std::string& body, double timeout) {
@@ -82,13 +87,14 @@ Sender HttpSender(const std::string& endpoint_url) {
             [req setValue:@"macky-cache/1" forHTTPHeaderField:@"User-Agent"];
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
             __block SendResult result = SendResult::Retry;
+            __block std::string status = "no answer"; // the handler runs on another thread: LastSend() there is not ours
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             NSURLSessionDataTask* task = [session dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse* resp, NSError* err) {
                 if (err) {
-                    g_last_send = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
+                    status = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
                 } else if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
                     const NSInteger c = ((NSHTTPURLResponse*)resp).statusCode;
-                    g_last_send = "HTTP " + std::to_string((long)c);
+                    status = "HTTP " + std::to_string((long)c);
                     if (c >= 200 && c < 300) result = SendResult::Sent;
                     else if (c == 429 || c >= 500) result = SendResult::Retry;
                     else result = SendResult::Drop;
@@ -98,11 +104,11 @@ Sender HttpSender(const std::string& endpoint_url) {
             [task resume];
             if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.5) * NSEC_PER_SEC))) != 0) {
                 [task cancel];
-                g_last_send = "tiempo agotado";
+                LastSend() = "timed out";
                 return SendResult::Retry;
             }
-            g_last_send += " en " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
-            if (result != SendResult::Retry && std::getenv("MACKY_CACHE_LOG")) std::fprintf(stderr, "[cache] envio: %s\n", g_last_send.c_str());
+            LastSend() = status + " in " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
+            if (result != SendResult::Retry && std::getenv("MACKY_CACHE_LOG")) std::fprintf(stderr, "[cache] send: %s\n", LastSend().c_str());
             return result;
         }
     };
@@ -125,15 +131,13 @@ bool Install(const Options& options) {
         std::thread([sc, exe, cb]() mutable {
             sc.exe_sha256 = diag::Sha256File(exe);
             if (sc.exe_sha256.empty()) return;
-            for (const auto& [ph, val] : {std::pair<std::string, std::string>{"{game_id}", sc.game_id}, {"{exe_sha256}", sc.exe_sha256}})
-                for (size_t p; (p = sc.base_url.find(ph)) != std::string::npos;) sc.base_url.replace(p, ph.size(), val);
-            if (!sc.base_url.empty() && sc.base_url.back() != '/') sc.base_url += '/';
+            sc.base_url = seed::ExpandSeedUrl(sc.base_url, sc.game_id, sc.exe_sha256);
             seed::StartBackgroundUpdate(sc, cb);
         }).detach();
     }
     if (options.endpoint_url.empty()) return true; // no endpoint yet: no prompt, no menu item
     @autoreleasepool {
-        if (ReadConsent(options.state_dir) == Consent::Unknown) {
+        if (options.ask_consent && ReadConsent(options.state_dir) == Consent::Unknown) {
             NSAlert* a = [[NSAlert alloc] init];
             a.messageText = MackyNS(macky::L("macky.cache.consent_title"));
             a.informativeText = MackyNS(macky::L("macky.cache.consent_body", {macky::L("macky.menu.help"), macky::L("macky.cache.menu_item")}));
@@ -163,7 +167,7 @@ bool Install(const Options& options) {
             @autoreleasepool {
                 RunStats st;
                 FlushQueue(dir, HttpSender(url), std::chrono::steady_clock::now() + std::chrono::seconds(60), &st);
-                std::fprintf(stderr, "[cache] arranque: enviados=%u descartados=%u en_cola=%u%s%s\n", st.sent, st.dropped, st.still_queued,
+                std::fprintf(stderr, "[cache] startup: sent=%u dropped=%u queued=%u%s%s\n", st.sent, st.dropped, st.still_queued,
                              *st.stop_reason ? " motivo=" : "", st.stop_reason);
             }
         }).detach();
@@ -203,9 +207,9 @@ HttpGet HttpGetter(double timeout) {
 
 void StartBackgroundUpdate(const Config& cfg, std::function<void(const Result&)> on_done) {
     const Result r = Update(cfg, HttpGetter());
-    static const char* const names[] = {"aplicada", "al dia", "RECHAZADA", "sin red", "desactivada"};
-    std::fprintf(stderr, "[semilla] %s v%llu: %s (pso+=%u dir+=%llu aristas+=%llu%s)\n", names[static_cast<int>(r.status)], (unsigned long long)r.version,
-                 r.message.c_str(), r.pso_added, (unsigned long long)r.addrs_added, (unsigned long long)r.edges_added, r.recompile ? ", recompilar dylib" : "");
+    static const char* const names[] = {"applied", "up to date", "REJECTED", "no network", "disabled"};
+    std::fprintf(stderr, "[semilla] %s v%llu: %s (pso+=%u dir+=%llu edges+=%llu%s)\n", names[static_cast<int>(r.status)], (unsigned long long)r.version,
+                 r.message.c_str(), r.pso_added, (unsigned long long)r.addrs_added, (unsigned long long)r.edges_added, r.recompile ? ", recompile dylib" : "");
     if (on_done) on_done(r);
 }
 

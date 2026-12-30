@@ -19,8 +19,10 @@
 #include "macky/win32_ui_system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -59,6 +61,27 @@ bool X64Windowing::ClientScreenRect(uint64_t hwnd, int32_t r[4]) {
     return true;
 }
 
+void X64Windowing::ResizeClient(uint64_t hwnd, int32_t cw, int32_t ch) {
+    if (cw <= 0 || ch <= 0) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        resize_ = {hwnd, cw, ch};
+        resize_pending_.store(true, std::memory_order_release);
+    }
+    windows.Wake();
+}
+
+bool X64Windowing::TakeHostResize(uint32_t tid, HostResize* out) {
+    if (!resize_pending_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    Window w;
+    const bool known = windows.Snapshot(resize_.hwnd, &w);
+    if (known && w.owner_tid != tid) return false;
+    if (!resize_pending_.exchange(false)) return false;
+    *out = resize_;
+    return known;
+}
+
 void X64Windowing::SetThreadsRunConcurrently(bool on) {
     std::lock_guard<std::mutex> lock(mu_);
     concurrent_ = on;
@@ -66,6 +89,29 @@ void X64Windowing::SetThreadsRunConcurrently(bool on) {
 bool X64Windowing::ThreadsRunConcurrently() {
     std::lock_guard<std::mutex> lock(mu_);
     return concurrent_;
+}
+
+uint64_t X64Windowing::AddGetMessageHook(GetMessageHook hook) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const uint64_t id = next_msg_hook_++;
+    msg_hooks_.emplace_back(id, std::move(hook));
+    return id;
+}
+
+void X64Windowing::RemoveGetMessageHook(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    msg_hooks_.erase(std::remove_if(msg_hooks_.begin(), msg_hooks_.end(), [id](const auto& h) { return h.first == id; }),
+                     msg_hooks_.end());
+}
+
+void X64Windowing::RunGetMessageHooks(X64HybridExecutor& e, uint32_t tid, const Message& m) {
+    std::vector<GetMessageHook> hooks;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (msg_hooks_.empty()) return;
+        for (const auto& h : msg_hooks_) hooks.push_back(h.second);
+    }
+    for (const auto& h : hooks) h(e, tid, m);   // outside the lock: a hook may add or remove hooks
 }
 
 namespace {
@@ -82,7 +128,8 @@ constexpr uint32_t kErrorAccessDenied = 5, kErrorInvalidHandle = 6, kErrorInvali
                    kErrorInvalidMenuHandle = 1401, kErrorCannotFindWndClass = 1407, kErrorClassAlreadyExists = 1410,
                    kErrorInvalidIndex = 1413, kErrorClipboardNotOpen = 1418, kErrorControlIdNotFound = 1421,
                    kErrorInvalidThreadId = 1444, kErrorNoScrollbars = 1447, kErrorResourceTypeNotFound = 1813,
-                   kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332;
+                   kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332,
+                   kErrorResourceDataNotFound = 1812, kErrorResourceLangNotFound = 1815, kErrorInvalidData = 13;
 constexpr uint64_t kHdcBase = 0x0D000000u;
 constexpr uint64_t kIconBase = 0x00C30000u;
 constexpr uint64_t kWindowStation = 0x000000A0u;
@@ -149,8 +196,11 @@ struct State {
     std::mutex mu;
     std::set<std::string> logged;
     std::map<uint32_t, uint64_t> clip_handles;   // GetClipboardData blocks the clipboard owns
-    std::map<uint64_t, std::pair<uint32_t, uint32_t>> layered; // SetLayeredWindowAttributes
+    struct LayeredAttrs { uint32_t key = 0, alpha = 0, flags = 0; };
+    std::map<uint64_t, LayeredAttrs> layered;      // SetLayeredWindowAttributes
     std::unique_ptr<PrimaryRect> primary;
+    // LoadIconW is LR_SHARED: the same module + name hands back the same HICON.
+    std::map<std::pair<uint64_t, std::string>, uint64_t> shared_icons;
 
     void LogOnce(const std::string& what) {
         std::lock_guard<std::mutex> lock(mu);
@@ -215,12 +265,15 @@ uint64_t Send(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
         m.lparam = lp;
         auto sm = c.wm().QueueSent(w.owner_tid, m);
         if (!c.s.w->ThreadsRunConcurrently()) {
-            c.s.LogOnce("SendMessage a una ventana de otro hilo (tid " + std::to_string(w.owner_tid) +
-                        "): encolado para su dueño; sin hilos concurrentes el remitente no puede esperar y recibe 0");
+            c.s.LogOnce("SendMessage to a window of another thread (tid " + std::to_string(w.owner_tid) +
+                        "): queued for its owner; without concurrent threads the sender cannot wait and gets 0");
             return 0;
         }
         uint64_t r = 0;
-        while (!sm->Wait(5, &r)) {
+        for (;;) { // the owner answers from its own message loop: it needs the executor meanwhile
+            bool answered = false;
+            c.e.RunMaybeSlow([&] { answered = sm->Wait(5, &r); }, "SendMessage");
+            if (answered) break;
             ProcessSent(c); // a thread waiting in SendMessage still answers the messages sent to it
             if (c.failed) return 0;
         }
@@ -392,9 +445,65 @@ void WriteMsg(X64HybridExecutor& e, uint64_t va, const Message& m, uint32_t time
     e.WriteMem(va, b, sizeof(b));
 }
 
+// WM_DRAWCLIPBOARD goes to the first viewer of the chain (each viewer forwards it to the next one).
+void NotifyClipboardViewers(Ctx& c) {
+    const std::vector<uint64_t> v = c.s.w->clipboard.Viewers();
+    if (v.empty()) return;
+    Message m;
+    m.hwnd = v.front();
+    m.message = WM_DRAWCLIPBOARD;
+    m.time = static_cast<uint32_t>(c.e.VirtualMicros() / 1000);
+    c.s.w->input.CursorPos(&m.pt_x, &m.pt_y);
+    c.wm().PostToWindow(c.tid, m);
+}
+
+// Another Mac app copied since the guest last looked: the viewer chain hears of it, as on Windows.
+// Reads the host counter at most every Clipboard::kHostPollMs and only while a viewer exists.
+void PollHostClipboard(Ctx& c) {
+    Clipboard& cb = c.s.w->clipboard;
+    if (cb.Viewers().empty()) return;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    if (!cb.HostPollDue(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()))) return;
+    if (cb.TakeHostChange(c.wm().Hooks())) NotifyClipboardViewers(c);
+}
+
+// X64Windowing::ResizeClient, on the thread that owns the window.
+void ApplyHostResize(Ctx& c) {
+    X64Windowing::HostResize r;
+    if (!c.s.w->TakeHostResize(c.tid, &r)) return;
+    {
+        std::lock_guard<std::mutex> lock(c.wm().Mutex());
+        Window* w = c.wm().FindLocked(r.hwnd);
+        if (!w || (w->ClientW() == r.cw && w->ClientH() == r.ch)) return;
+        w->w += r.cw - w->ClientW();
+        w->h += r.ch - w->ClientH();
+        if (w->visible) w->invalid = true;
+    }
+    Send(c, r.hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    Send(c, r.hwnd, WM_SIZE, 0, WindowManager::SizeLParam(r.cw, r.ch));
+    Send(c, r.hwnd, WM_EXITSIZEMOVE, 0, 0);
+}
+
 bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Message& m) {
+    PollHostClipboard(c);
+    ApplyHostResize(c);
+    // The host reads this counter to tell a guest that still pumps messages from a hung one.
+    if (c.wm().HasVisibleWindow(c.tid)) c.s.w->NoteMessagePump();
     // WM_MOUSELEAVE reaches a window only while TrackMouseEvent asked for it (the model's tracking).
     return c.wm().NextMessage(c.tid, filter, lo, hi, remove, c.e.VirtualMicros(), &c.s.w->input, m);
+}
+
+// A hardware mouse message leaving the queue (PeekMessage PM_REMOVE / GetMessage): as on Windows, the window
+// under the pointer is hit-tested and picks the cursor first, WM_NCHITTEST (screen point) and then WM_SETCURSOR
+// (wParam = that window, LOWORD(lParam) = the hit code, HIWORD(lParam) = the mouse message), unless a window
+// captured the mouse (Microsoft Learn, WM_SETCURSOR and WM_NCHITTEST). Wheel messages do not move the pointer.
+void SendCursorMessages(Ctx& c, const Message& m) {
+    if (!m.hw || m.message < WM_MOUSEMOVE || m.message > 0x020D || m.message == WM_MOUSEWHEEL) return;
+    if (c.wm().Capture()) return;
+    const uint64_t pt = (static_cast<uint64_t>(static_cast<uint16_t>(m.pt_y)) << 16) | static_cast<uint16_t>(m.pt_x);
+    const uint64_t ht = Send(c, m.hwnd, WM_NCHITTEST, 0, pt);
+    if (c.failed) return;
+    Send(c, m.hwnd, WM_SETCURSOR, m.hwnd, (static_cast<uint64_t>(m.message) << 16) | (ht & 0xFFFF));
 }
 
 uint64_t FilterArg(uint64_t h) { return (h == ~0ull || h == 0xFFFFFFFFull) ? ~0ull : h; }
@@ -412,6 +521,206 @@ std::vector<uint8_t> UserSid() {
     return sid;
 }
 
+// The class name of a window of the model, or of the two fixed windows (desktop "#32769", shell "Progman").
+bool WindowClassName(Ctx& c, uint64_t hwnd, std::string* out) {
+    if (hwnd == X64Windowing::kDesktopHwnd) { *out = "#32769"; return true; }
+    if (hwnd == X64Windowing::kShellHwnd) { *out = "Progman"; return true; }
+    Window w;
+    if (!c.wm().Snapshot(hwnd, &w)) return false;
+    WndClass k;
+    *out = c.wm().FindClass(w.class_key, false, &k) && !k.name_utf8.empty() ? k.name_utf8 : w.class_key;
+    return true;
+}
+
+// Title of the two fixed windows: Progman is "Program Manager", the desktop has none.
+bool FixedWindowText(uint64_t hwnd, std::u16string* out) {
+    if (hwnd == X64Windowing::kShellHwnd) { *out = u"Program Manager"; return true; }
+    if (hwnd == X64Windowing::kDesktopHwnd) { out->clear(); return true; }
+    return false;
+}
+
+// Top-level windows, topmost first: the model keeps them bottom to top (BringToTop moves one last); Progman is below all.
+std::vector<uint64_t> TopLevelZOrder(Ctx& c) {
+    std::vector<uint64_t> v = c.wm().TopLevelWindows();
+    std::reverse(v.begin(), v.end());
+    v.push_back(X64Windowing::kShellHwnd);
+    return v;
+}
+
+// Children of `parent`, topmost first (a later sibling is above an earlier one); the shell window has none.
+std::vector<uint64_t> ChildrenZOrder(Ctx& c, uint64_t parent) {
+    std::vector<uint64_t> v;
+    if (parent != X64Windowing::kShellHwnd) v = c.wm().Children(parent);
+    std::reverse(v.begin(), v.end());
+    return v;
+}
+
+// Calls fn(hwnd, lparam) for each window of `list` (and with `descend` for each one's children, depth first) while it
+// returns nonzero; a window destroyed meanwhile is skipped. False when a callback returned FALSE, when the guest call failed
+// or when the list was empty; true only when at least one window was enumerated and all callbacks returned TRUE.
+bool EnumWindowList(Ctx& c, const std::vector<uint64_t>& list, uint64_t fn, uint64_t lparam, bool descend) {
+    bool any = false;
+    std::function<bool(const std::vector<uint64_t>&)> walk = [&](const std::vector<uint64_t>& v) {
+        for (uint64_t h : v) {
+            if (h != X64Windowing::kShellHwnd && !c.wm().Exists(h)) continue;
+            any = true;
+            const uint64_t r = c.e.CallGuest(fn, {h, lparam});
+            if (c.e.GuestCallFailed()) { c.failed = true; return false; }
+            if ((r & 0xFFFFFFFFull) == 0) return false;
+            if (descend && h != X64Windowing::kShellHwnd && !walk(ChildrenZOrder(c, h))) return false;
+        }
+        return true;
+    };
+    return walk(list) && any;
+}
+
+
+
+// ---- PE resources of a module mapped in guest memory (FindResourceW / LoadResource) -------------
+// hModule is the image base: IMAGE_DOS_HEADER, IMAGE_NT_HEADERS (PE32 or PE32+), data directory 2
+// (IMAGE_DIRECTORY_ENTRY_RESOURCE), then the type / name / language tree of
+// IMAGE_RESOURCE_DIRECTORY (16 bytes + 8-byte entries; high bit of Name = string offset, of
+// OffsetToData = subdirectory) ending in an IMAGE_RESOURCE_DATA_ENTRY (RVA, Size).
+// A name is a MAKEINTRESOURCE id (<= 0xFFFF), "#<decimal>" (an id, as FindResource parses it) or a
+// string compared without case. Language: neutral, then en-US, then the first (one language is
+// what game executables carry; AoMRT_s.exe has 0x0409 only).
+struct ResName {
+    bool is_id = true;
+    uint32_t id = 0;
+    std::u16string upper;
+};
+
+char16_t UpperW(char16_t ch) { return (ch >= u'a' && ch <= u'z') ? static_cast<char16_t>(ch - 32) : ch; }
+
+ResName ResNameArg(const X64HybridExecutor& e, uint64_t v) {
+    ResName n;
+    if (v <= 0xFFFF) { n.id = static_cast<uint32_t>(v); return n; }
+    std::u16string str = ReadW(e, v, 256);
+    if (!str.empty() && str[0] == u'#') {
+        uint32_t id = 0;
+        for (size_t i = 1; i < str.size() && str[i] >= u'0' && str[i] <= u'9'; ++i) id = id * 10u + (str[i] - u'0');
+        n.id = id & 0xFFFFu;
+        return n;
+    }
+    n.is_id = false;
+    for (char16_t ch : str) n.upper.push_back(UpperW(ch));
+    return n;
+}
+
+std::string ResNameKey(const ResName& n) {
+    return n.is_id ? "#" + std::to_string(n.id) : Utf16ToUtf8(n.upper);
+}
+
+// Entry of directory `dir` (offset in the resource section) matching `name`; *sub = its OffsetToData.
+bool FindResEntry(const X64HybridExecutor& e, uint64_t rsrc, uint32_t dir, const ResName& name, uint32_t* sub) {
+    uint16_t named = 0, ids = 0;
+    if (!e.ReadMem(rsrc + dir + 12, &named, 2) || !e.ReadMem(rsrc + dir + 14, &ids, 2)) return false;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(named) + ids; ++i) {
+        uint32_t nm = 0, od = 0;
+        if (!e.ReadU32(rsrc + dir + 16 + 8 * i, nm) || !e.ReadU32(rsrc + dir + 20 + 8 * i, od)) return false;
+        bool match = false;
+        if (nm & 0x80000000u) {
+            if (name.is_id) continue;
+            const uint64_t q = rsrc + (nm & 0x7FFFFFFFu);
+            uint16_t len = 0;
+            if (!e.ReadMem(q, &len, 2) || len != name.upper.size()) continue;
+            std::u16string str(len, 0);
+            if (len && !e.ReadMem(q + 2, str.data(), 2u * len)) continue;
+            match = true;
+            for (size_t k = 0; k < str.size() && match; ++k) match = UpperW(str[k]) == name.upper[k];
+        } else {
+            match = name.is_id && nm == name.id;
+        }
+        if (match) { *sub = od; return true; }
+    }
+    return false;
+}
+
+// FindResourceW + LoadResource + SizeofResource. 0 on success, else the Win32 error code.
+uint32_t FindModuleResource(const X64HybridExecutor& e, uint64_t base, uint32_t type, const ResName& name,
+                            uint64_t* data_va, uint32_t* size) {
+    uint16_t mz = 0;
+    uint32_t lfanew = 0, pe = 0;
+    if (!e.ReadMem(base, &mz, 2) || mz != 0x5A4D || !e.ReadU32(base + 0x3C, lfanew) || !e.ReadU32(base + lfanew, pe) ||
+        pe != 0x00004550u)
+        return kErrorResourceDataNotFound;
+    const uint64_t opt = base + lfanew + 24;
+    uint16_t magic = 0;
+    if (!e.ReadMem(opt, &magic, 2) || (magic != 0x20B && magic != 0x10B)) return kErrorResourceDataNotFound;
+    const uint64_t dd = opt + (magic == 0x20B ? 112 : 96);
+    uint32_t num_dirs = 0, rva = 0, rsize = 0;
+    if (!e.ReadU32(opt + (magic == 0x20B ? 108 : 92), num_dirs) || num_dirs < 3 || !e.ReadU32(dd + 16, rva) ||
+        !e.ReadU32(dd + 20, rsize) || rva == 0 || rsize == 0)
+        return kErrorResourceDataNotFound;
+    const uint64_t rsrc = base + rva;
+    ResName t;
+    t.id = type;
+    uint32_t od = 0;
+    if (!FindResEntry(e, rsrc, 0, t, &od) || !(od & 0x80000000u)) return kErrorResourceTypeNotFound;
+    const uint32_t names = od & 0x7FFFFFFFu;
+    if (!FindResEntry(e, rsrc, names, name, &od) || !(od & 0x80000000u)) return kErrorResourceNameNotFound;
+    const uint32_t langs = od & 0x7FFFFFFFu;
+    uint32_t leaf = 0;
+    bool found = false;
+    for (uint32_t lang : {0u, 0x0409u}) {
+        ResName l;
+        l.id = lang;
+        if (FindResEntry(e, rsrc, langs, l, &leaf)) { found = true; break; }
+    }
+    if (!found) {   // the first language
+        uint16_t named = 0, ids = 0;
+        e.ReadMem(rsrc + langs + 12, &named, 2);
+        e.ReadMem(rsrc + langs + 14, &ids, 2);
+        if (named + ids == 0 || !e.ReadU32(rsrc + langs + 20, leaf)) return kErrorResourceLangNotFound;
+    }
+    if (leaf & 0x80000000u) return kErrorResourceDataNotFound;
+    uint32_t data_rva = 0, data_size = 0;
+    if (!e.ReadU32(rsrc + leaf, data_rva) || !e.ReadU32(rsrc + leaf + 4, data_size)) return kErrorResourceDataNotFound;
+    *data_va = base + data_rva;
+    *size = data_size;
+    return 0;
+}
+
+// LookupIconIdFromDirectoryEx(GRPICONDIR, fIcon TRUE, cx, cy, LR_DEFAULTCOLOR): the entry whose size
+// is closest to cx x cy (|dw| + |dh|; width / height 0 mean 256), then the one whose color depth is
+// closest to the screen's (32 bits). Wine user32/cursoricon.c CURSORICON_FindBestIcon (LoadIcon goes
+// through LR_DEFAULTSIZE: SM_CXICON x SM_CYICON) and CURSORICON_GetResIconEntry (0 = 256). 0: none.
+uint16_t BestIconId(const std::vector<uint8_t>& dir, uint32_t cx, uint32_t cy) {
+    if (dir.size() < 6) return 0;
+    const uint16_t type = static_cast<uint16_t>(dir[2] | (dir[3] << 8));
+    const uint16_t count = static_cast<uint16_t>(dir[4] | (dir[5] << 8));
+    if (type != 1 || count == 0 || dir.size() < 6u + 14u * count) return 0;
+    auto entry = [&](uint32_t i, uint32_t* w, uint32_t* h, uint32_t* bits, uint16_t* id) {
+        const uint8_t* p = dir.data() + 6 + 14 * i;
+        *w = p[0] ? p[0] : 256u;
+        *h = p[1] ? p[1] : 256u;
+        *bits = static_cast<uint32_t>(p[6] | (p[7] << 8));
+        if (*bits == 0 && p[2]) {   // wBitCount 0: from bColorCount
+            *bits = 1;
+            while ((1u << *bits) < p[2]) ++*bits;
+        }
+        *id = static_cast<uint16_t>(p[12] | (p[13] << 8));
+    };
+    auto diff = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
+    uint32_t best_size = UINT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t w, h, bits;
+        uint16_t id;
+        entry(i, &w, &h, &bits, &id);
+        best_size = std::min(best_size, diff(w, cx) + diff(h, cy));
+    }
+    uint32_t best_color = UINT32_MAX;
+    uint16_t best = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t w, h, bits;
+        uint16_t id;
+        entry(i, &w, &h, &bits, &id);
+        if (diff(w, cx) + diff(h, cy) != best_size) continue;
+        if (diff(bits, 32) < best_color) { best_color = diff(bits, 32); best = id; }
+    }
+    return best;
+}
+
 } // namespace
 
 std::shared_ptr<X64Windowing> X64WindowingOf(const X64HybridExecutor& ex) {
@@ -423,6 +732,7 @@ std::shared_ptr<X64Windowing> X64WindowingOf(const X64HybridExecutor& ex) {
 std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex) {
     auto st = std::make_shared<State>();
     st->w = std::make_shared<X64Windowing>();
+    st->w->SetThreadsRunConcurrently(ex.ThreadMode() == X64ThreadMode::Concurrent);
     {
         std::lock_guard<std::mutex> lock(g_of_mu);
         g_of[&ex] = st->w;
@@ -685,6 +995,21 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             {
                 std::lock_guard<std::mutex> lock(c.wm().Mutex());
                 Window* w = c.wm().FindLocked(h);
+                if (!w && (h == X64Windowing::kShellHwnd || h == X64Windowing::kDesktopHwnd)) {
+                    // A window of the shell process: its style is readable, the rest is not (another process) and nothing
+                    // can be changed (ERROR_ACCESS_DENIED). Progman and the desktop are WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS |
+                    // WS_CLIPCHILDREN with no extended style, id, user data or owner.
+                    if (set || idx == GWLP_WNDPROC) { SetLastError(c.cpu, c.e, kErrorAccessDenied); Ret(c.cpu, 0); return true; }
+                    if (idx != GWL_STYLE && idx != GWL_EXSTYLE && idx != GWLP_ID && idx != GWLP_USERDATA && idx != GWLP_HINSTANCE &&
+                        idx != GWLP_HWNDPARENT) {
+                        SetLastError(c.cpu, c.e, kErrorInvalidIndex);
+                        Ret(c.cpu, 0);
+                        return true;
+                    }
+                    SetLastError(c.cpu, c.e, 0);
+                    Ret(c.cpu, idx == GWL_STYLE ? 0x96000000ull : 0);
+                    return true;
+                }
                 if (!w) {
                     SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
                     Ret(c.cpu, 0);
@@ -728,6 +1053,11 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     reg("SetWindowLongPtrW", window_long(true, true));
     reg("GetWindowLongW", window_long(false, false));
     reg("SetWindowLongW", window_long(true, false));
+    // The ANSI entries differ only in how messages are translated for the window procedure; the stored values are the same.
+    reg("GetWindowLongPtrA", window_long(false, true));
+    reg("SetWindowLongPtrA", window_long(true, true));
+    reg("GetWindowLongA", window_long(false, false));
+    reg("SetWindowLongA", window_long(true, false));
 
     // BOOL GetWindowPlacement(HWND, WINDOWPLACEMENT*): length, flags, showCmd, ptMinPosition,
     // ptMaxPosition, rcNormalPosition (screen = workspace here: no taskbar).
@@ -756,6 +1086,12 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     // int GetWindowTextW(hWnd, lpString, nMaxCount) / BOOL SetWindowTextW(hWnd, lpString): through
     // WM_GETTEXT / WM_SETTEXT, as for a window of this process.
     reg("GetWindowTextW", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { // a window of the shell process: its title is read directly
+            const auto max = static_cast<int32_t>(A(c, 2));
+            Ret(c.cpu, max > 0 ? WriteW(c.e, A(c, 1), fixed, static_cast<uint64_t>(max)) : 0);
+            return true;
+        }
         if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
         const auto max = static_cast<int32_t>(A(c, 2));
         Ret(c.cpu, max > 0 ? Send(c, A(c, 0), WM_GETTEXT, static_cast<uint64_t>(max), A(c, 1)) : 0);
@@ -784,6 +1120,229 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, 0);
         return true;
     });
+    // ---- window queries (AoMRT_s.exe's anti-tamper thread 0x1020 resolves GetShellWindow, GetWindowThreadProcessId,
+    // IsWindowVisible, GetParent... by name hash from the user32 export table) ----
+    // HWND GetShellWindow(): the desktop shell's window (Progman); a fixed handle of the shell process.
+    reg("GetShellWindow", [](Ctx& c) { Ret(c.cpu, X64Windowing::kShellHwnd); return true; });
+    // DWORD GetWindowThreadProcessId(HWND, LPDWORD pid): the creating thread (and process) of the window. The desktop and the
+    // shell window belong to the shell process (explorer), not to the guest. An invalid handle returns 0 and leaves *pid alone.
+    reg("GetWindowThreadProcessId", [A](Ctx& c) {
+        const uint64_t hwnd = A(c, 0);
+        uint32_t tid = 0, pid = 0;
+        if (hwnd == X64Windowing::kShellHwnd || hwnd == X64Windowing::kDesktopHwnd) {
+            tid = X64Windowing::kShellThreadId;
+            pid = X64Windowing::kShellProcessId;
+        } else {
+            Window w;
+            if (!c.wm().Snapshot(hwnd, &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+            tid = w.owner_tid ? w.owner_tid : X64HybridExecutor::kGuestThreadId;
+            pid = X64HybridExecutor::kGuestProcessId;
+        }
+        if (A(c, 1)) c.e.WriteU32(A(c, 1), pid);
+        Ret(c.cpu, tid);
+        return true;
+    });
+    // BOOL IsWindowVisible(HWND): WS_VISIBLE on the window and on every ancestor (the desktop and the shell window are visible).
+    reg("IsWindowVisible", [A](Ctx& c) {
+        uint64_t h = A(c, 0);
+        if (h == X64Windowing::kShellHwnd || h == X64Windowing::kDesktopHwnd) { Ret(c.cpu, 1); return true; }
+        bool vis = false;
+        for (int i = 0; i < 64 && h; ++i) {
+            Window w;
+            if (!c.wm().Snapshot(h, &w)) { vis = false; break; }
+            vis = w.visible;
+            if (!vis || !(w.style & WS_CHILD)) break;
+            h = w.parent;
+        }
+        Ret(c.cpu, vis ? 1 : 0);
+        return true;
+    });
+    // BOOL IsWindowEnabled(HWND) / IsZoomed(HWND)
+    reg("IsWindowEnabled", [A](Ctx& c) {
+        Window w;
+        Ret(c.cpu, c.wm().Snapshot(A(c, 0), &w) && w.enabled ? 1 : 0);
+        return true;
+    });
+    reg("IsZoomed", [A](Ctx& c) { // ShowWindow does not track maximize here, so WS_MAXIMIZE (SetWindowLong) counts too
+        Window w;
+        Ret(c.cpu, c.wm().Snapshot(A(c, 0), &w) && (w.state == SIZE_MAXIMIZED || (w.style & WS_MAXIMIZE)) ? 1 : 0);
+        return true;
+    });
+    // HWND GetParent(HWND): the parent of a child window, the owner of a popup; NULL for any other top-level window.
+    reg("GetParent", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) {
+            if (A(c, 0) == X64Windowing::kShellHwnd || A(c, 0) == X64Windowing::kDesktopHwnd) { Ret(c.cpu, 0); return true; }
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Ret(c.cpu, (w.style & WS_CHILD) ? w.parent : (w.style & WS_POPUP) ? w.owner : 0);
+        return true;
+    });
+    // HWND GetAncestor(HWND, UINT): GA_PARENT (1, the desktop for a top-level window), GA_ROOT (2), GA_ROOTOWNER (3).
+    reg("GetAncestor", [A](Ctx& c) {
+        Window w;
+        const uint32_t flag = static_cast<uint32_t>(A(c, 1));
+        if (!c.wm().Snapshot(A(c, 0), &w) || flag < 1 || flag > 3) { Ret(c.cpu, 0); return true; }
+        uint64_t h = A(c, 0);
+        if (flag == 1) { Ret(c.cpu, (w.style & WS_CHILD) ? w.parent : X64Windowing::kDesktopHwnd); return true; }
+        for (int i = 0; i < 64; ++i) { // GA_ROOT follows child parents; GA_ROOTOWNER follows owners too
+            Window cur;
+            if (!c.wm().Snapshot(h, &cur)) break;
+            const uint64_t up = (cur.style & WS_CHILD) ? cur.parent : flag == 3 ? cur.owner : 0;
+            if (!up || !c.wm().Exists(up)) break;
+            h = up;
+        }
+        Ret(c.cpu, h);
+        return true;
+    });
+    // HWND GetWindow(HWND, UINT): GW_HWNDFIRST 0, GW_HWNDLAST 1, GW_HWNDNEXT 2, GW_HWNDPREV 3, GW_OWNER 4, GW_CHILD 5.
+    // Siblings in creation order (the window model keeps no separate z-order for them).
+    reg("GetWindow", [A](Ctx& c) {
+        Window w;
+        const uint32_t cmd = static_cast<uint32_t>(A(c, 1));
+        if (!c.wm().Snapshot(A(c, 0), &w) || cmd > 5) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        if (cmd == 4) { Ret(c.cpu, w.owner); return true; }
+        if (cmd == 5) {
+            const auto kids = c.wm().Children(A(c, 0));
+            Ret(c.cpu, kids.empty() ? 0 : kids.front());
+            return true;
+        }
+        const std::vector<uint64_t> sib = (w.style & WS_CHILD) ? c.wm().Children(w.parent) : c.wm().TopLevelWindows();
+        const auto it = std::find(sib.begin(), sib.end(), A(c, 0));
+        uint64_t r = 0;
+        if (it != sib.end()) {
+            if (cmd == 0) r = sib.front();
+            else if (cmd == 1) r = sib.back();
+            else if (cmd == 2) r = std::next(it) == sib.end() ? 0 : *std::next(it);
+            else r = it == sib.begin() ? 0 : *std::prev(it);
+        }
+        Ret(c.cpu, r);
+        return true;
+    });
+    // HWND GetTopWindow(HWND): the first child of the window (GetWindow GW_CHILD), or with NULL the first top-level
+    // window. A window without children returns NULL; an invalid handle also sets ERROR_INVALID_WINDOW_HANDLE.
+    reg("GetTopWindow", [A](Ctx& c) {
+        if (A(c, 0) == 0) {
+            const auto tops = c.wm().TopLevelWindows();
+            Ret(c.cpu, tops.empty() ? 0 : tops.front());
+            return true;
+        }
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const auto kids = c.wm().Children(A(c, 0));
+        Ret(c.cpu, kids.empty() ? 0 : kids.front());
+        return true;
+    });
+    // ---- window enumeration and class names (AoMRT_s.exe's anti-tamper thread 0x1028 resolves EnumWindows by the FNV-1a hash
+    // 0xd2be6263b1398dbd from the user32 export table and tail-jumps to it: a miss is rip 0) ----
+    // int GetClassNameW/A(HWND, LPWSTR/LPSTR, int nMaxCount): the registered class name (the desktop is "#32769", the
+    // shell window "Progman"), truncated to nMaxCount - 1 characters plus NUL; returns the characters copied. An invalid
+    // handle leaves ERROR_INVALID_WINDOW_HANDLE and returns 0.
+    auto class_name = [A](bool wide) {
+        return [A, wide](Ctx& c) {
+            std::string name;
+            if (!WindowClassName(c, A(c, 0), &name)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+            const auto max = static_cast<int32_t>(A(c, 2));
+            if (max <= 0 || !A(c, 1)) { Ret(c.cpu, 0); return true; }
+            if (wide) {
+                Ret(c.cpu, WriteW(c.e, A(c, 1), Utf8ToUtf16(name), static_cast<uint64_t>(max)));
+            } else {
+                if (name.size() > static_cast<size_t>(max - 1)) name.resize(static_cast<size_t>(max - 1));
+                c.e.WriteMem(A(c, 1), name.c_str(), name.size() + 1);
+                Ret(c.cpu, name.size());
+            }
+            return true;
+        };
+    };
+    reg("GetClassNameW", class_name(true));
+    reg("GetClassNameA", class_name(false));
+    // BOOL EnumWindows(WNDENUMPROC, LPARAM): every top-level window, topmost first (the guest's windows, then the shell's
+    // Progman at the bottom), as BOOL CALLBACK(HWND, LPARAM) until one returns FALSE (the result is then FALSE too). The
+    // list is a snapshot; a window destroyed by an earlier callback is skipped. NULL callback: ERROR_INVALID_PARAMETER.
+    reg("EnumWindows", [A](Ctx& c) {
+        if (!A(c, 0)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, EnumWindowList(c, TopLevelZOrder(c), A(c, 0), A(c, 1), false) ? 1 : 0);
+        return true;
+    });
+    // BOOL EnumChildWindows(HWND parent, WNDENUMPROC, LPARAM): the children of `parent` and, depth first, their own
+    // children (topmost sibling first). A NULL or desktop parent is EnumWindows. The result is FALSE when a callback
+    // stopped it and also when there was nothing to enumerate (ERROR_SUCCESS then).
+    reg("EnumChildWindows", [A](Ctx& c) {
+        const uint64_t parent = A(c, 0);
+        if (!A(c, 1)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (!parent || parent == X64Windowing::kDesktopHwnd) {
+            Ret(c.cpu, EnumWindowList(c, TopLevelZOrder(c), A(c, 1), A(c, 2), false) ? 1 : 0);
+            return true;
+        }
+        if (parent != X64Windowing::kShellHwnd && !c.wm().Exists(parent)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Ret(c.cpu, EnumWindowList(c, ChildrenZOrder(c, parent), A(c, 1), A(c, 2), true) ? 1 : 0);
+        return true;
+    });
+    // BOOL EnumThreadWindows(DWORD tid, WNDENUMPROC, LPARAM): the non-child windows created by that thread (the shell's
+    // thread owns Progman). FALSE when a callback stopped it and when the thread owns none; tid 0 is
+    // ERROR_INVALID_THREAD_ID.
+    reg("EnumThreadWindows", [A](Ctx& c) {
+        const auto tid = static_cast<uint32_t>(A(c, 0));
+        if (!A(c, 1)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (tid == 0) { SetLastError(c.cpu, c.e, kErrorInvalidThreadId); Ret(c.cpu, 0); return true; }
+        std::vector<uint64_t> mine;
+        for (uint64_t h : TopLevelZOrder(c)) {
+            uint32_t owner = X64Windowing::kShellThreadId;
+            if (h != X64Windowing::kShellHwnd) {
+                Window w;
+                if (!c.wm().Snapshot(h, &w)) continue;
+                owner = w.owner_tid ? w.owner_tid : X64HybridExecutor::kGuestThreadId;
+            }
+            if (owner == tid) mine.push_back(h);
+        }
+        Ret(c.cpu, EnumWindowList(c, mine, A(c, 1), A(c, 2), false) ? 1 : 0);
+        return true;
+    });
+    // int GetWindowTextLengthW/A(HWND) and int GetWindowTextA(HWND, LPSTR, int): through the title of the window model
+    // (A: the title as UTF-8 bytes, always NUL-terminated within nMaxCount).
+    reg("GetWindowTextLengthW", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { Ret(c.cpu, fixed.size()); return true; }
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, w.title.size());
+        return true;
+    });
+    reg("GetWindowTextLengthA", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { Ret(c.cpu, Utf16ToUtf8(fixed).size()); return true; }
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, Utf16ToUtf8(w.title).size());
+        return true;
+    });
+    reg("GetWindowTextA", [A](Ctx& c) {
+        Window w;
+        const auto max = static_cast<int32_t>(A(c, 2));
+        const bool fixed = FixedWindowText(A(c, 0), &w.title);
+        if (!fixed && !c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        if (max <= 0 || !A(c, 1)) { Ret(c.cpu, 0); return true; }
+        std::string t = Utf16ToUtf8(w.title);
+        if (t.size() > static_cast<size_t>(max - 1)) t.resize(static_cast<size_t>(max - 1));
+        c.e.WriteMem(A(c, 1), t.c_str(), t.size() + 1);
+        Ret(c.cpu, t.size());
+        return true;
+    });
+    // LRESULT CallWindowProcW/A(WNDPROC prev, HWND, UINT, WPARAM, LPARAM): runs the previous window procedure (a guest
+    // function) on the message; a NULL procedure does nothing and returns 0.
+    auto call_window_proc = [A](Ctx& c) {
+        if (!A(c, 0)) { Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, CallProc(c, A(c, 0), A(c, 1), static_cast<uint32_t>(A(c, 2)), A(c, 3), A(c, 4)));
+        return true;
+    };
+    reg("CallWindowProcW", call_window_proc);
+    reg("CallWindowProcA", call_window_proc);
     // BOOL EnableWindow(hWnd, bEnable): nonzero when the window was disabled before.
     reg("EnableWindow", [A](Ctx& c) {
         bool was_disabled = false, changed = false;
@@ -847,8 +1406,28 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         }
         {
             std::lock_guard<std::mutex> lock(c.s.mu);
-            c.s.layered[w.hwnd] = {static_cast<uint32_t>(A(c, 1)), static_cast<uint32_t>(A(c, 2) & 0xFF)};
+            c.s.layered[w.hwnd] = {static_cast<uint32_t>(A(c, 1)), static_cast<uint32_t>(A(c, 2) & 0xFF), static_cast<uint32_t>(A(c, 3))};
         }
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL GetLayeredWindowAttributes(HWND, COLORREF* crKey, BYTE* bAlpha, DWORD* dwFlags): what SetLayeredWindowAttributes
+    // stored. FALSE with ERROR_INVALID_PARAMETER when the window is not layered or nothing was set (also the shell's windows).
+    reg("GetLayeredWindowAttributes", [A](Ctx& c) {
+        Window w;
+        const bool fixed = A(c, 0) == X64Windowing::kShellHwnd || A(c, 0) == X64Windowing::kDesktopHwnd;
+        if (!fixed && !c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        State::LayeredAttrs a;
+        bool have = false;
+        if (!fixed && (w.ex_style & WS_EX_LAYERED)) {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            const auto it = c.s.layered.find(w.hwnd);
+            if (it != c.s.layered.end()) { a = it->second; have = true; }
+        }
+        if (!have) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (A(c, 1)) c.e.WriteU32(A(c, 1), a.key);
+        if (A(c, 2)) c.e.WriteMem(A(c, 2), &a.alpha, 1);
+        if (A(c, 3)) c.e.WriteU32(A(c, 3), a.flags);
         Ret(c.cpu, 1);
         return true;
     });
@@ -904,10 +1483,15 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         ProcessSent(c);
         if (c.failed) return false;
         Message m;
-        if (!Next(c, FilterArg(A(c, 1)), static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)),
-                  (A(c, 4) & PM_REMOVE) != 0, m)) {
+        const bool remove = (A(c, 4) & PM_REMOVE) != 0;
+        if (!Next(c, FilterArg(A(c, 1)), static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), remove, m)) {
             Ret(c.cpu, 0);
             return true;
+        }
+        if (remove) {
+            SendCursorMessages(c, m);
+            if (c.failed) return false;
+            c.s.w->RunGetMessageHooks(c.e, c.tid, m);
         }
         WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
         Ret(c.cpu, 1);
@@ -929,22 +1513,31 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             if (c.failed) return false;
             Message m;
             if (Next(c, filter, static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), true, m)) {
+                SendCursorMessages(c, m);
+                if (c.failed) return false;
+                c.s.w->RunGetMessageHooks(c.e, c.tid, m);
                 WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
                 Ret(c.cpu, m.message == WM_QUIT ? 0 : 1);
                 return true;
             }
             const uint64_t due = c.wm().NextTimerDue(c.tid);
             if (due != UINT64_MAX) {
-                const uint64_t now = c.e.VirtualMicros();
-                if (due > now) c.e.AdvanceVirtualClock(due - now);
+                // kDeterministic jumps to the timer; kWallSync sleeps on the host instead of spinning.
+                if (due > c.e.VirtualMicros()) c.e.IdleUntil(due);
                 continue;
             }
+            if (c.e.StopRequested()) { // the host wants the run over: do not wait for messages that never come
+                c.e.StopRun(X64StopReason::HostStop, "GetMessageW: stop requested by the host");
+                Ret(c.cpu, 0);
+                return true;
+            }
             if (c.wm().Hooks().create || c.s.w->ThreadsRunConcurrently()) {
-                c.wm().WaitForWork(c.tid, 50);
+                if (c.e.ThreadMode() == X64ThreadMode::Concurrent) c.e.RunMaybeSlow([&] { c.wm().WaitForWork(c.tid, 50); }, "GetMessageW");
+                else c.wm().WaitForWork(c.tid, 50);
                 continue;
             }
             c.e.StopRun(X64StopReason::ShimFailed,
-                        "GetMessageW: cola vacía sin anfitrión, sin temporizadores ni otros hilos (esperaría para siempre)");
+                        "GetMessageW: empty queue with no host, no timers and no other threads (would wait forever)");
             Ret(c.cpu, 0);
             return true;
         }
@@ -1023,14 +1616,41 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     // ---- dialog boxes from templates: not modelled, they fail as for a missing template ----
     auto pending = [](const char* what, uint64_t ret, uint32_t err) {
         return [what, ret, err](Ctx& c) {
-            c.s.LogOnce(std::string("pendiente: ") + what);
+            c.s.LogOnce(std::string("pending: ") + what);
             if (err) SetLastError(c.cpu, c.e, err);
             Ret(c.cpu, ret);
             return true;
         };
     };
-    reg("DialogBoxParamW", pending("DialogBoxParamW (plantillas de diálogo)", ~0ull, kErrorResourceNameNotFound));
-    reg("DialogBoxIndirectParamW", pending("DialogBoxIndirectParamW (plantillas de diálogo)", ~0ull, kErrorInvalidParameter));
+    reg("DialogBoxParamW", pending("DialogBoxParamW (dialog templates)", ~0ull, kErrorResourceNameNotFound));
+    // The pending line names the dialog (caption of the DLGTEMPLATE / DLGTEMPLATEEX) and the caller, so a run shows which
+    // dialog the guest wanted.
+    reg("DialogBoxIndirectParamW", [](Ctx& c) {
+        const uint64_t t = c.e.Arg(1);
+        std::u16string caption;
+        uint16_t w0 = 0, w1 = 0;
+        if (t && c.e.ReadMem(t, &w0, 2) && c.e.ReadMem(t + 2, &w1, 2)) {
+            uint64_t p = (w0 == 1 && w1 == 0xFFFF) ? t + 26 : t + 18; // past the fixed header of DLGTEMPLATEEX / DLGTEMPLATE
+            for (int field = 0; field < 2; ++field) {                  // menu, class: sz_Or_Ord
+                uint16_t v = 0;
+                c.e.ReadMem(p, &v, 2);
+                if (v == 0xFFFF) { p += 4; continue; }
+                while (c.e.ReadMem(p, &v, 2) && v) p += 2;
+                p += 2;
+            }
+            for (uint16_t v = 0; caption.size() < 120 && c.e.ReadMem(p, &v, 2) && v; p += 2) caption.push_back(v);
+        }
+        uint64_t ret_addr = 0;
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret_addr);
+        std::string cap8;
+        for (char16_t ch : caption) cap8.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\" from 0x%llx", static_cast<unsigned long long>(ret_addr));
+        c.s.LogOnce("pending: DialogBoxIndirectParamW (dialog templates) \"" + cap8 + buf);
+        SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+        Ret(c.cpu, ~0ull);
+        return true;
+    });
     reg("EndDialog", pending("EndDialog", 0, kErrorInvalidWindowHandle));
     reg("GetDlgItem", pending("GetDlgItem", 0, kErrorControlIdNotFound));
     reg("SetDlgItemTextW", pending("SetDlgItemTextW", 0, kErrorControlIdNotFound));
@@ -1223,19 +1843,64 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             Ret(c.cpu, h);
             return true;
         }
-        c.s.LogOnce("pendiente: LoadCursorW desde recursos del módulo");
+        c.s.LogOnce("pending: LoadCursorW from module resources");
         SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
         Ret(c.cpu, 0);
         return true;
     });
-    // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518).
+    // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518)
+    // for a NULL hInstance; otherwise the module's own icon, as Windows does it: FindResource
+    // (RT_GROUP_ICON = 14, name), LookupIconIdFromDirectoryEx at SM_CXICON x SM_CYICON (32 x 32),
+    // FindResource(RT_ICON = 3, that id) and CreateIconFromResourceEx (DIB or PNG image), shared
+    // (LR_SHARED: the same HICON for the same module and name). The image keeps its stored size
+    // (Windows would scale a non-32 x 32 pick to 32 x 32 when drawing it). A macOS window has no
+    // title bar icon (the Dock shows the .app's), so the icon is not handed to the host window.
     reg("LoadIconW", [A](Ctx& c) {
-        if (A(c, 0) == 0 && A(c, 1) >= 32512 && A(c, 1) <= 32518) { Ret(c.cpu, kIconBase + A(c, 1)); return true; }
-        c.s.LogOnce("pendiente: LoadIconW desde recursos del módulo");
-        SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
-        Ret(c.cpu, 0);
+        if (A(c, 0) == 0) {
+            const bool sys = A(c, 1) >= 32512 && A(c, 1) <= 32518;
+            if (!sys) SetLastError(c.cpu, c.e, kErrorResourceNameNotFound);
+            Ret(c.cpu, sys ? kIconBase + A(c, 1) : 0);
+            return true;
+        }
+        const ResName name = ResNameArg(c.e, A(c, 1));
+        const auto key = std::make_pair(A(c, 0), ResNameKey(name));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            auto it = c.s.shared_icons.find(key);
+            if (it != c.s.shared_icons.end()) { Ret(c.cpu, it->second); return true; }
+        }
+        auto fail = [&c](uint32_t err) {
+            SetLastError(c.cpu, c.e, err);
+            Ret(c.cpu, 0);
+            return true;
+        };
+        uint64_t va = 0;
+        uint32_t size = 0;
+        uint32_t err = FindModuleResource(c.e, A(c, 0), 14, name, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> dir(std::min<uint32_t>(size, 6u + 14u * 0xFFFFu));
+        if (dir.empty() || !c.e.ReadMem(va, dir.data(), dir.size())) return fail(kErrorResourceDataNotFound);
+        ResName icon;
+        icon.id = BestIconId(dir, 32, 32);
+        if (!icon.id) return fail(kErrorResourceNameNotFound);
+        err = FindModuleResource(c.e, A(c, 0), 3, icon, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> bits(std::min<uint32_t>(size, 4u << 20));
+        auto cur = std::make_shared<DecodedWinCursor>();
+        if (bits.empty() || !c.e.ReadMem(va, bits.data(), bits.size()) ||
+            !DecodeIconResource(bits.data(), bits.size(), true, *cur)) {
+            c.s.LogOnce("pending: LoadIconW icon image format not decoded (interlaced PNG?)");
+            return fail(kErrorInvalidData);
+        }
+        const uint64_t h = c.s.w->cursor.AddImage(std::move(cur));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            c.s.shared_icons.emplace(key, h);
+        }
+        Ret(c.cpu, h);
         return true;
     });
+    // gdi32 (stock objects, palettes, bitmaps, DCs, blits, text state) lives in x64_shims_gdi32.cpp.
     reg("SetCursor", [A](Ctx& c) { Ret(c.cpu, c.s.w->cursor.Set(A(c, 0))); return true; });
     reg("DestroyCursor", [A](Ctx& c) {
         const bool ok = c.s.w->cursor.Destroy(A(c, 0));
@@ -1250,7 +1915,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         auto cur = std::make_shared<DecodedWinCursor>();
         if (!A(c, 0) || bits.empty() || !c.e.ReadMem(A(c, 0), bits.data(), bits.size()) ||
             !DecodeIconResource(bits.data(), bits.size(), A(c, 2) != 0, *cur)) {
-            c.s.LogOnce("CreateIconFromResourceEx: recurso no soportado (¿PNG?)");
+            c.s.LogOnce("CreateIconFromResourceEx: unsupported resource (PNG?)");
             SetLastError(c.cpu, c.e, kErrorInvalidParameter);
             Ret(c.cpu, 0);
             return true;
@@ -1267,9 +1932,24 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         return true;
     });
     reg("CloseClipboard", [](Ctx& c) {
-        const bool ok = c.s.w->clipboard.Close(c.tid);
+        bool changed = false;
+        const bool ok = c.s.w->clipboard.Close(c.tid, &changed);
         if (!ok) SetLastError(c.cpu, c.e, kErrorClipboardNotOpen);
+        else if (changed) NotifyClipboardViewers(c); // the guest's own copy reaches its viewers at CloseClipboard
         Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    // HWND SetClipboardViewer(hWndNewViewer): the next viewer of the chain (0 for the first), which the
+    // game forwards to. The new viewer gets a WM_DRAWCLIPBOARD at once.
+    reg("SetClipboardViewer", [A](Ctx& c) {
+        const uint64_t next = c.s.w->clipboard.AddViewer(A(c, 0));
+        c.s.w->clipboard.NoteHostChange(c.wm().Hooks()); // this message covers what the pasteboard holds now
+        NotifyClipboardViewers(c);
+        Ret(c.cpu, next);
+        return true;
+    });
+    reg("ChangeClipboardChain", [A](Ctx& c) {
+        Ret(c.cpu, c.s.w->clipboard.RemoveViewer(A(c, 0)) ? 1 : 0);
         return true;
     });
     reg("EmptyClipboard", [](Ctx& c) {
@@ -1397,7 +2077,10 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     reg("MessageBoxW", [A](Ctx& c) {
         const std::string text = Utf16ToUtf8(ReadW(c.e, A(c, 1))), cap = Utf16ToUtf8(ReadW(c.e, A(c, 2)));
         const auto type = static_cast<uint32_t>(A(c, 3));
-        std::fprintf(stderr, "[x64 MessageBoxW] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        uint64_t ret = 0;   // the caller, for tracing who raised the dialog
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret);
+        std::fprintf(stderr, "[x64 MessageBoxW] %s: %s (uType 0x%x, returns to 0x%llx)\n", cap.c_str(), text.c_str(), type,
+                     static_cast<unsigned long long>(ret));
         Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
         return true;
     });
@@ -1405,7 +2088,10 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         const std::string text = AnsiToUtf8(A(c, 1) ? c.e.ReadCString(A(c, 1), 65536) : "");
         const std::string cap = AnsiToUtf8(A(c, 2) ? c.e.ReadCString(A(c, 2), 4096) : "");
         const auto type = static_cast<uint32_t>(A(c, 3));
-        std::fprintf(stderr, "[x64 MessageBoxA] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        uint64_t ret = 0;   // the caller, for tracing who raised the dialog
+        c.e.ReadU64(c.cpu.gpr[X64CpuState::RSP], ret);
+        std::fprintf(stderr, "[x64 MessageBoxA] %s: %s (uType 0x%x, returns to 0x%llx)\n", cap.c_str(), text.c_str(), type,
+                     static_cast<unsigned long long>(ret));
         Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
         return true;
     });
@@ -1425,7 +2111,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         if (r.unknown) {
             char b[16];
             std::snprintf(b, sizeof(b), "%x", action);
-            c.s.LogOnce(std::string("pendiente: SystemParametersInfoW acción 0x") + b);
+            c.s.LogOnce(std::string("pending: SystemParametersInfoW action 0x") + b);
         }
         if (!r.ok) SetLastError(c.cpu, c.e, r.error ? r.error : kErrorInvalidParameter);
         Ret(c.cpu, r.ok ? 1 : 0);

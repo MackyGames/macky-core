@@ -8,6 +8,7 @@
 // recompiler's extra arguments and how to draw one boot-screen frame.
 
 #include "macky/boot_screen.hpp"
+#include "macky/prepare.hpp"
 
 #include <functional>
 #include <string>
@@ -25,10 +26,19 @@ struct ScreenParams {
     std::string local_coverage_dir;      // where the recorder and the seed write coverage
     std::string module_path;             // "" = <state_dir>/<game_id>_native.dylib
     std::vector<std::string> recomp_args; // e.g. {"--lift-section", ".securom"}
+    // Lift the whole program statically without requiring coverage (e.g. a clean/no-DRM copy from a .zip).
+    bool whole_program = false;
     // Decrypted-code snapshot of a protected exe (image_snapshot.hpp): the module is lifted from it and its image
-    // hash is the decrypted one; recomp_args is replaced by --image-snapshot. "" = the exe's own bytes.
+    // hash is the decrypted one; recomp_args is replaced by --image-snapshot --static (nobody has coverage of
+    // code that only exists on this Mac: the whole program is lifted). "" = the exe's own bytes.
     std::string image_snapshot;
     std::function<void(const boot_screen::State&)> draw; // draws one frame of the boot screen
+    // The game's single bar: this screen is its stage `plan_stage`. Null = the bar shows only this build.
+    progress::Plan* plan = nullptr;
+    std::string plan_stage = "native";
+    // The count goes on the status line, the second line is left to the game, and nothing offers to skip the build.
+    // Without the Command Line Tools there is nothing to build: that screen keeps its keys.
+    bool brief = false;
 };
 
 struct ScreenOutcome {
@@ -37,6 +47,13 @@ struct ScreenOutcome {
     std::string summary;       // one line for the log
 };
 
+// What to give a Preparer for these params (the helper and the coverage inside the .app included): for a launcher
+// that prepares the game before it opens. false, with the reason in `summary`: nothing can be prepared now.
+bool PrepareOptions(const ScreenParams& params, Options& options, std::string& summary);
+
+// Whether RunPrepareScreen will make the player wait: asked before the bar is laid out, so a launch that builds
+// nothing has no segment for it. Fast (the exe's SHA-256).
+bool PrepareWillWait(const ScreenParams& params);
 ScreenOutcome RunPrepareScreen(const ScreenParams& params);
 
 // "Pipelines n of N" in the window title while MetalBackend prepares pipelines inside CreateDevice (the device,

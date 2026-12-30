@@ -1,4 +1,4 @@
-// Generic "Preparando el juego" boot screen (CPU-drawn into a BGRA buffer). Generalized from
+// Generic "Preparing the game" boot screen (CPU-drawn into a BGRA buffer). Generalized from
 // sims2-mac's ui_overlay.mm: the game now supplies title, palette and an optional logo drawer.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace macky::boot_screen {
 
@@ -140,6 +141,21 @@ void DrawProgressBar(CGContextRef ctx, CGColorSpaceRef cs, const Palette& pal, C
     CGContextStrokePath(ctx);
 }
 
+// The same bar split into stages, each its own pill. A running stage without a count breathes with the pulse.
+void DrawStages(CGContextRef ctx, CGColorSpaceRef cs, const Palette& pal, CGRect track, const State& state, CGFloat s) {
+    const CGFloat gap = 3.0 * s;
+    for (size_t i = 0; i < state.stages.size(); ++i) {
+        const auto& v = state.stages[i];
+        const CGFloat x0 = track.origin.x + track.size.width * v.start, x1 = track.origin.x + track.size.width * v.end;
+        const CGRect r = CGRectMake(x0, track.origin.y, std::max<CGFloat>(x1 - x0 - (i + 1 < state.stages.size() ? gap : 0), track.size.height), track.size.height);
+        DrawProgressBar(ctx, cs, pal, r, v.fill, state.pulse, s);
+        if (v.state != progress::StageState::Active || v.counted) continue;
+        AddRoundedRect(ctx, r, track.size.height * 0.5);
+        SetFill(ctx, pal.bar_fill_start, state.reduce_motion ? CalmFade(state.time_s) : 0.15 + 0.3 * std::clamp(state.pulse, 0.0f, 1.0f));
+        CGContextFillPath(ctx);
+    }
+}
+
 } // namespace
 
 void Render(const Style& style, const State& state, uint32_t width, uint32_t height,
@@ -236,20 +252,44 @@ void Render(const Style& style, const State& state, uint32_t width, uint32_t hei
             CGContextStrokePath(ctx);
         }
 
-        DrawProgressBar(ctx, cs, pal, CGRectMake(gx, block_top - bar_h, grid_w, bar_h), p, pulse, s);
+        const CGRect track = CGRectMake(gx, block_top - bar_h, grid_w, bar_h);
+        if (state.stages.empty()) DrawProgressBar(ctx, cs, pal, track, p, pulse, s);
+        else DrawStages(ctx, cs, pal, track, state, s);
 
         // Status and detail stack under the grid, each ellipsized to the grid width so they
         // never overlap. Details are mostly paths: keep both ends ("/Users/…/Game").
         const CGFloat status_y = gy - 22.0 * s - status_size * 0.8;
         const CGFloat detail_y = status_y - 8.0 * s - detail_size;
-        DrawCenteredText(ctx, state.status, cx, status_y, grid_w, kCTLineTruncationEnd,
+        DrawCenteredText(ctx, StatusLine(state), cx, status_y, grid_w, kCTLineTruncationEnd,
                          status_size, true, pal.status);
         DrawCenteredText(ctx, state.detail, cx, detail_y, grid_w, kCTLineTruncationMiddle,
+                         detail_size, false, pal.detail);
+        DrawCenteredText(ctx, state.hint, cx, detail_y - 6.0 * s - detail_size, grid_w, kCTLineTruncationEnd,
                          detail_size, false, pal.detail);
 
         CGContextRelease(ctx);
         CGColorSpaceRelease(cs);
     }
+}
+
+void ApplySnapshot(const progress::Snapshot& snapshot, State& state) {
+    state.progress = snapshot.overall;
+    state.stages = snapshot.stages;
+}
+
+std::string StatusLine(const State& state) {
+    if (state.count.empty()) return state.status;
+    std::string s = state.status;
+    const std::string dots = "\u2026";
+    while (s.size() >= dots.size() && s.compare(s.size() - dots.size(), dots.size(), dots) == 0) s.resize(s.size() - dots.size());
+    return s + " \u00B7 " + state.count;
+}
+
+float CalmFade(double time_s) { return 0.40f - 0.15f * static_cast<float>(std::cos(time_s * 1.5708)); }
+
+bool ReduceMotionEnabled() {
+    if (const char* v = std::getenv("MACKY_REDUCE_MOTION"); v && *v) return *v != '0';
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }
 
 void ApplyBundleDockIcon() {

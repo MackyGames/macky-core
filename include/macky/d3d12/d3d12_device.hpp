@@ -6,6 +6,8 @@
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/gpu/gpu_device.hpp"
 
+#include <mutex>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -13,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -95,11 +98,12 @@ public:
     // summary (final: always when anything was ever dropped).
     void Summary(bool final);
     void Tick();   // Summary(false) once `interval` has passed since the last one
-    uint64_t Total() const { return total_; }
+    uint64_t Total() const { return total_; }   // Note may come from any recording thread; the rest from one
     const std::map<std::string, uint64_t>& Counts() const { return counts_; }
     std::chrono::steady_clock::duration interval = std::chrono::seconds(10);
 
 private:
+    std::recursive_mutex mu_;
     std::map<std::string, uint64_t> counts_;
     uint64_t total_ = 0;
     uint64_t total_at_summary_ = 0;
@@ -274,11 +278,62 @@ struct D3D12GpuDescriptor {
 };
 static_assert(sizeof(D3D12GpuDescriptor) == 24, "IRDescriptorTableEntry is three uint64_t");
 
+// What ClearUnorderedAccessView* needs from a UAV that its entry cannot hold (view format, mip,
+// slices, element size): recorded per CPU handle by CreateUnorderedAccessView, carried along by
+// CopyDescriptorsSimple and dropped when the slot gets another view. `entry` is the entry as it was
+// written, so a slot changed some other way no longer matches (vkd3d-proton keeps the same data as
+// descriptor metadata next to each CPU descriptor, libs/vkd3d/command.c, d3d12_desc_decode_metadata).
+struct D3D12UavView {
+    D3D12Resource* resource = nullptr;   // compared only, never dereferenced
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+    bool has_desc = false;               // pDesc was given
+    D3D12GpuDescriptor entry{};
+};
+// Behind its own lock: threads that create and copy descriptors at once share it (D3D12's device is free-threaded).
+class D3D12UavViews {
+public:
+    void Set(size_t handle, const D3D12UavView& v);
+    void Erase(size_t handle);
+    bool Get(size_t handle, D3D12UavView& out) const;
+    void Copy(size_t dst, size_t src, uint32_t count, size_t increment);   // the ranges may overlap
+    void Retarget(const std::vector<std::pair<uint64_t, uint64_t>>& moved); // texture ids that changed (old, new)
+
+private:
+    mutable std::mutex mu_;
+    std::unordered_map<size_t, D3D12UavView> map_;
+    std::atomic<bool> any_{false};
+};
+
+// The value FillTexture writes (raw bits in the storage's sample type, gpu_device.hpp) for a UAV
+// clear of a view of `view_format` over storage `storage`. Uint clears copy the low bits of each
+// value into the view's channels with no conversion; Float clears convert to UNORM / SNORM / FLOAT
+// channels (clamped, round to nearest even; float16 finite values clamp to 65504 and float11/10
+// truncate, as vkd3d-proton's copy_and_clamp_clear_color). The bits are then read back as the
+// storage format, so a TYPELESS resource seen through another view keeps them exactly. False with
+// `why` for formats a UAV cannot have here and for Float clears of integer views (D3D11.3: invalid,
+// the runtime drops them; DXVK ignores them).
+bool D3D12UavClearValue(DXGI_FORMAT view_format, gpu::GpuFormat storage, const uint32_t raw[4], bool is_float,
+                        uint32_t out[4], const char** why);
+
+// The same for a typed buffer view, which has no storage format of its own: the element of
+// `view_format` as it lies in memory (`out`, little endian). Returns its size in bytes, 0 with `why`
+// when refused (same rules).
+uint32_t D3D12UavClearElement(DXGI_FORMAT view_format, const uint32_t raw[4], bool is_float, uint32_t out[4],
+                              const char** why);
+
 // RTV / DSV heaps hold D3D12Descriptor slots (CPU handles are their addresses). CBV_SRV_UAV and
 // SAMPLER heaps hold D3D12GpuDescriptor entries (increment 24): a shader-visible one keeps them in
 // a CPU-visible GPU buffer, so the CPU handle is the entry's mapped address and the GPU handle its
 // GPU address (vkd3d-proton's descriptor-buffer model); a CPU-only one keeps them in host memory
 // for CopyDescriptors. Writing an entry the GPU is still reading is the app's race, as on Windows.
+class D3D12DescriptorHeap;
+// The live descriptor heaps of a device: when a texture's ids change (GpuDevice::AllowFormatViews), the entries that
+// hold the old ones are written again.
+struct D3D12HeapList {
+    std::mutex mu;
+    std::vector<D3D12DescriptorHeap*> heaps;
+};
+
 class D3D12DescriptorHeap {
 public:
     ~D3D12DescriptorHeap();
@@ -311,6 +366,7 @@ private:
     std::vector<D3D12Descriptor> slots_;           // RTV / DSV; never resized: handles stay valid
     std::vector<D3D12GpuDescriptor> host_views_;   // CBV_SRV_UAV / SAMPLER, not shader visible
     gpu::GpuBuffer* views_ = nullptr;              // CBV_SRV_UAV / SAMPLER, shader visible
+    std::shared_ptr<D3D12HeapList> list_;          // CBV_SRV_UAV: where the device finds it
 };
 
 // ---- Root signature -----------------------------------------------------------------------
@@ -324,6 +380,8 @@ public:
     // Identity of the layout: two root signatures with the same one are interchangeable for a PSO.
     uint64_t LayoutHash() const { return layout_hash_; }
     static uint64_t HashLayout(const RootArgumentLayout& layout);
+    // GPU address of the static samplers' table (0 without static samplers). Owned by the device.
+    uint64_t StaticSamplerTable() const { return static_sampler_table_; }
 
 private:
     friend class D3D12Device;
@@ -331,6 +389,7 @@ private:
     RootSignatureDesc desc_;
     RootArgumentLayout layout_;
     uint64_t layout_hash_ = 0;
+    uint64_t static_sampler_table_ = 0;
 };
 
 // Largest top-level argument buffer: D3D12 caps a root signature at 64 DWORDs and every
@@ -351,6 +410,11 @@ public:
     // Blocks until GetCompletedValue() >= value. E_FAIL if no pending signal can reach it
     // (would deadlock on Windows too). Also delivers readbacks of the waited submissions.
     HRESULT WaitForValue(uint64_t value);
+    // Completed, or signaled by a submission already on the Metal queue (everything after it executes later): what
+    // satisfies a queue Wait for `value`, and what WaitForValue can wait for.
+    bool Reaches(uint64_t value);
+    // The submission whose completion takes the fence to `value`; 0 when it is there already or nothing queued gets it there.
+    gpu::GpuTimeline TimelineOf(uint64_t value);
 
 private:
     friend class D3D12Device;
@@ -358,9 +422,6 @@ private:
     D3D12Fence(gpu::GpuDevice& device, uint64_t initial, std::shared_ptr<D3D12QueueHub> hub);
     void QueueSignal(uint64_t value, gpu::GpuTimeline t);
     void Update();
-    // A queue Wait for `value` is satisfied: completed, or signaled by a submission already on
-    // the Metal queue (everything after it executes later).
-    bool Reaches(uint64_t value);
 
     std::shared_ptr<D3D12QueueHub> hub_;
     gpu::GpuDevice& device_;
@@ -408,6 +469,13 @@ public:
     // Usable compute PSOs: the gpu pipeline (threadgroup size from the shader's reflection).
     gpu::GpuComputePipeline* ComputePipeline() const { return compute_pipeline_; }
     bool FromMetallib() const { return metallib_; }
+    // A PSO with HS/DS/GS: one Metal Shader Converter emulation (mesh) pipeline for every IA
+    // topology; draws go through gpu::GpuCommandList::DrawEmulated. Null otherwise.
+    gpu::GpuPipeline* EmulationPipeline() const { return emulation_; }
+    // Emulated PSOs: HS input control points (0 without tessellation) and the GS input primitive
+    // (IRInputPrimitive, 0 without a GS), to check the IA topology of each draw.
+    uint32_t ControlPoints() const { return control_points_; }
+    uint32_t GeometryInputPrimitive() const { return gs_input_primitive_; }
     // D3D12RootSignature::LayoutHash of the root signature the shaders were converted with (0 when
     // the PSO named none: its shaders carry their own RTS0 and nothing is checked at the draw).
     uint64_t RootLayoutHash() const { return root_layout_hash_; }
@@ -417,14 +485,18 @@ public:
     float depth_bias = 0.0f;
     float slope_bias = 0.0f;
     bool wireframe = false;
+    std::string label;   // "vs:<key> fs:<key>" / "cs:<key>", as the Metal pipelines are labeled
 
 private:
     friend class D3D12Device;
     explicit D3D12PipelineState(gpu::GpuCompiler& compiler) : compiler_(compiler) {}
     gpu::GpuCompiler& compiler_;
     gpu::GpuPipelineDesc desc_{};
-    gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
+    std::atomic<gpu::GpuPipeline*> variants_[5]{};   // indexed by gpu::GpuPrimitive; two lists may ask at once
     gpu::GpuComputePipeline* compute_pipeline_ = nullptr;
+    gpu::GpuPipeline* emulation_ = nullptr;
+    uint32_t control_points_ = 0;
+    uint32_t gs_input_primitive_ = 0;
     gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     std::string unusable_reason_;
@@ -440,6 +512,11 @@ struct D3D12MetallibPipelineDesc {
     const DxilTranslation* vs = nullptr;
     const DxilTranslation* ps = nullptr;   // may be null (depth-only)
     bool other_stages = false;             // HS / DS / GS present
+    // With other_stages: every stage converted with TranslateEmulated (VS with the PSO input layout,
+    // ps too when present). hs and ds come together; gs may be alone or follow them.
+    const DxilTranslation* hs = nullptr;
+    const DxilTranslation* ds = nullptr;
+    const DxilTranslation* gs = nullptr;
     D3D12PsoState state;
     const RootSignatureDesc* root_signature = nullptr;   // the one the shaders were converted with
 };
@@ -480,6 +557,20 @@ public:
                                const D3D12_RECT* rects);
     void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t clear_flags, float depth, uint8_t stencil,
                                uint32_t num_rects, const D3D12_RECT* rects);
+    // `cpu` is the UAV's descriptor in a CPU heap (what the clear reads: format, mip, slices, buffer
+    // range), `gpu` the same view in the bound shader-visible heap (not needed here). Recorded in
+    // order with the other commands: a compute fill (gpu::FillTexture / FillBuffer) of the view's
+    // mip and slices, limited to `rects` (x / y in texels; for buffers x is the element range).
+    // Raw and structured buffers take values[0] for every 32-bit word (Uint only: a Float clear of
+    // a buffer without a format is invalid and skipped, as vkd3d-proton does); typed buffer views
+    // take the value in the view's format (D3D12UavClearElement). What cannot be
+    // cleared is logged once per reason and skipped.
+    void ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                      D3D12Resource* resource, const uint32_t values[4], uint32_t num_rects,
+                                      const D3D12_RECT* rects);
+    void ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                       D3D12Resource* resource, const float values[4], uint32_t num_rects,
+                                       const D3D12_RECT* rects);
     void RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports);   // viewport 0 is used
     void RSSetScissorRects(uint32_t count, const D3D12_RECT* rects);        // rect 0 is used
     void SetPipelineState(D3D12PipelineState* pso);
@@ -582,6 +673,8 @@ private:
     void ApplyPassState();
     bool PrepareDraw();
     bool PrepareDispatch();
+    void TraceDispatchOutputs();   // d3d12_frame_trace.hpp, no-op unless a trace runs
+    uint32_t trace_pass_ = 0;
     struct RootBindings {
         const D3D12RootSignature* sig = nullptr;
         bool dirty = true;
@@ -593,9 +686,16 @@ private:
     void SetRootSignature(RootBindings& b, const D3D12RootSignature* sig);
     void BindConverterArguments();
     void BindComputeArguments();
+    // A draw with an emulation PSO (EmulationPipeline): IRRuntimeVertexBuffers from the bound
+    // vertex buffer views, then gpu::GpuCommandList::DrawEmulated.
+    void EncodeEmulatedDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
+                            bool index32, uint32_t start_instance);
+    uint8_t emu_primitive_ = 3;   // IRRuntimePrimitiveType of the draw PrepareDraw accepted
     void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
                         bool index32, uint32_t start_instance);
     bool InPass(const gpu::GpuTexture* t) const;
+    void ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Resource* resource, const uint32_t raw[4], bool is_float,
+                  uint32_t num_rects, const D3D12_RECT* rects);
 
     struct PendingBarrier {
         D3D12_RESOURCE_BARRIER_TYPE type;
@@ -604,12 +704,15 @@ private:
         uint32_t before;
         uint32_t after;
     };
+    // `owner`: the resource's own texture; `texture` may be a view of one of its levels or slices.
     struct ColorClear {
         gpu::GpuTexture* texture;
+        const gpu::GpuTexture* owner;
         float rgba[4];
     };
     struct DepthClear {
         gpu::GpuTexture* texture;
+        const gpu::GpuTexture* owner;
         bool depth;
         bool stencil;
         float depth_value;
@@ -622,6 +725,7 @@ private:
     State state_ = State::kClosed;
     gpu::GpuCommandList* list_ = nullptr;
     D3D12TimestampClock* clock_ = nullptr;      // the device's
+    const D3D12UavViews* uav_views_ = nullptr;  // the device's
     std::vector<gpu::GpuBuffer*> staging_;      // query-resolve sources: handed to the queue on Execute
     bool occlusion_active_ = false;
     D3D12CommandAllocator* allocator_ = nullptr;
@@ -766,7 +870,7 @@ public:
     // Shader-visible views, written as D3D12GpuDescriptor entries at `dest` (a CBV_SRV_UAV or
     // SAMPLER heap handle). `desc` may be null where D3D12 allows it (SRV/UAV: whole resource with
     // its format); a null resource writes a null descriptor. What the gpu core cannot express yet
-    // (typed buffers, mip / array subsets, swizzles) is approximated and logged once per reason.
+    // (3D depth-slice ranges, swizzles) is approximated and logged once per reason.
     void CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
     void CreateShaderResourceView(D3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
@@ -800,6 +904,9 @@ public:
     // slice cannot express it.
     bool BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& desc, gpu::GpuPipelineDesc* out,
                                    std::string* why);
+    // The same for a PSO with HS/DS/GS (desc.other_stages): the emulation pipeline description.
+    bool BuildEmulationPipelineDesc(const D3D12MetallibPipelineDesc& desc, gpu::GpuEmulationPipelineDesc* out,
+                                    std::string* why);
     D3D12DropCounter& Drops() { return drops_; }
     // IDXGISwapChain::GetBuffer(index, ID3D12Resource): non-owning wrapper; while it lives the
     // swap chain refuses ResizeBuffers (DXGI_ERROR_INVALID_CALL).
@@ -809,6 +916,18 @@ private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu)
         : gpu_(std::move(gpu)), hub_(std::make_shared<D3D12QueueHub>()) {}
     void Pending(const std::string& what);   // logged once per text
+    void WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                  D3D12GpuDescriptor* entry);
+    // Texture a view of `resource` binds (format UNKNOWN = the resource's; zero counts = the rest):
+    // the texture itself when the view covers it as it is, a gpu::GpuDevice::GetTextureView view
+    // otherwise. nullptr (with a pending line naming `what`) when the core refuses the view.
+    void RetargetViews(const std::vector<std::pair<uint64_t, uint64_t>>& moved);
+    gpu::GpuTexture* ViewOf(D3D12Resource* resource, DXGI_FORMAT format, gpu::GpuTextureType type,
+                            uint32_t base_level, uint32_t levels, uint32_t first_slice, uint32_t slices,
+                            const char* what);
+    // Typed buffer SRV / UAV entry (texture buffer, IRDescriptorTableSetBufferView).
+    void WriteTypedBufferView(gpu::GpuBuffer* buffer, DXGI_FORMAT format, uint64_t first, uint32_t count,
+                              D3D12GpuDescriptor* entry, const char* what);
     // Texture description of a D3D12 texture desc (TYPELESS, 1D as 2D, MSAA). False with `why`.
     bool TextureDescFor(const D3D12_RESOURCE_DESC& desc, gpu::GpuTextureDesc* out, const char** why) const;
     std::unique_ptr<gpu::GpuDevice> gpu_;
@@ -816,7 +935,14 @@ private:
     std::shared_ptr<D3D12QueueHub> hub_;
     D3D12TimestampClock clock_;
     uint32_t next_occlusion_slot_ = 0;
+    std::mutex pending_mu_;
     std::map<std::string, uint64_t> pending_;
+    // Static sampler tables by content, kept for the device's life: a recorded list may outlive its
+    // root signature, and a game has only a handful of distinct sets.
+    uint64_t StaticSamplerTable(const std::vector<StaticSampler>& samplers);
+    std::map<std::vector<uint64_t>, gpu::GpuBuffer*> static_sampler_tables_;
+    D3D12UavViews uav_views_;   // by CPU handle (see D3D12UavView)
+    std::shared_ptr<D3D12HeapList> view_heaps_ = std::make_shared<D3D12HeapList>();
 };
 
 } // namespace macky::d3d12

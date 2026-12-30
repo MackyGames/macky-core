@@ -3,6 +3,7 @@
 #include "x86_shims_locale.hpp"
 #include "macky/host_dialog.hpp"
 #include "macky/dev_console.hpp"
+#include "macky/mac_metadata.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -497,6 +498,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         // MEM_RELEASE of a VirtualAlloc reservation in the main window goes back to the free list;
         // one committed at an explicit address outside it is gone. Either way its pages read as
         // zero if allocated again.
+        if ((type & 0x8000u) != 0) exec.DropMemoryModules(addr);
         if ((type & 0x8000u) != 0 && !exec.VirtualReleaseRegion(addr)) {
             bool found = false;
             for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {
@@ -2709,8 +2711,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         const size_t dots = st.entries.size();
         for (const auto& entry : std::filesystem::directory_iterator(resolved_dir, ec)) {
             const std::string fname = entry.path().filename().string();
-            if (fname.rfind("._", 0) == 0 || fname == ".DS_Store") continue;
-            if (!match_wildcard_ci(file_pat, fname)) continue;
+            if (!match_wildcard_ci(file_pat, fname) || IsMacMetadataFile(resolved_dir, fname)) continue;
             const bool is_dir = entry.is_directory(ec);
             const uint64_t fsz = is_dir ? 0ull : static_cast<uint64_t>(entry.file_size(ec));
             FindEntry fe{fname, is_dir, fsz};

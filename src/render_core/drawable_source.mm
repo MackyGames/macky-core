@@ -144,8 +144,8 @@ void PublishDirectState(DrawableSource::State& s, int state, uint64_t raw) {
     s.compositing_status = raw;
     if (state == s.logged_state) return;
     s.logged_state = state;
-    if (state == 1) std::fprintf(stderr, "[present] pantalla completa: Direct (sin compositor)\n");
-    else if (state == 0) std::fprintf(stderr, "[present] pantalla completa: Composited (estado 0x%llx)\n", (unsigned long long)raw);
+    if (state == 1) std::fprintf(stderr, "[present] full screen: Direct (no compositor)\n");
+    else if (state == 0) std::fprintf(stderr, "[present] full screen: Composited (state 0x%llx)\n", (unsigned long long)raw);
 }
 
 // Main thread. In native full screen: the layer and its window in the state macOS needs to present

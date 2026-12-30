@@ -48,6 +48,10 @@ bool IsDbcsLeadByte(uint32_t cp, uint8_t b); // IsDBCSLeadByteEx (cp 0 = guest A
 uint32_t Compare(uint32_t lcid, uint32_t flags, const std::u16string& a, const std::u16string& b, uint32_t& error);
 // LCMAP_SORTKEY bytes of `s` (byte-wise memcmp order agrees with Compare).
 std::vector<uint8_t> SortKey(uint32_t lcid, uint32_t flags, const std::u16string& s);
+// LCMapString flag validation (0, or ERROR_INVALID_FLAGS) and the text mappings (case, kana, width, byte reversal) of a
+// request that is not LCMAP_SORTKEY. Shared by the 32-bit and the x64 shims.
+uint32_t LcMapFlagsError(uint32_t flags);
+std::u16string LcMapText(uint32_t flags, const std::u16string& s);
 
 // GetDateFormat / GetTimeFormat; `picture` null = locale format. UTF-8 result, false on error.
 bool FormatDate(uint32_t lcid, uint32_t flags, const SysTime& t, const std::string* picture, std::string& out, uint32_t& error);

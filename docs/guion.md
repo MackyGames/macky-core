@@ -1,42 +1,42 @@
-# Guion de pruebas dentro del juego (`macky/guion.hpp`)
+# In-game test scripts (`macky/guion.hpp`)
 
-Un **guion** es un archivo de texto que el propio juego lee y ejecuta paso a paso, sin manos: espera, hace clic, pulsa teclas, captura el cuadro en PNG y sale. Cada paso deja una línea en el log, así que un agente prueba una ruta del juego en **una sola llamada**:
+A **script** (*guion*) is a text file that the game itself reads and runs step by step, hands-free: it waits, clicks, presses keys, captures the frame as a PNG and quits. Every step leaves a line in the log, so an agent tests a path through the game in **a single call**:
 
 ```bash
-tools/macky correr <juego>.app --env MACKY_GUION=/ruta/guion.txt \
-  --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo" --max 300
+tools/macky run <juego>.app --env MACKY_GUION=/ruta/guion.txt \
+  --until "MACKY_GUION fin" --fail "MACKY_GUION .* fallo" --max 300
 ```
 
-En vez de clic manual + capturas + `pgrep` + `tail`, el chat recibe el resumen de `correr` con las líneas `MACKY_GUION` y la ruta de cada PNG.
+Instead of manual clicks + screenshots + `pgrep` + `tail`, the chat receives the `run` summary with the `MACKY_GUION` lines and the path of each PNG.
 
-- **Apagado por defecto:** sin `MACKY_GUION` no se crea nada (ni hilo, ni pipe, ni copia del log).
-- **Referente de mecanismo:** el driver `M64_TEST` de daisy (`referentes/daisy/runtime/m64/m64test.m`, ver [daisy-estudio.md](daisy-estudio.md)): manejar la app desde dentro de su proceso e imprimir una línea por paso. Licencia PolyForm NC: se estudió, no se copió código.
-- **Código:** `include/macky/guion.hpp`, `src/guion/guion.cpp` (formato y máquina de pasos), `src/guion/guion_sdl.cpp` (teclas y texto por la cola de SDL), captura única en `X86HybridExecutor::RequestFrameCapture` + puente D3D9. Prueba: `ctest -R guion` (`tests/test_guion.cpp`, relojes y ganchos falsos).
+- **Off by default:** without `MACKY_GUION` nothing is created (no thread, no pipe, no copy of the log).
+- **Reference project for the mechanism:** daisy's `M64_TEST` driver (`referentes/daisy/runtime/m64/m64test.m`, see [daisy-estudio.md](daisy-estudio.md)): drive the app from inside its own process and print one line per step. PolyForm NC license: it was studied, no code was copied.
+- **Code:** `include/macky/guion.hpp`, `src/guion/guion.cpp` (format and step machine), `src/guion/guion_sdl.cpp` (keys and text through the SDL queue), single-frame capture in `X86HybridExecutor::RequestFrameCapture` + the D3D9 bridge. Test: `ctest -R guion` (`tests/test_guion.cpp`, fake clocks and hooks).
 
-## Formato
+## Format
 
-Un paso por línea; `#` empieza un comentario; los argumentos se separan por espacios y `"entre comillas"` conserva espacios (`\"` dentro).
+One step per line; `#` starts a comment; arguments are separated by spaces and `"in quotes"` keeps spaces (`\"` inside).
 
-| Paso | Qué hace |
+| Step | What it does |
 |---|---|
-| `esperar 5s` / `esperar 500ms` | Espera en el **reloj del juego** (virtual en los juegos macky: determinista, no depende de la velocidad del Mac) |
-| `esperar 120 cuadros` | Espera N `Present` que dibujaron algo |
-| `esperar_log "texto" [60s]` | Espera una línea de stdout/stderr que contenga el texto, escrita **después** de que empezó el paso |
-| `esperar_draws 1000 [60s]` | Espera un cuadro con al menos N draw calls (una escena pesada ya en pantalla) |
-| `esperar_estado <nombre> [60s]` | Espera un estado propio del juego (`Hooks::state`) |
-| `clic <x> <y>` / `clic_derecho <x> <y>` | Clic en coordenadas **del juego** (cliente del invitado, las del back buffer), no de la ventana del Mac |
-| `tecla <nombre>` | Pulsa y suelta una tecla por su nombre de SDL: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… Con modificadores: `Ctrl+Shift+C`, `Cmd+Q`, `Alt+F4` (prefijos `Ctrl`, `Shift`, `Alt`, `Cmd`; se pulsan antes de la tecla y se sueltan después) |
-| `escribir "texto"` | Texto como si se tecleara (UTF-8) |
-| `captura <archivo.png> [10s]` | El siguiente cuadro dibujado como PNG. Relativo: bajo `MACKY_GUION_SALIDA` (por defecto `/tmp/macky_guion`) |
-| `tope <N>s` | Tope por defecto de los `esperar_*`, de las entradas y de los comandos del juego desde ahí (120 s al empezar) |
-| `salir` | Termina el guion (`fin ok`) y le pide al juego que cierre (`Hooks::quit`) |
-| `<comando del juego> args…` | `Hooks::commands` |
+| `esperar 5s` / `esperar 500ms` | Waits on the **game clock** (virtual in macky games: deterministic, does not depend on the Mac's speed) |
+| `esperar 120 cuadros` | Waits for N `Present` calls that drew something |
+| `esperar_log "texto" [60s]` | Waits for a stdout/stderr line containing the text, written **after** the step started |
+| `esperar_draws 1000 [60s]` | Waits for a frame with at least N draw calls (a heavy scene already on screen) |
+| `esperar_estado <nombre> [60s]` | Waits for a game-specific state (`Hooks::state`) |
+| `clic <x> <y>` / `clic_derecho <x> <y>` | Click at **game** coordinates (the guest client area, back-buffer coordinates), not Mac window coordinates |
+| `tecla <nombre>` | Presses and releases a key by its SDL name: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… With modifiers: `Ctrl+Shift+C`, `Cmd+Q`, `Alt+F4` (prefixes `Ctrl`, `Shift`, `Alt`, `Cmd`; pressed before the key and released after it) |
+| `escribir "texto"` | Text as if typed (UTF-8) |
+| `captura <archivo.png> [10s]` | The next drawn frame as a PNG. Relative paths go under `MACKY_GUION_SALIDA` (default `/tmp/macky_guion`) |
+| `tope <N>s` | Default timeout for `esperar_*`, inputs and game commands from that point on (120 s at the start) |
+| `salir` | Ends the script (`fin ok`) and asks the game to close (`Hooks::quit`) |
+| `<game command> args…` | `Hooks::commands` |
 
-- Los topes `[N s]` son segundos **de pared**: si el reloj virtual se congela, el paso igual falla.
-- Un clic o tecla que el juego todavía no puede recibir (el emulador no arrancó) se reintenta cada vuelta hasta el tope.
-- Un fallo detiene el guion y llama `Hooks::quit`: una corrida sin manos siempre termina. Un guion que acaba sin `salir` deja el juego abierto (para mirarlo).
+- The `[N s]` timeouts are **wall-clock** seconds: if the virtual clock freezes, the step still fails.
+- A click or key the game cannot receive yet (the emulator has not started) is retried every tick until the timeout.
+- A failure stops the script and calls `Hooks::quit`: a hands-free run always ends. A script that finishes without `salir` leaves the game open (so you can look at it).
 
-## Líneas del log
+## Log lines
 
 ```text
 MACKY_GUION inicio 9 pasos (/ruta/guion.txt)
@@ -47,53 +47,61 @@ MACKY_GUION paso 5 fallo no aparecio "Lot loaded" en 60 s (60.0 s)
 MACKY_GUION fin fallo paso 5            |   MACKY_GUION fin ok 9 pasos en 152.3 s
 ```
 
-- `va` sale al empezar cada paso: si la corrida se cuelga, la última línea `va` dice dónde.
-- `no negro N%` es la fracción de píxeles que no son negros: un 0 % casi siempre es una captura vacía.
-- `esperar_log` ignora las líneas que empiezan con `MACKY_GUION` (la línea `va` de su propio paso casaría consigo misma). No pongas la palabra `fallo` en un texto de `esperar_log`: la línea `va` casaría con `--fallo "MACKY_GUION .* fallo"`.
-- Un archivo ilegible o mal escrito da `MACKY_GUION fallo <archivo> linea N: <motivo>` + `MACKY_GUION fin fallo paso 0` y cierra el juego.
+- `va` is printed when each step starts: if the run hangs, the last `va` line says where.
+- `no negro N%` is the fraction of pixels that are not black: 0 % is almost always an empty capture.
+- `esperar_log` ignores lines that start with `MACKY_GUION` (the `va` line of its own step would match itself). Do not put the word `fallo` in an `esperar_log` text: the `va` line would match `--fail "MACKY_GUION .* fallo"`.
+- An unreadable or malformed file gives `MACKY_GUION fallo <archivo> linea N: <motivo>` + `MACKY_GUION fin fallo paso 0` and closes the game.
 
-## La captura
+## The capture
 
-`captura` pide al ejecutor **un** cuadro (`RequestFrameCapture`). El puente D3D9 marca el siguiente `Present` como captura, lee el back buffer de la GPU a la CPU solo en ese cuadro y lo entrega; si el cuadro no dibujó nada, espera al siguiente. Mientras no hay pedido no cuesta nada (es un atómico). Es el back buffer del juego a la resolución que el juego pidió (Sims 2: 1552×1008, aunque la capa de Metal sea de 3104×2016; incluye el margen que el motor no muestra), no el drawable de la ventana: el drawable de `CAMetalLayer` es `framebufferOnly` y leerlo obligaría a cambiar la presentación.
+`captura` asks the executor for **one** frame (`RequestFrameCapture`). The D3D9 bridge marks the next `Present` as a capture, reads the back buffer from the GPU to the CPU only on that frame and hands it over; if the frame drew nothing, it waits for the next one. While there is no request it costs nothing (it is an atomic). It is the game's back buffer at the resolution the game asked for (Sims 2: 1552×1008, even though the Metal layer is 3104×2016; it includes the margin the engine does not show), not the window's drawable: the `CAMetalLayer` drawable is `framebufferOnly`, and reading it would force a change to presentation.
 
-Pendiente: la captura solo existe en el puente D3D9 x86. DirectDraw (`x86_ddraw.cpp`), D3D12/DXGI y el ejecutor x64 no la implementan todavía; un juego por esas rutas devuelve `false` en `request_frame` y el paso falla con un motivo claro.
+Pending: capture only exists in the x86 D3D9 bridge. DirectDraw (`x86_ddraw.cpp`), D3D12/DXGI and the x64 executor do not implement it yet; a game on those paths returns `false` from `request_frame` and the step fails with a clear reason.
 
-## Plantilla para otro juego
+**x64 games (`macky/x64_game_host.hpp`, AoM's harness `test_x64_hybrid aom` with `MACKY_X64_AOM_WINDOW=1`).** `X64GuionHooks` gives the virtual clock, `clic` (pushed into SDL's queue at the window point of the guest client pixel, so it takes the physical mouse's path: SDL → `GuestInput` → `HostInput` → `WM_*`), `tecla`, `escribir`, the state `juego` and `salir`. There is no drawn-frame counter or capture on the D3D12 path yet: wait with `esperar_log "present dump #1500 "` (with `MACKY_DUMP_PRESENT_DIR/EVERY/LIST`) or `esperar_log "Present #1500 "` (`MACKY_AT_TRACE=1`, every 60th Present) and take pictures with the present dump. Click coordinates are guest client pixels (AoM full screen on a 3024 × 1964 panel: the back buffer's pixels).
 
-Lo que un juego nuevo (AoM, NFSU2…) hace para tener guiones. Todo lo genérico ya está en macky-core; el juego solo conecta ganchos en su bucle del host. Referencia completa: `sims2-mac/src/main.cpp` (busca `MACKY_GUION`) y `sims2-mac/guiones/`.
+AoM's harness also takes `orden <file>`: the step waits until `<file>` exists, runs its single line (`clic X Y`, `clic_derecho X Y`, `tecla NAME` or `nada`) through the same hooks and deletes it. A long run can then be driven screen by screen: look at the latest present dump, write the next input, without restarting a game that takes ~14 minutes to reach its menus.
 
-### 1. Ganchos mínimos (`macky::guion::Hooks`)
+`MACKY_X64_AOM_PROFILE=<dir>` keeps the guest's `C:\Users\macky` (and the isolated Steam folder) in `<dir>` between runs; without it every run is a first start in a scratch folder. Never point it at the player's real saves.
 
-| Gancho | Obligatorio | Cómo lo hace Sims 2 |
+AoM's harness signs in with the real Steam account, so account writes are isolated (always on, `x64_steam_isolation.hpp`): Steam Cloud files, stats and achievements stay in `<profile>/steam_isolated`, and Workshop, inventory, leaderboard, screenshot and favorites writes are refused with a `[steam isolated]` line. This is test isolation, not product behavior. It covers Steam only: what the game sends to its own servers (PlayFab, RelicLink) still goes out.
+
+## Template for another game
+
+What a new game (AoM, NFSU2…) does to get scripts. Everything generic is already in macky-core; the game only wires hooks into its host loop. Full reference: `sims2-mac/src/main.cpp` (search for `MACKY_GUION`) and `sims2-mac/guiones/`.
+
+### 1. Minimum hooks (`macky::guion::Hooks`)
+
+| Hook | Required | How Sims 2 does it |
 |---|---|---|
-| `game_seconds` | Sí (si falta, `esperar Ns` usa el reloj de pared) | `exec->PeekVirtualMicros() / 1e6`, 0 mientras el ejecutor no existe |
-| `drawn_frames` | Sí | `exec->PresentCountersNow().drawn_presents` |
-| `last_frame_draws` | Recomendado | `exec->PresentCountersNow().last_draws` |
-| `click(x, y, boton)` | Sí | `WM_MOUSEMOVE` + `WM_xBUTTONDOWN/UP` con `lParam = y << 16 \| x` por `PostHostWindowEvent` (el mismo `post_click` que `MACKY_AUTOCLICK`); `false` sin ejecutor |
-| `key` / `text` | Sí si el juego usa teclado | `macky::guion::SdlKeyHook()` / `SdlTextHook()` envueltos en "hay ejecutor": empujan eventos a la cola de SDL y siguen el mismo camino que el teclado real |
-| `request_frame(cb)` | Sí | `exec->RequestFrameCapture(cb)`; `false` sin ejecutor |
-| `quit` | Sí | El mismo camino que SIGTERM (`force_quit`: guarda HKCU, `RequestStop`, escribe la cobertura). **No** `WM_CLOSE`: el juego puede abrir su propio "¿salir?" y quedarse esperando |
-| `state(nombre)` | Opcional | `juego` (ejecutor corriendo), `dibujando` (primer cuadro con dibujo); `-1` para un nombre desconocido |
-| `commands` | Opcional | Ninguno todavía |
-| `wall_seconds`, `log` | No (solo pruebas) | Sin tocar |
+| `game_seconds` | Yes (if missing, `esperar Ns` uses the wall clock) | `exec->PeekVirtualMicros() / 1e6`, 0 while the executor does not exist |
+| `drawn_frames` | Yes | `exec->PresentCountersNow().drawn_presents` |
+| `last_frame_draws` | Recommended | `exec->PresentCountersNow().last_draws` |
+| `click(x, y, boton)` | Yes | `WM_MOUSEMOVE` + `WM_xBUTTONDOWN/UP` with `lParam = y << 16 \| x` through `PostHostWindowEvent` (the same `post_click` as `MACKY_AUTOCLICK`); `false` without an executor |
+| `key` / `text` | Yes if the game uses the keyboard | `macky::guion::SdlKeyHook()` / `SdlTextHook()` wrapped in "there is an executor": they push events onto the SDL queue and follow the same path as the real keyboard |
+| `request_frame(cb)` | Yes | `exec->RequestFrameCapture(cb)`; `false` without an executor |
+| `quit` | Yes | The same path as SIGTERM (`force_quit`: saves HKCU, `RequestStop`, writes coverage). **Not** `WM_CLOSE`: the game may open its own "quit?" dialog and sit waiting |
+| `state(nombre)` | Optional | `juego` (executor running), `dibujando` (first frame that draws); `-1` for an unknown name |
+| `commands` | Optional | None yet |
+| `wall_seconds`, `log` | No (tests only) | Left untouched |
 
-Regla de los ganchos: **nunca bloquean**. Si todavía no se puede (sin ventana, cargando), devuelven `false`/`0` y el paso reintenta en la siguiente vuelta.
+Hook rule: **they never block**. If it is not possible yet (no window, loading), they return `false`/`0` and the step retries on the next tick.
 
-### 2. Pasos exactos
+### 2. Exact steps
 
-1. `#include "macky/guion.hpp"` en el `main` del juego.
-2. Antes del bucle principal del host, arma los `Hooks` de la tabla y crea el runner:
+1. `#include "macky/guion.hpp"` in the game's `main`.
+2. Before the host's main loop, build the `Hooks` from the table and create the runner:
    `std::unique_ptr<macky::guion::Runner> guion = macky::guion::FromEnv(std::move(hooks));`
-   (devuelve `nullptr` sin `MACKY_GUION`; ya copia stdout/stderr para `esperar_log`).
-3. En **cada vuelta** del bucle principal (hilo de SDL, no el del invitado): `if (guion) guion->Tick();`. No bloquea; varios pasos instantáneos pueden correr en la misma vuelta.
-4. Si el juego entra por un puente que no captura (DirectDraw, D3D12, x64), `request_frame` devuelve `false` hasta que ese puente llame `exec->DeliverFrameCapture(w, h, bgra)` en su `Present` cuando `exec->FrameCapturePending()`; copia el patrón de `PresentFrame` en `x86_d3d9_bridge.cpp` (`once_capturing`).
-5. Escribe un guion de ejemplo en `<juego>/guiones/` (arranque → pantalla clave → captura → `salir`) con las coordenadas de **su** tamaño de ventana anotadas arriba, y un `guiones/README.md` corto con el comando de `correr`.
-6. Si el juego tiene un momento que el log no marca y el tiempo virtual no basta (menú listo, partida cargada), agrega un estado en `Hooks::state` leyendo algo propio del juego (una variable del invitado, un contador del ejecutor) en vez de esperar segundos a ciegas.
-7. Verifica: `ctest -R guion` en macky-core, compila y firma la `.app`, y corre el guion de ejemplo con `tools/macky correr … --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo"`.
+   (returns `nullptr` without `MACKY_GUION`; it already copies stdout/stderr for `esperar_log`).
+3. On **every tick** of the main loop (the SDL thread, not the guest thread): `if (guion) guion->Tick();`. It does not block; several instant steps can run in the same tick.
+4. If the game goes through a bridge that does not capture (DirectDraw, D3D12, x64), `request_frame` returns `false` until that bridge calls `exec->DeliverFrameCapture(w, h, bgra)` in its `Present` when `exec->FrameCapturePending()`; copy the pattern from `PresentFrame` in `x86_d3d9_bridge.cpp` (`once_capturing`).
+5. Write an example script in `<juego>/guiones/` (startup → key screen → capture → `salir`) with the coordinates for **its** window size noted at the top, and a short `guiones/README.md` with the `correr` command.
+6. If the game has a moment the log does not mark and virtual time is not enough (menu ready, save loaded), add a state in `Hooks::state` that reads something game-specific (a guest variable, an executor counter) instead of waiting blind for seconds.
+7. Verify: `ctest -R guion` in macky-core, build and sign the `.app`, and run the example script with `tools/macky run … --until "MACKY_GUION fin" --fail "MACKY_GUION .* fallo"`.
 
-### 3. Cómo elegir las esperas
+### 3. How to choose the waits
 
-- **Lo más robusto:** `esperar_log` con una línea que el juego o el runtime ya imprimen, o `esperar_estado` con un estado propio.
-- **Escenas pesadas:** `esperar_draws N` (un menú dibuja decenas de draws; un mundo, cientos o miles).
-- **Tiempo virtual** (`esperar Ns`): determinista entre corridas del mismo Mac, pero frágil si cambian las cargas; úsalo para pantallas sin otra señal.
-- `esperar N cuadros` sirve para dejar asentar una escena antes de `captura`.
+- **Most robust:** `esperar_log` with a line the game or the runtime already prints, or `esperar_estado` with a game-specific state.
+- **Heavy scenes:** `esperar_draws N` (a menu draws dozens of draws; a world, hundreds or thousands).
+- **Virtual time** (`esperar Ns`): deterministic across runs on the same Mac, but fragile if load times change; use it for screens with no other signal.
+- `esperar N cuadros` is useful to let a scene settle before `captura`.

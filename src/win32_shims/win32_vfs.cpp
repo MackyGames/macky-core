@@ -802,6 +802,10 @@ DWORD GetLastError() {
     return g_last_error;
 }
 
+static std::atomic<uint64_t> g_files_opened{0};
+void Win32Vfs::NoteFileOpened() { g_files_opened.fetch_add(1, std::memory_order_relaxed); }
+uint64_t Win32Vfs::FilesOpened() { return g_files_opened.load(std::memory_order_relaxed); }
+
 void SetLastError(DWORD error) {
     g_last_error = error;
 }
@@ -875,6 +879,7 @@ HANDLE CreateFileA(
         SetLastError(ERROR_SUCCESS);
     }
 
+    Win32Vfs::NoteFileOpened();
     auto* handle = new FileHandle;
     handle->fp = fp;
     handle->readable = want_read;
@@ -1633,7 +1638,7 @@ bool ApplyKeepDownloadedOnce(const std::vector<std::string>& folders, const std:
         }
         fs::create_directories(folder, ec);
         if (::setxattr(folder.c_str(), kPinAttribute, "1", 1, 0, 0) != 0) {
-            std::fprintf(stderr, "[macky-core] no se pudo marcar \"%s\" como Mantener descargado (errno %d)\n",
+            std::fprintf(stderr, "[macky-core] could not mark \"%s\" as Keep Downloaded (errno %d)\n",
                          folder.c_str(), errno);
             all_ok = false;
         }

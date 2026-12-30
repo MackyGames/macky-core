@@ -117,8 +117,10 @@ Decision Decide(const DecisionInput& in);
 // ---- toolchain (Apple Command Line Tools) ----
 struct ToolchainInfo {
     bool available = false;
-    std::string developer_dir;  // xcode-select -p
-    std::string cxx;            // <developer_dir>/usr/bin/clang++ (never the /usr/bin shim: it opens Apple's installer)
+    std::string developer_dir;  // xcode-select -p, or the Command Line Tools when that folder has no compiler
+    std::string cxx;            // clang++ inside developer_dir (never the /usr/bin shim: it opens Apple's installer):
+                                // usr/bin/ (Command Line Tools) or Toolchains/XcodeDefault.xctoolchain/usr/bin/ (Xcode)
+    std::string sdkroot;        // macOS SDK for that clang++ (SDKROOT): Xcode's toolchain clang++ does not find it alone
     std::string why_not;        // short reason when unavailable
 };
 struct ToolchainProbe {  // injectable for tests
@@ -148,19 +150,20 @@ float ProgressFraction(Stage stage, uint32_t done, uint32_t total);  // weights:
 struct JobSpec {
     std::string helper;        // macky_recomp
     std::string exe;
-    std::string coverage_dir;  // merged
+    std::string coverage_dir;  // merged; "" = none (x64)
     std::string out;
     std::string work_dir;      // kept between builds: unchanged chunks are not recompiled
     std::vector<std::string> extra_args;  // e.g. --lift-section .securom
     unsigned jobs = 0;         // 0 = number of cores
     int nice = 10;
     std::string cxx;           // CXX for the helper ("" = leave the environment alone)
+    std::string sdkroot;       // SDKROOT for the helper ("" = leave the environment alone)
 };
 using ProgressFn = std::function<void(const Progress&)>;  // called from the reader thread
 
 class RecompJob {
 public:
-    RecompJob() = default;
+    RecompJob();
     ~RecompJob();  // cancels a running build
     RecompJob(const RecompJob&) = delete;
     RecompJob& operator=(const RecompJob&) = delete;
@@ -175,6 +178,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// ---- a module the guest maps in memory (X86HybridExecutor::SetMemoryModuleTranslator) ----
+struct MemoryModuleBuild {
+    std::string state_dir;     // the result goes to <state_dir>/decrypted/mem-<code hash>-<ABI>.dylib
+    std::string helper_path;   // macky_recomp
+    std::function<ToolchainInfo()> detect_toolchain;  // tests; empty = DetectToolchain
+};
+// The module for that code: the one built before, or a new one (about 2 s for SteamStub's 112 KB; blocks). ""
+// with the reason in the log when it cannot be built: the interpreter runs it. Everything stays on this Mac, in
+// the folder of the decrypted snapshots; the PE file and the C++ made from it are deleted when the build ends.
+std::string TranslateMemoryModule(const MemoryModuleBuild& build, const std::vector<uint8_t>& pe_file, uint32_t code_hash);
+
 // ---- orchestration ----
 struct Options {
     std::string game_id;                // log lines
@@ -185,6 +199,10 @@ struct Options {
     std::string local_coverage_dir;     // the folder the recorder writes (and the seed merges into)
     std::string module_path;            // where the module lives (state_dir/<name>.dylib)
     std::vector<std::string> recomp_args;
+    // The build finds the code by itself (recomp_args has --static), so it needs no coverage; when there is some it
+    // is added. For an exe nobody has coverage of, such as one whose code only exists decrypted on this Mac. Its
+    // objects (hundreds of MB, made from that code) are deleted once the module is built.
+    bool whole_program = false;
     unsigned jobs = 0;
     int nice = 10;
     // Hooks for tests; empty = the real thing.
