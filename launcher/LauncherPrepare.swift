@@ -12,7 +12,7 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     static func of(_ name: String) -> PlayerStep {
         switch name {
         case "copy": .copy
-        case "tools": .tools
+        case "tools", "converter": .tools
         default: .prepare
         }
     }
@@ -121,6 +121,30 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
         }
     }
 
+    /// Apple's page in the player's browser: they sign in there and open what it downloads. When the converter is there the
+    /// preparation goes on by itself.
+    func getConverter() {
+        looking?.cancel()
+        looking = Task {
+            guard let page = await findConverter() else {
+                if !Task.isCancelled { phase = .failed(code: "converter_offline", detail: ""); say?(self) }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            phase = .failed(code: "converter_missing", detail: "")
+            openPage(page)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                await look()
+                guard names.contains("converter") else { return }
+                if !pending.contains("converter") { return start() }
+            }
+        }
+    }
+    @ObservationIgnored var findConverter: () async -> URL? = { await AppleConverter.find() }
+    @ObservationIgnored var openPage: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
     /// VoiceOver hears each step begin and end, never the count.
     @ObservationIgnored var say: ((PrepareRun) -> Void)?
 
@@ -143,11 +167,12 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
 /// Design checks only: the wizard in a state, without a helper.
 extension PrepareRun {
     static let examples: [(String, Phase, Int, Double?)] = [
-        ("needed", .needed, 0, nil), ("capture", .running, 3, nil), ("translate", .running, 4, 0.42), ("paused", .paused, 4, nil),
-        ("tools", .failed(code: "tools_missing", detail: ""), 1, nil), ("store", .failed(code: "store_closed", detail: ""), 3, nil),
-        ("space", .failed(code: "no_space", detail: "2300"), 0, nil), ("failed", .failed(code: "build_failed", detail: ""), 4, nil), ("ready", .ready, 6, nil)]
+        ("needed", .needed, 0, nil), ("capture", .running, 4, nil), ("translate", .running, 5, 0.42), ("paused", .paused, 5, nil),
+        ("tools", .failed(code: "tools_missing", detail: ""), 1, nil), ("converter", .failed(code: "converter_missing", detail: ""), 2, nil), ("no_page", .failed(code: "converter_offline", detail: ""), 2, nil),
+        ("store", .failed(code: "store_closed", detail: ""), 4, nil),
+        ("space", .failed(code: "no_space", detail: "2300"), 0, nil), ("failed", .failed(code: "build_failed", detail: ""), 5, nil), ("ready", .ready, 7, nil)]
     func show(_ phase: Phase, done: Int, fraction: Double?) {
-        names = ["copy", "tools", "libraries", "capture", "translate", "graphics"]
+        names = ["copy", "tools", "converter", "libraries", "capture", "translate", "graphics"]
         pending = Array(names.dropFirst(done))
         self.phase = phase; self.fraction = fraction
         current = phase == .needed || phase == .ready ? "" : pending.first ?? ""
@@ -168,6 +193,7 @@ extension PrepareRun {
         case .pausing: (text("macky.launcher.pausing", []), .working(fraction), {})
         case .paused: (text("macky.launcher.continue", []), .prepare, { self.start() })
         case .failed("tools_missing", _): (text("macky.launcher.install_tools", []), .install, { self.installTools() })
+        case .failed("converter_missing", _), .failed("converter_offline", _): (text("macky.launcher.get_converter", []), .install, { self.getConverter() })
         case .failed("store_closed", _): (text("macky.launcher.open_steam", []), .openStore, { Self.openSteam() })
         case .failed: (text("macky.launcher.retry", []), .retry, { self.start() })
         }
@@ -181,7 +207,7 @@ extension PrepareRun {
     func failure(_ text: LauncherText) -> String? {
         guard case .failed(let code, let detail) = phase else { return nil }
         let known = ["copy_missing", "copy_incomplete", "copy_updating", "copy_too_old", "copy_too_new", "copy_unsupported", "no_space",
-                     "tools_missing", "store_closed", "converter_missing"]
+                     "tools_missing", "store_closed", "converter_missing", "converter_offline"]
         guard known.contains(code) else { return text("macky.launcher.error_other", []) }
         let gigabytes = String(max(1, ((Int(detail) ?? 0) + 999) / 1000))  // no_space brings the MB that are missing
         return text("macky.launcher.error_\(code)", code == "no_space" ? [gigabytes] : [])
@@ -257,7 +283,7 @@ struct PrepareSteps: View {
             Spacer(minLength: 0)
             // The next step is always the round button's. Here go only the other ways out.
             if case .failed(let code, _) = run.phase {
-                if code == "tools_missing" || code == "store_closed" { Button(text("macky.launcher.retry", [])) { run.start() } }
+                if ["tools_missing", "store_closed", "converter_missing"].contains(code) { Button(text("macky.launcher.retry", [])) { run.start() } }
                 else if let openLog, ["build_failed", "capture_failed", "helper_stopped", "graphics_unavailable"].contains(code) {
                     Button(text("macky.launcher.open_log", [])) { openLog() }
                 }

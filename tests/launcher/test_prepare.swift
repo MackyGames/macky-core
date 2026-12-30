@@ -5,19 +5,20 @@ import SwiftUI
 private let script = """
 #!/bin/sh
 d="$(dirname "$0")"
-list() { p=""; for s in copy tools capture translate graphics; do [ -e "$d/$s" ] || p="$p,\\"$s\\""; done
+list() { p=""; for s in copy tools converter capture translate graphics; do [ -e "$d/$s" ] || p="$p,\\"$s\\""; done
   r=""; [ -e "$d/run" ] && r=',"run":"'"$(cat "$d/run")"'"'
-  echo '{"result":"steps","names":["copy","tools","capture","translate","graphics"],"pending":['"${p#,}"']'"$r"'}'; [ -z "$p" ]; }
+  echo '{"result":"steps","names":["copy","tools","converter","capture","translate","graphics"],"pending":['"${p#,}"']'"$r"'}'; [ -z "$p" ]; }
 case "$1" in
 steps) list; exit 0;;
 install_tools) touch "$d/tools"; echo '{"step":"install_tools","state":"done"}'; exit 0;;
 esac
 trap 'echo "{\\"step\\":\\"$s\\",\\"state\\":\\"cancelled\\"}"; exit 2' TERM
 list
-for s in copy tools capture translate graphics; do
+for s in copy tools converter capture translate graphics; do
   [ -e "$d/$s" ] && continue
   echo '{"step":"'$s'","state":"running"}'
   if [ $s = tools ]; then echo '{"step":"tools","state":"failed","error":"tools_missing"}'; exit 1; fi
+  if [ $s = converter ]; then echo '{"step":"converter","state":"failed","error":"converter_missing"}'; exit 1; fi
   if [ $s = translate ]; then [ -e "$d/die" ] && { rm "$d/die"; kill -9 $$; }
     echo '{"step":"translate","state":"running","done":1,"total":4}'; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done; fi
   touch "$d/$s"
@@ -61,7 +62,29 @@ echo '{"result":"ready"}'
 
         // Approved in Apple's window: it goes on by itself.
         run.installTools()
+        await until("Apple's converter is missing") { run.phase == .failed(code: "converter_missing", detail: "") }
+        check(run.state(of: .tools) == .failed && run.button(text)?.label == "macky.launcher.get_converter", "the button gets the converter")
+
+        // Without internet it says so, and the same button tries again.
+        run.findConverter = { nil }
+        run.getConverter()
+        await until("no internet") { run.phase == .failed(code: "converter_offline", detail: "") }
+        check(run.button(text)?.label == "macky.launcher.get_converter", "the button tries the page again")
+
+        // The address of the file is the one that opens; installed, it goes on by itself.
+        let apple = "https://developer.apple.com/services-account/download?path=/a.pkg"
+        try (apple + "\n").write(to: folder.appending(path: "address"), atomically: true, encoding: .utf8)
+        run.findConverter = { await AppleConverter.find(folder.appending(path: "address")) }
+        var opened: [String] = []
+        run.openPage = { opened.append($0.absoluteString); FileManager.default.createFile(atPath: folder.appending(path: "converter").path, contents: nil) }
+        run.getConverter()
         await until("goes on to translate by itself") { run.current == "translate" && run.fraction == 0.25 }
+        check(opened == [apple], "opens the address of the file, once")
+        for bad in ["", "http://developer.apple.com/a", "https://developer.apple.com.evil.com/a", "https://me@developer.apple.com/a", "https://evil.com/a", "file:///a"] {
+            check(AppleConverter.address(in: bad) == nil, "refused: \(bad)")
+        }
+        let ours = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../config/metal-shader-converter.txt")
+        check(AppleConverter.address(in: try String(contentsOf: ours, encoding: .utf8)) != nil, "the address in config/ is good")
         check(run.part.map { $0.0 == 2 && $0.1 == 3 } == true, "part 2 of 3")
         check(run.button(text)?.action == .pause(0.25), "the button pauses")
         run.pause()

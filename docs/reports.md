@@ -26,7 +26,7 @@ launcher → helper ("failure") → <state>/reports/queue → POST /v1/report �
 
 **Never:** names, e-mails, accounts, personal paths, IP or MAC addresses, Steam ids, saved games, game files. `diag::SanitizeLog` cleans on the Mac, before anything is written in the queue; the Worker refuses a log that still shows `/Users/` or an e-mail. The day is stored, not the time, and the IP is not stored. The cleaning only knows patterns and this Mac's own names: **a log line must never write a player name, an account or a sign-in in the first place**.
 
-What the player has to solve (`tools_missing`, `store_closed`, `no_space`) is not a failure and is not sent.
+What the player has to solve (`tools_missing`, `converter_missing`, `converter_offline`, `store_closed`, `no_space`) is not a failure and is not sent.
 
 ## Where it lives
 

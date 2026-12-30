@@ -588,7 +588,7 @@ struct HelperProgress {
     // MARK: Report
 
     /// What the player has to solve, not us: nothing failed.
-    static let playersTurn: Set<String> = ["tools_missing", "store_closed", "no_space"]
+    static let playersTurn: Set<String> = ["tools_missing", "converter_missing", "converter_offline", "store_closed", "no_space"]
     /// Only with "Send failure reports" on, and the helper checks it again (macky/reports.hpp).
     private func tellFailure(_ what: [String]) {
         guard game.settings.contains(.reports), sendsReports else { return }

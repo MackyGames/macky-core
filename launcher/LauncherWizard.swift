@@ -179,6 +179,8 @@ struct LauncherWizard: View {
             return Screen(title: t("tools_waiting_title"), subtitle: t("tools_waiting_text"), back: back, others: slower, mood: .waiting, symbol: "wrench.adjustable.fill")
         case .failed("tools_missing", _):
             return Screen(title: t("tools_title"), subtitle: failure, back: back, others: slower, next: next, mood: .waiting, symbol: "wrench.adjustable.fill")
+        case .failed("converter_missing", _), .failed("converter_offline", _):
+            return Screen(title: t("tools_title"), subtitle: failure, back: back, others: [retry], next: next, mood: .waiting, symbol: "wrench.adjustable.fill")
         case .failed("store_closed", _):
             return Screen(title: t("steam_sign_in_title"), subtitle: failure, back: back, others: [retry], next: next, mood: .waiting, symbol: "person.crop.circle.badge.questionmark")
         case .failed(let code, _):
@@ -233,7 +235,7 @@ struct LauncherWizard: View {
     @ViewBuilder private var preparation: some View {
         switch run.phase {
         case .failed(let code, _):
-            if code == "tools_missing" { if run.isInstallingTools { busy(t("installing_tools")) } } else { ReportRow(model: model, skin: skin) }
+            if code.hasPrefix("converter_") {} else if code == "tools_missing" { if run.isInstallingTools { busy(t("installing_tools")) } } else { ReportRow(model: model, skin: skin) }
             thinking
         case .unknown, .needed, .ready: picture(model.prepared)
         case .running, .pausing, .paused:
