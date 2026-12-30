@@ -77,10 +77,15 @@ const GuestSteamClientLog& GuestSteamClientTrace();
 // pid of the Steam client for macOS (process steam_osx) if it is running, else 0.
 uint32_t RunningSteamClientPid();
 
-// Valve's Windows steamclient.dll already on this Mac (a Windows Steam installed in a CrossOver / Whisky /
-// Wine bottle: drive_c/Program Files (x86)/Steam/steamclient.dll), checked to be a PE32 i386 DLL exporting
-// CreateInterface. Empty when there is none: macOS Steam does not ship it, and it is never bundled.
+// Valve's Windows steamclient.dll on this Mac: checks the shared MackyGames cache
+// (~/Library/Application Support/MackyGames/steam/steamclient.dll, populated by FetchWindowsSteamClientDlls)
+// first, then any existing CrossOver / Whisky / Wine bottle (drive_c/Program Files (x86)/Steam/steamclient.dll).
+// Verified to be a PE32 i386 DLL exporting CreateInterface and Steam_BGetCallback.
+// Empty when there is none: macOS Steam does not ship it, and it is never bundled.
 std::string FindWindowsSteamClientDll(const std::vector<std::string>& extra_bottle_roots = {});
+
+// 64-bit counterpart (steamclient64.dll) for x64 Steam games. Checks the shared cache first, then bottles.
+std::string FindWindowsSteamClient64Dll(const std::vector<std::string>& extra_bottle_roots = {});
 
 // Registry the guest's steam_api reads to find the client (Proton's steam_helper does the same; only the
 // values the SteamStub DRM of Sims 2 Legacy was seen reading at 0x100046a7/0x1000456c):

@@ -212,7 +212,7 @@ extension PrepareRun {
         guard case .failed(let code, let detail) = phase else { return nil }
         if code == "converter_missing", isGettingConverter { return text("macky.launcher.converter_waiting_text", []) }
         let known = ["copy_missing", "copy_incomplete", "copy_updating", "copy_too_old", "copy_too_new", "copy_unsupported", "no_space",
-                     "tools_missing", "store_closed", "converter_missing", "converter_offline"]
+                     "tools_missing", "store_closed", "converter_missing", "converter_offline", "steam_client_offline"]
         guard known.contains(code) else { return text("macky.launcher.error_other", []) }
         let gigabytes = String(max(1, ((Int(detail) ?? 0) + 999) / 1000))  // no_space brings the MB that are missing
         return text("macky.launcher.error_\(code)", code == "no_space" ? [gigabytes] : [])
@@ -227,6 +227,7 @@ extension PrepareRun {
         switch isWorking ? current : "" {
         case "copy": return text("macky.launcher.doing_copy", [])
         case "tools": return text("macky.launcher.doing_tools", [])
+        case "steam_client": return text("macky.launcher.doing_steam_client", [])
         case "capture": return text("macky.launcher.doing_capture", [])
         case "graphics": return text("macky.launcher.doing_graphics", [])
         case "": return text("macky.launcher.needed", [])

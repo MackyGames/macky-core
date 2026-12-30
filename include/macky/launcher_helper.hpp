@@ -24,6 +24,10 @@ int Texts(steps::Writer& out, const TextsOptions& options);
 steps::Step ToolsStep();
 int InstallTools(steps::Writer& out);
 
+// "steam_client" as a step: ensures Valve's official signed Windows steamclient.dll (and steamclient64.dll when
+// require_64bit is true) is available locally, downloading it from Valve's public Steam client CDN when missing.
+steps::Step SteamClientStep(bool require_64bit = false);
+
 // Runs a program of the app as (part of) a step: its own process group, `extra_env` ("NAME=value") over this
 // process's, output to `log`. A stop ends it with SIGTERM, and with SIGKILL after 10 s. Returns the exit status, -1 =
 // it could not start or a signal ended it. `tick` is called about five times per second.

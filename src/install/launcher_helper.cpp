@@ -3,6 +3,8 @@
 #include "macky/game_launch.hpp"
 #include "macky/locale.hpp"
 #include "macky/prepare.hpp"
+#include "macky/steam_bridge/steamclient_fetch.hpp"
+#include "macky/steam_bridge/steamclient_x86.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -54,6 +56,34 @@ steps::Step ToolsStep() {
 int InstallTools(steps::Writer& out) {
     if (!prepare::DetectToolchain().available && !prepare::RequestToolchainInstall()) return out.Failed("install_tools", "cannot_start"), 1;
     return out.Done("install_tools"), 0;
+}
+
+steps::Step SteamClientStep(bool require_64bit) {
+    steps::Step step;
+    step.name = "steam_client";
+    step.present = [require_64bit] {
+        if (steam_bridge::FindWindowsSteamClientDll().empty()) return false;
+        if (require_64bit && steam_bridge::FindWindowsSteamClient64Dll().empty()) return false;
+        return true;
+    };
+    step.run = [require_64bit](const steps::Report& report) {
+        if (!steam_bridge::FindWindowsSteamClientDll().empty() &&
+            (!require_64bit || !steam_bridge::FindWindowsSteamClient64Dll().empty())) {
+            return steps::StepEnd::Ok();
+        }
+        steam_bridge::FetchSteamClientOptions opt;
+        opt.require_64bit = require_64bit;
+        opt.progress = [&](uint64_t done, uint64_t total) {
+            if (steps::StopRequested()) return false;
+            if (report && total > 0) report(done, total, "");
+            return true;
+        };
+        const auto res = steam_bridge::FetchWindowsSteamClientDlls(opt);
+        if (res.cancelled || steps::StopRequested()) return steps::StepEnd::Stop();
+        if (!res.ok) return steps::StepEnd::Fail(res.error_code.empty() ? "steam_client_offline" : res.error_code, res.detail);
+        return steps::StepEnd::Ok();
+    };
+    return step;
 }
 
 int RunProgram(const std::vector<std::string>& argv, const std::vector<std::string>& extra_env, const std::string& log,
