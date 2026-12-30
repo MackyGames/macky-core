@@ -23,12 +23,13 @@ Each game keeps two files, and `cmake/app_version.cmake` writes them into the ap
 
 | File | What |
 |---|---|
-| `version.txt` | `0.1.0`. `CFBundleVersion`, the number that is compared, comes from it: `major*1000000 + minor*1000 + patch` |
-| `resources/update.cfg` | `url=` (ends in `/`) and `key=` (public key, `macky_seed public-key`). **While `key` is empty the app has neither and looks for nothing** |
+| `version.txt` | `0.1.0`. `CFBundleVersion`, the number that is compared, comes from it: `(major*1000000 + minor*1000 + patch) * 1000 + pre` (`pre = 999` for stable, `1..998` for `beta.N` stamped by `macky release --prerelease N`) |
+| `resources/update.cfg` | `url=` (ends in `/`), optional `beta_url=` (ends in `/`) and `key=` (public key, `macky_seed public-key`). **While `key` is empty the app has none and looks for nothing** |
 
-`url` is `https://github.com/MackyGames/<repo>/releases/latest/download/`: the newest Release of the game's own repo. Therefore:
+`url` is `https://github.com/MackyGames/<repo>/releases/latest/download/` (the newest stable Release) and `beta_url` is `https://github.com/MackyGames/<repo>/releases/download/beta/` (the rolling pre-release tag for players who opt into **Beta** in Settings). Therefore:
 
-- The newest Release must always be an app's, with its three files. Seeds go out with `--latest=false`, and a pre-release is never the newest.
+- The newest stable Release must always be an app's, with its three files. Seeds go out with `--latest=false`, and a pre-release is never `releases/latest`.
+- Players who install a stable release stay on **Stable** by default (`update_channel=stable` in `<state>/launcher.cfg`). Players who install a pre-release (`CFBundleShortVersionString` containing `-`, e.g. `0.2.0-beta.1`) start on **Beta** by default until they switch in Settings. Opting into **Beta** checks both `url` and `beta_url` and picks whichever verified release has the higher build number, so Beta players move onto the next stable release automatically. Switching back to **Stable** takes effect on the next stable release (no downgrade).
 - The Release is a draft until its files are up. A Release without them leaves players without updates until the next one.
 - An app that was installed without the two keys never updates by itself: it is replaced by hand once.
 - **The private key signs every update there will be.** It is not the seeds' key, it stays outside the repos, and it needs a copy somewhere else: without it, installed apps accept nothing more.

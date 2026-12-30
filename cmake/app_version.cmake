@@ -1,10 +1,12 @@
 # The version of a game's app and where it looks for a newer one (macky/app_update.hpp), written into its Info.plist.
 # The game keeps two files:
 #   version.txt            0.1.0
-#   resources/update.cfg   url=https://.../   (ends in "/")
-#                          key=<64 hex>       public key of the updates; empty = the app looks for nothing
+#   resources/update.cfg   url=https://.../        (ends in "/")
+#                          beta_url=https://.../   (optional; ends in "/")
+#                          key=<64 hex>            public key of the updates; empty = the app looks for nothing
 #
-# CFBundleVersion, the number the updater compares, comes from the version: major*1000000 + minor*1000 + patch.
+# CFBundleVersion, the number the updater compares, comes from the version:
+#   (major*1000000 + minor*1000 + patch) * 1000 + pre   (pre = 999 for stable, 1..998 for beta.N in macky release).
 #   macky_write_app_version(<plist> <game folder>)
 #   cmake -DPLIST=<plist> -DGAME=<game folder> -P app_version.cmake
 
@@ -14,18 +16,20 @@ function(macky_write_app_version plist game)
     if(NOT _version MATCHES "^(0|[1-9][0-9]?[0-9]?)\\.(0|[1-9][0-9]?[0-9]?)\\.(0|[1-9][0-9]?[0-9]?)$")
         message(FATAL_ERROR "${game}/version.txt: '${_version}' is not X.Y.Z with numbers below 1000")
     endif()
-    math(EXPR _build "${CMAKE_MATCH_1} * 1000000 + ${CMAKE_MATCH_2} * 1000 + ${CMAKE_MATCH_3}")
-    if(_build EQUAL 0)
+    math(EXPR _base "${CMAKE_MATCH_1} * 1000000 + ${CMAKE_MATCH_2} * 1000 + ${CMAKE_MATCH_3}")
+    if(_base EQUAL 0)
         message(FATAL_ERROR "${game}/version.txt: 0.0.0 is not a version")
     endif()
+    math(EXPR _build "${_base} * 1000 + 999")
     set(_keys "CFBundleShortVersionString;${_version}" "CFBundleVersion;${_build}")
 
     set(_url "")
+    set(_beta_url "")
     set(_key "")
     if(EXISTS "${game}/resources/update.cfg")
-        file(STRINGS "${game}/resources/update.cfg" _lines REGEX "^(url|key)=")
+        file(STRINGS "${game}/resources/update.cfg" _lines REGEX "^(url|beta_url|key)=")
         foreach(_line IN LISTS _lines)
-            string(REGEX MATCH "^(url|key)=(.*)$" _ "${_line}")
+            string(REGEX MATCH "^(url|beta_url|key)=(.*)$" _ "${_line}")
             string(STRIP "${CMAKE_MATCH_2}" _${CMAKE_MATCH_1})
         endforeach()
     endif()
@@ -38,6 +42,12 @@ function(macky_write_app_version plist game)
             message(FATAL_ERROR "${game}/resources/update.cfg: url must be https and end in /")
         endif()
         list(APPEND _keys "MackyUpdateURL;${_url}" "MackyUpdateKey;${_key}")
+        if(NOT _beta_url STREQUAL "")
+            if(NOT _beta_url MATCHES "^https://.+/$" AND NOT _beta_url MATCHES "^http://127\\.0\\.0\\.1(:[0-9]+)?/.*$")
+                message(FATAL_ERROR "${game}/resources/update.cfg: beta_url must be https and end in /")
+            endif()
+            list(APPEND _keys "MackyUpdateBetaURL;${_beta_url}")
+        endif()
     endif()
 
     find_program(MACKY_PLUTIL plutil REQUIRED)

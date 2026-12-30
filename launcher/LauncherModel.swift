@@ -69,6 +69,8 @@ struct HelperProgress {
     private(set) var keepsLog = true
     private(set) var sendsReports = false      // failures go to us on their own, only with the player's yes
     private(set) var lastReport = ""           // file with what was sent last
+    private(set) var updateChannel = "stable"  // "stable" (default) or "beta" (opt-in)
+    private(set) var updatesEnabled = false    // true when Info.plist has MackyUpdateURL and MackyUpdateKey
     private(set) var root = ""
     private(set) var state = ""
     private var setupDone = false
@@ -168,6 +170,8 @@ struct HelperProgress {
         keepsLog = line.flag("log"); root = line.text("root"); state = line.text("state_dir"); setupDone = line.flag("setup")
         language = line.text("language"); languageChoice = line.text("language_choice")
         sendsReports = line.flag("reports"); lastReport = line.text("last_report")
+        updateChannel = line.text("update_channel") == "beta" ? "beta" : "stable"
+        updatesEnabled = line.flag("updates_enabled")
     }
     private func set(_ key: String, _ value: String) async { await ask(["set", key, value], read) }
 
@@ -176,6 +180,11 @@ struct HelperProgress {
     func setShare(_ on: Bool) { share = on; shareAsked = true; Task { await set("share", on ? "1" : "0") }; if step == .share { step = .done } }
     func setReports(_ on: Bool) { sendsReports = on; Task { await set("reports", on ? "1" : "0") } }
     func setLog(_ on: Bool) { keepsLog = on; if !on { report = nil }; Task { await set("log", on ? "1" : "0") } }
+    func setUpdateChannel(_ channel: String) {
+        let value = channel == "beta" ? "beta" : "stable"
+        updateChannel = value
+        Task { await set("update_channel", value); await update.look(reset: true) }
+    }
     func setLanguage(_ code: String) {
         languageChoice = code
         Task { await set("language", code); await loadTexts(); await loadArt() }
@@ -212,6 +221,7 @@ struct HelperProgress {
 
     /// Pictures of every screen need a copy to show, even when none is installed.
     func loadForShots() async {
+        updatesEnabled = true
         await scan()
         original = found.first { $0.source == "steam" } ?? found.first ?? ours
         if original != nil { prepareWhere(); if ours == nil { ours = original } }

@@ -140,11 +140,55 @@ bool Opens(const std::string& app, const Options& o) {
     return !late && task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
 }
 
-bool GetText(const Options& o, const std::string& name, std::string* out) {
-    return o.get(o.feed_url + name, 0, [] {}, [&](const char* p, size_t n) {
+bool GetText(const Options& o, const std::string& base_url, const std::string& name, std::string* out) {
+    return o.get(base_url + name, 0, [] {}, [&](const char* p, size_t n) {
         out->append(p, n);
         return out->size() < 64 * 1024;
     });
+}
+
+Found LookFeed(const Options& o, const std::string& base_url, const ed25519::PublicKey& key, Release* out, std::string* error) {
+    const auto fail = [&](const char* why) { if (error) *error = why; return Found::Failed; };
+    std::string json, hex;
+    if (!GetText(o, base_url, "update.json", &json) || !GetText(o, base_url, "update.json.sig", &hex)) return fail("update_network");
+    while (!hex.empty() && std::isspace(static_cast<unsigned char>(hex.back()))) hex.pop_back();
+    ed25519::Signature sig;
+    if (!ed25519::FromHex(hex, sig.data(), sig.size()) || !ed25519::Verify(key, reinterpret_cast<const uint8_t*>(json.data()), json.size(), sig) ||
+        !ParseRelease(json, out) || out->bundle_id != InfoText(o.app, @"CFBundleIdentifier")) return fail("update_signature");
+    return out->build > Build(o.app) ? Found::Newer : Found::UpToDate;
+}
+
+Found LookResolved(const Options& o, Release* out, std::string* chosen_feed, std::string* error) {
+    ed25519::PublicKey key;
+    if (o.feed_url.empty() || !ed25519::FromHex(o.public_key_hex, key.data(), key.size())) return Found::Off;
+    if (o.channel != Channel::Beta || o.beta_feed_url.empty()) {
+        if (chosen_feed) *chosen_feed = o.feed_url;
+        return LookFeed(o, o.feed_url, key, out, error);
+    }
+    Release stable_r, beta_r;
+    std::string stable_err, beta_err;
+    const Found sf = LookFeed(o, o.feed_url, key, &stable_r, &stable_err);
+    const Found bf = LookFeed(o, o.beta_feed_url, key, &beta_r, &beta_err);
+    if ((sf == Found::Failed && stable_err == "update_signature") || (bf == Found::Failed && beta_err == "update_signature")) {
+        if (error) *error = "update_signature";
+        return Found::Failed;
+    }
+    const bool s_new = sf == Found::Newer, b_new = bf == Found::Newer;
+    if (s_new && b_new) {
+        if (beta_r.build > stable_r.build) {
+            *out = beta_r;
+            if (chosen_feed) *chosen_feed = o.beta_feed_url;
+        } else {
+            *out = stable_r;
+            if (chosen_feed) *chosen_feed = o.feed_url;
+        }
+        return Found::Newer;
+    }
+    if (b_new) { *out = beta_r; if (chosen_feed) *chosen_feed = o.beta_feed_url; return Found::Newer; }
+    if (s_new) { *out = stable_r; if (chosen_feed) *chosen_feed = o.feed_url; return Found::Newer; }
+    if (sf == Found::UpToDate || bf == Found::UpToDate) return Found::UpToDate;
+    if (error) *error = !stable_err.empty() ? stable_err : beta_err;
+    return Found::Failed;
 }
 
 }  // namespace
@@ -202,38 +246,50 @@ Get HttpGet() {
     };
 }
 
+Channel ChannelFromText(const std::string& text) { return text == "beta" ? Channel::Beta : Channel::Stable; }
+const char* ChannelName(Channel channel) { return channel == Channel::Beta ? "beta" : "stable"; }
+bool IsPrerelease(const std::string& app) {
+    @autoreleasepool { return InfoText(app, @"CFBundleShortVersionString").find('-') != std::string::npos; }
+}
+Channel DefaultChannel(const std::string& app) { return IsPrerelease(app) ? Channel::Beta : Channel::Stable; }
+Channel ReadChannel(const std::string& state_dir, Channel fallback) {
+    const std::string v = helper::Value(state_dir, "update_channel");
+    if (v == "beta") return Channel::Beta;
+    if (v == "stable") return Channel::Stable;
+    return fallback;
+}
+bool WriteChannel(const std::string& state_dir, Channel channel) { return helper::SetValue(state_dir, "update_channel", ChannelName(channel)); }
+
+bool Configured(const std::string& app) {
+    @autoreleasepool {
+        ed25519::PublicKey key;
+        return !InfoText(app, @"MackyUpdateURL").empty() && ed25519::FromHex(InfoText(app, @"MackyUpdateKey"), key.data(), key.size());
+    }
+}
+
 Options OptionsOf(const std::string& app, const std::string& work_dir) {
     @autoreleasepool {
         Options o;
         o.app = app;
         o.work_dir = work_dir;
         o.feed_url = InfoText(app, @"MackyUpdateURL");
+        o.beta_feed_url = InfoText(app, @"MackyUpdateBetaURL");
         o.public_key_hex = InfoText(app, @"MackyUpdateKey");
+        if (!work_dir.empty()) o.channel = ReadChannel(fs::path(work_dir).parent_path().string(), DefaultChannel(app));
         return o;
     }
 }
 
 Found Look(const Options& o, Release* out, std::string* error) {
-    @autoreleasepool {
-        const auto fail = [&](const char* why) { if (error) *error = why; return Found::Failed; };
-        ed25519::PublicKey key;
-        if (o.feed_url.empty() || !ed25519::FromHex(o.public_key_hex, key.data(), key.size())) return Found::Off;
-        std::string json, hex;
-        if (!GetText(o, "update.json", &json) || !GetText(o, "update.json.sig", &hex)) return fail("update_network");
-        while (!hex.empty() && std::isspace(static_cast<unsigned char>(hex.back()))) hex.pop_back();
-        ed25519::Signature sig;
-        if (!ed25519::FromHex(hex, sig.data(), sig.size()) || !ed25519::Verify(key, reinterpret_cast<const uint8_t*>(json.data()), json.size(), sig) ||
-            !ParseRelease(json, out) || out->bundle_id != InfoText(o.app, @"CFBundleIdentifier")) return fail("update_signature");
-        return out->build > Build(o.app) ? Found::Newer : Found::UpToDate;
-    }
+    @autoreleasepool { return LookResolved(o, out, nullptr, error); }
 }
 
 steps::StepEnd Install(const Options& o, const steps::Report& report) {
     @autoreleasepool {
         using steps::StepEnd;
         Release r;
-        std::string error;
-        const Found found = Look(o, &r, &error);
+        std::string feed, error;
+        const Found found = LookResolved(o, &r, &feed, &error);
         if (steps::StopRequested()) return StepEnd::Stop();
         if (found == Found::Failed) return StepEnd::Fail(error);
         if (found != Found::Newer) return StepEnd::Ok();
@@ -255,7 +311,7 @@ steps::StepEnd Install(const Options& o, const steps::Report& report) {
         if (have < r.size) {
             std::ofstream file(zip, std::ios::binary | std::ios::app);
             report(have, r.size, "download");
-            const bool ok = o.get(o.feed_url + r.zip, have,
+            const bool ok = o.get(feed + r.zip, have,
                 [&] { file.close(); file.open(zip, std::ios::binary | std::ios::trunc); have = 0; },
                 [&](const char* p, size_t n) {
                     if (have + n > r.size || !file.write(p, static_cast<std::streamsize>(n))) return false;

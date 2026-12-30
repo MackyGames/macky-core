@@ -219,6 +219,15 @@ struct LauncherHome: View {
             PanelDivider(skin: skin)
             toggle("share", model.share) { model.setShare($0) }
         }
+        if model.updatesEnabled {
+            PanelDivider(skin: skin)
+            PanelRow(skin: skin, title: t("update_channel"),
+                     detail: t(model.updateChannel == "beta" ? "update_channel_beta_detail" : "update_channel_stable_detail")) {
+                PanelChoice(skin: skin, label: t("update_channel"),
+                            options: [("stable", t("update_channel_stable")), ("beta", t("update_channel_beta"))],
+                            selection: Binding(get: { model.updateChannel }, set: { model.setUpdateChannel($0) }))
+            }
+        }
         PanelDivider(skin: skin)
         PanelRow(skin: skin, title: t("log_row"), detail: t("log_detail")) {
             HStack(spacing: 10) {
