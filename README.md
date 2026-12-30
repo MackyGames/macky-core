@@ -94,6 +94,14 @@ Start with the [open issues](https://github.com/MackyGames/macky-core/issues) an
 
 **Never send** game files, cracks, serial numbers, modules translated from a game, or logs with personal data.
 
+## Acknowledgments
+
+MackyGames would not exist without the open-source projects we study as technical references. We never copy or compile code from them — we learn from how they solve DirectX, Win32, CPU translation and macOS packaging, reimplement everything cleanly in `macky-core`, and cite them in our studies and commits. Thank you to the authors and contributors of:
+
+- **DirectX, Metal & Vulkan:** [Wine](https://gitlab.winehq.org/wine/wine), [vkd3d](https://gitlab.winehq.org/wine/vkd3d), [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [DXVK](https://github.com/doitsujin/dxvk), [DXMT](https://github.com/3Shain/dxmt), [MoltenVK](https://github.com/KhronosGroup/MoltenVK), [cnc-ddraw](https://github.com/FunkyFr3sh/cnc-ddraw), and [DDrawCompat](https://github.com/narzoul/DDrawCompat).
+- **CPU translation & native macOS porting:** [x86recomp](https://github.com/JTM-rootstorm/x86recomp), [daisy](https://github.com/nullmoth/daisy), [MacBox](https://github.com/aykhanium/MacBox), [nativeps5](https://github.com/computerguy526/nativeps5), [MetalHorizon](https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher), [Proton](https://github.com/ValveSoftware/Proton), and [NotProton](https://github.com/NotProtonNot/NotProton).
+- **Pipeline archives, prewarming & launcher flows:** NX2Apple (pipeline archive design, prewarm lists and "Preparing the game"), ArtCraft Launcher, and Longshot.
+
 ## Not affiliated with anyone
 
 This is an independent, open source project. It is **not affiliated with, endorsed by or sponsored by** any of the companies named here.
