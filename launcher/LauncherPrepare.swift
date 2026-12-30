@@ -36,6 +36,7 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     private let helper: URL
     private let arguments: (_ command: String) -> [String]
     private(set) var isInstallingTools = false // Apple's window is open
+    private(set) var isGettingConverter = false // Apple's page was opened
     private var run: HelperRun?
     private var watching = false                // the work is another launcher's (or MackyStore's): this one shows it
     @ObservationIgnored private var looking: Task<Void, Never>?
@@ -81,7 +82,7 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     func start() {
         guard run == nil else { return }
         looking?.cancel()
-        watching = false
+        watching = false; isGettingConverter = false
         let now = HelperRun(helper: helper, arguments: arguments("prepare"))
         run = now
         phase = .running; fraction = nil; notice = ""
@@ -132,7 +133,9 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
             }
             guard !Task.isCancelled else { return }
             phase = .failed(code: "converter_missing", detail: "")
+            isGettingConverter = true
             openPage(page)
+            say?(self)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
@@ -171,7 +174,8 @@ extension PrepareRun {
         ("tools", .failed(code: "tools_missing", detail: ""), 1, nil), ("converter", .failed(code: "converter_missing", detail: ""), 2, nil), ("no_page", .failed(code: "converter_offline", detail: ""), 2, nil),
         ("store", .failed(code: "store_closed", detail: ""), 4, nil),
         ("space", .failed(code: "no_space", detail: "2300"), 0, nil), ("failed", .failed(code: "build_failed", detail: ""), 5, nil), ("ready", .ready, 7, nil)]
-    func show(_ phase: Phase, done: Int, fraction: Double?) {
+    func show(_ phase: Phase, done: Int, fraction: Double?, getting: Bool = false) {
+        isGettingConverter = getting
         names = ["copy", "tools", "converter", "libraries", "capture", "translate", "graphics"]
         pending = Array(names.dropFirst(done))
         self.phase = phase; self.fraction = fraction
@@ -206,6 +210,7 @@ extension PrepareRun {
 
     func failure(_ text: LauncherText) -> String? {
         guard case .failed(let code, let detail) = phase else { return nil }
+        if code == "converter_missing", isGettingConverter { return text("macky.launcher.converter_waiting_text", []) }
         let known = ["copy_missing", "copy_incomplete", "copy_updating", "copy_too_old", "copy_too_new", "copy_unsupported", "no_space",
                      "tools_missing", "store_closed", "converter_missing", "converter_offline"]
         guard known.contains(code) else { return text("macky.launcher.error_other", []) }
@@ -276,6 +281,14 @@ struct PrepareSteps: View {
                 ProgressView(value: done).accessibilityLabel(run.explanation(text))
             } else {
                 ProgressView().accessibilityLabel(run.explanation(text))
+            }
+        }
+        if case .failed("converter_missing", _) = run.phase {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(1...3, id: \.self) { i in
+                    Text(verbatim: "\(i). " + text("macky.launcher.converter_guide\(i)_title", []) + ". " + text("macky.launcher.converter_guide\(i)_text", []))
+                        .font(skin.text(13)).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         HStack(spacing: 9) {

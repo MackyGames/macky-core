@@ -65,6 +65,8 @@ echo '{"result":"ready"}'
         await until("Apple's converter is missing") { run.phase == .failed(code: "converter_missing", detail: "") }
         check(run.state(of: .tools) == .failed && run.button(text)?.label == "macky.launcher.get_converter", "the button gets the converter")
 
+        check(run.failure(text) == "macky.launcher.error_converter_missing" && !run.isGettingConverter, "says why before the button")
+
         // Without internet it says so, and the same button tries again.
         run.findConverter = { nil }
         run.getConverter()
@@ -75,11 +77,12 @@ echo '{"result":"ready"}'
         let apple = "https://developer.apple.com/services-account/download?path=/a.pkg"
         try (apple + "\n").write(to: folder.appending(path: "address"), atomically: true, encoding: .utf8)
         run.findConverter = { await AppleConverter.find(folder.appending(path: "address")) }
-        var opened: [String] = []
-        run.openPage = { opened.append($0.absoluteString); FileManager.default.createFile(atPath: folder.appending(path: "converter").path, contents: nil) }
+        var opened: [String] = [], told = ""
+        run.openPage = { opened.append($0.absoluteString); told = run.failure(text) ?? ""; FileManager.default.createFile(atPath: folder.appending(path: "converter").path, contents: nil) }
         run.getConverter()
         await until("goes on to translate by itself") { run.current == "translate" && run.fraction == 0.25 }
         check(opened == [apple], "opens the address of the file, once")
+        check(told == "macky.launcher.converter_waiting_text" && !run.isGettingConverter, "waits for Apple's installer, and only until it is there")
         for bad in ["", "http://developer.apple.com/a", "https://developer.apple.com.evil.com/a", "https://me@developer.apple.com/a", "https://evil.com/a", "file:///a"] {
             check(AppleConverter.address(in: bad) == nil, "refused: \(bad)")
         }

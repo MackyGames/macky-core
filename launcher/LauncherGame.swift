@@ -233,6 +233,8 @@ extension GameLauncher {
                 model.run.show(phase, done: done, fraction: fraction)
                 await shot("\(name)-\(state)")
             }
+            model.run.show(.failed(code: "converter_missing", detail: ""), done: 2, fraction: nil, getting: true)
+            await shot("\(name)-converter-waiting")
         }
         model.page = .launcher
         for (state, phase, done, fraction) in PrepareRun.examples {
