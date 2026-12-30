@@ -1,5 +1,7 @@
 #include "macky/game_input.hpp"
 
+#include "macky/guion.hpp"
+
 #include <SDL2/SDL.h>
 
 #include <algorithm>
@@ -48,6 +50,12 @@ bool GuestInput::OnEvent(const SDL_Event& e, Guest& guest, const PointMapper& ma
     if (e.type == SDL_TEXTINPUT) {
         out_.clear();
         kbd_.OnText(e.text.text, out_);
+        Post(guest);
+        return true;
+    }
+    if (const uint32_t tt = guion::SdlTextEventType(); tt != 0 && e.type == tt) { // the script's escribir
+        out_.clear();
+        kbd_.OnText(guion::TakeSdlText(e.user.data1), out_);
         Post(guest);
         return true;
     }

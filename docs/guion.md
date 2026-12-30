@@ -25,7 +25,7 @@ One step per line; `#` starts a comment; arguments are separated by spaces and `
 | `esperar_draws 1000 [60s]` | Waits for a frame with at least N draw calls (a heavy scene already on screen) |
 | `esperar_estado <nombre> [60s]` | Waits for a game-specific state (`Hooks::state`) |
 | `clic <x> <y>` / `clic_derecho <x> <y>` | Click at **game** coordinates (the guest client area, back-buffer coordinates), not Mac window coordinates |
-| `tecla <nombre>` | Presses and releases a key by its SDL name: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… No modifiers |
+| `tecla <nombre>` | Presses and releases a key by its SDL name: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… With modifiers: `Ctrl+Shift+C`, `Cmd+Q`, `Alt+F4` (prefixes `Ctrl`, `Shift`, `Alt`, `Cmd`; pressed before the key and released after it) |
 | `escribir "texto"` | Text as if typed (UTF-8) |
 | `captura <archivo.png> [10s]` | The next drawn frame as a PNG. Relative paths go under `MACKY_GUION_SALIDA` (default `/tmp/macky_guion`) |
 | `tope <N>s` | Default timeout for `esperar_*`, inputs and game commands from that point on (120 s at the start) |

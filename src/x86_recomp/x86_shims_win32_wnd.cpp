@@ -1243,7 +1243,7 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         return true;
     });
 
-    // Layout helpers for the guest's US keyboard (GetKeyboardLayout = 0x04090409).
+    // Layout helpers for the guest's US device layout (GetKeyboardLayout: guest language over 0x0409).
     for (const char* name : {"MapVirtualKeyA", "MapVirtualKeyW"}) {
         exec.RegisterImportHandler(name, [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             uint32_t a[2]{};

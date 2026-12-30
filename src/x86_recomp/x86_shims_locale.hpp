@@ -39,6 +39,10 @@ uint32_t OemCodePage(uint32_t lcid);  // IDEFAULTCODEPAGE (GetOEMCP for lcid 0)
 bool LcidToLocaleName(uint32_t lcid, std::string& name);
 uint32_t LocaleNameToLcid(const std::string& name);
 bool IsValidCodePage(uint32_t cp);
+// GetCPInfo: MaxCharSize and the LeadByte ranges (pairs, zero-terminated) of a code page; CP_ACP, CP_OEMCP and
+// CP_THREAD_ACP are the guest language's pages. False for an unknown page.
+bool CodePageInfo(uint32_t cp, uint32_t& max_char_size, uint8_t lead[12]);
+bool IsDbcsLeadByte(uint32_t cp, uint8_t b); // IsDBCSLeadByteEx (cp 0 = guest ANSI page)
 
 // Linguistic comparison (CSTR_*); 0 with `error` set on invalid flags.
 uint32_t Compare(uint32_t lcid, uint32_t flags, const std::u16string& a, const std::u16string& b, uint32_t& error);

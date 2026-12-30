@@ -67,6 +67,10 @@ ParseResult Parse(const std::string& text, const std::vector<std::string>& extra
 // "5s", "500ms", "2.5" -> seconds; false if it is not a duration.
 bool ParseSeconds(const std::string& s, double* out);
 
+// "Ctrl+Shift+C" -> SDL names of the held modifiers in press order ("Left Ctrl", "Left Shift") and the key ("C").
+// Prefixes (any case): Ctrl, Shift, Alt (Option), Cmd. A name without them ("Escape", "Keypad +") is the key alone.
+void SplitKeyChord(const std::string& name, std::vector<std::string>* modifiers, std::string* key);
+
 // Result of a game command (Hooks::commands); Pending = call again on the next Tick.
 struct CommandResult {
     enum State { kOk, kPending, kFail } state = kOk;
@@ -166,10 +170,18 @@ private:
 // null. `attach_tee` copies stdout/stderr into it for esperar_log.
 std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee = true);
 
-// Default input hooks for SDL games: push SDL_KEYDOWN/KEYUP (by SDL key name) and SDL_TEXTINPUT into SDL's
-// queue, so the key goes through the game's own event loop exactly like a real one. Modifiers are not held.
+// Default input hooks for SDL games: push SDL_KEYDOWN/KEYUP (by SDL key name) and the typed text into SDL's
+// queue, so they go through the game's own event loop in order with the keys. A chord ("Ctrl+Shift+C",
+// SplitKeyChord) presses its modifiers first and releases them last.
 std::function<bool(const std::string&)> SdlKeyHook();
+// The text goes as an SDL user event of type SdlTextEventType(), not SDL_TEXTINPUT: sdl2-compat 2.32 crashes
+// (null SDL3 event) when a program pushes SDL_TEXTINPUT. The game's loop hands it to the same code as
+// SDL_TEXTINPUT with TakeSdlText (macky::game::GuestInput does).
 std::function<bool(const std::string&)> SdlTextHook();
+// The user event type SdlTextHook pushes; 0 until the first SdlTextHook() (no script, no type registered).
+uint32_t SdlTextEventType();
+// The UTF-8 text of one such event (its user.data1); frees it, so call it once per event.
+std::string TakeSdlText(void* data1);
 
 // Fraction (0..1) of pixels that are not black (RGB all below 8): a quick "did it draw" number for the log.
 double NonBlackFraction(uint32_t width, uint32_t height, const uint32_t* bgra);

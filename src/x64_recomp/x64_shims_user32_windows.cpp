@@ -1680,11 +1680,11 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, cch > 0 ? WriteW(c.e, A(c, 1), Utf8ToUtf16(n), static_cast<uint64_t>(cch)) : 0);
         return true;
     });
-    // US layout, the one win32_keyboard models (as x86's GetKeyboardLayout).
-    reg("GetKeyboardLayout", [](Ctx& c) { Ret(c.cpu, 0x04090409u); return true; });
+    // Guest language over the US device layout, the one win32_keyboard models (as x86's GetKeyboardLayout).
+    reg("GetKeyboardLayout", [](Ctx& c) { Ret(c.cpu, win32kbd::GuestKeyboardLayout()); return true; });
     reg("GetKeyboardLayoutList", [A](Ctx& c) {
         const auto n = static_cast<int32_t>(A(c, 0));
-        if (n > 0 && A(c, 1)) c.e.WriteU64(A(c, 1), 0x04090409u);
+        if (n > 0 && A(c, 1)) c.e.WriteU64(A(c, 1), win32kbd::GuestKeyboardLayout());
         Ret(c.cpu, 1);
         return true;
     });

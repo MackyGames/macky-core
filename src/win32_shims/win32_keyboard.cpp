@@ -1,6 +1,11 @@
 // Windows keyboard model (see macky/win32_keyboard.hpp).
 #include "macky/win32_keyboard.hpp"
 
+#include "macky/win32_locale_data.hpp"
+#include "macky/win32_system.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+
 #include <cstring>
 
 namespace macky::win32kbd {
@@ -105,8 +110,11 @@ bool Utf16ToCp1252(uint32_t cp, uint8_t& out) {
     return false;
 }
 
-std::vector<uint8_t> Utf8ToCp1252Chars(const std::string& s) {
-    std::vector<uint8_t> out;
+namespace {
+
+// Calls f(code point) for each character of a UTF-8 string; a malformed sequence is U+FFFD.
+template <class F>
+void ForEachCodePoint(const std::string& s, F f) {
     for (size_t i = 0; i < s.size();) {
         const uint8_t c = static_cast<uint8_t>(s[i]);
         uint32_t cp = 0xFFFDu;
@@ -126,11 +134,60 @@ std::vector<uint8_t> Utf8ToCp1252Chars(const std::string& s) {
             if (!ok) { cp = 0xFFFDu; len = 1; }
         }
         i += len;
-        if (cp < 0x20 || cp == 0x7F) continue;
-        uint8_t b = 0;
-        out.push_back(Utf16ToCp1252(cp, b) ? b : static_cast<uint8_t>('?'));
+        f(cp);
     }
+}
+
+// One character in a Windows code page other than 1252 (CoreFoundation's tables, the ones the guest's
+// MultiByteToWideChar uses too). 0 bytes when the page has no such character.
+size_t EncodeAnsi(uint32_t cp, CFStringEncoding enc, uint8_t out[4]) {
+    UniChar u[2];
+    CFIndex n = 1;
+    if (cp > 0xFFFFu) { cp -= 0x10000u; u[0] = static_cast<UniChar>(0xD800u + (cp >> 10)); u[1] = static_cast<UniChar>(0xDC00u + (cp & 0x3FFu)); n = 2; }
+    else u[0] = static_cast<UniChar>(cp);
+    CFStringRef str = CFStringCreateWithCharactersNoCopy(kCFAllocatorDefault, u, n, kCFAllocatorNull);
+    if (!str) return 0;
+    CFIndex used = 0;
+    const CFIndex done = CFStringGetBytes(str, CFRangeMake(0, n), enc, 0, false, out, 4, &used);
+    CFRelease(str);
+    return done == n ? static_cast<size_t>(used) : 0u;
+}
+
+} // namespace
+
+std::vector<uint8_t> Utf8ToCp1252Chars(const std::string& s) { return Utf8ToAnsiChars(s, 1252u); }
+
+std::vector<uint8_t> Utf8ToAnsiChars(const std::string& s, uint32_t codepage) {
+    std::vector<uint8_t> out;
+    CFStringEncoding enc = kCFStringEncodingInvalidId;
+    if (codepage != 1252u) enc = CFStringConvertWindowsCodepageToEncoding(codepage);
+    if (enc != kCFStringEncodingInvalidId && !CFStringIsEncodingAvailable(enc)) enc = kCFStringEncodingInvalidId;
+    ForEachCodePoint(s, [&](uint32_t cp) {
+        if (cp < 0x20 || cp == 0x7F) return; // controls travel as key messages
+        if (enc == kCFStringEncodingInvalidId) {
+            uint8_t b = 0;
+            out.push_back(Utf16ToCp1252(cp, b) ? b : static_cast<uint8_t>('?'));
+            return;
+        }
+        uint8_t b[4];
+        const size_t n = cp < 0x80 ? (b[0] = static_cast<uint8_t>(cp), 1u) : EncodeAnsi(cp, enc, b);
+        if (n == 0) { out.push_back('?'); return; }
+        out.insert(out.end(), b, b + n);
+    });
     return out;
+}
+
+uint32_t GuestAnsiCodePage() {
+    const uint32_t lcid = GetGuestLcid();
+    const locale_data::LocaleId* id = locale_data::FindByLcid(lcid);
+    if (!id) id = locale_data::FindByLcidOrLanguage(lcid);
+    return id && id->acp ? id->acp : 1252u;
+}
+
+uint32_t GuestKeyboardLayout() {
+    // Input language of the guest in the low word; the device layout stays US (0x0409), the one this
+    // keyboard model maps (MapVirtualKey, ToAscii, key names). en-US gives 0x04090409, as before.
+    return 0x04090000u | (GetGuestLcid() & 0xFFFFu);
 }
 
 uint8_t Cp1252Upper(uint8_t b) {
@@ -480,7 +537,9 @@ void HostKeyboard::OnText(const std::string& utf8, std::vector<PostedMessage>& o
     // Option on a Mac plays AltGr here: the OS already composed the character, so it is a plain
     // WM_CHAR even while Alt is down.
     const uint32_t lp = last_lparam_ & ~((1u << 31) | (1u << 29));
-    for (uint8_t b : Utf8ToCp1252Chars(utf8)) out.push_back({WM_CHAR, b, lp});
+    // One WM_CHAR per byte in the guest's ANSI page, the page an ANSI window gets: a double-byte
+    // character (932/936/949/950) arrives as two, lead byte first, as DefWindowProcA sends WM_IME_CHAR.
+    for (uint8_t b : Utf8ToAnsiChars(utf8, GuestAnsiCodePage())) out.push_back({WM_CHAR, b, lp});
 }
 
 void HostKeyboard::OnFocusLost(std::vector<PostedMessage>& out) {
