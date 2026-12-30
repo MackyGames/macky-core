@@ -16,10 +16,16 @@ import SwiftUI
     var fraction: Double? { if case .working(let f) = phase { f } else { nil } }
 
     /// Quiet: without network there is nothing the player has to do.
-    func look() async {
+    func look(reset: Bool = false) async {
         guard !isWorking else { return }
+        var found: (String, Int64)?
         _ = await HelperRun(helper: helper, arguments: ["update_check"]).finish { line in
-            if line.text("result") == "update" { version = line.text("version"); size = line.number("size"); phase = .available }
+            if line.text("result") == "update" { found = (line.text("version"), line.number("size")) }
+        }
+        if let found {
+            version = found.0; size = found.1; phase = .available
+        } else if reset {
+            version = nil; size = 0; phase = .available
         }
     }
     func install(then done: @escaping @MainActor () -> Void) {

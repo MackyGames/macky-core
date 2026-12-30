@@ -63,10 +63,22 @@ class Window(unittest.TestCase):
 
 class Refuses(unittest.TestCase):
     def test_draft_needs_everything(self):
-        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"], ["--prerelease", "1", "--key", "k"]):
+        for more in (["--draft", "o/r"], ["--draft", "o/r", "--key", "k"], ["--notary", "p"],
+                     ["--prerelease", "1", "--draft", "o/r", "--key", "k"], ["--prerelease", "0"], ["--prerelease", "999"]):
             with self.assertRaises(RuntimeError):
                 release.release(options("/nowhere/App.app", "/nowhere/out", *more), lambda _: None)
 
+    def test_stamp_prerelease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Game.app"
+            (app / "Contents").mkdir(parents=True)
+            info = {"CFBundleShortVersionString": "0.2.0", "CFBundleVersion": "2000999"}
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+            release.stamp_prerelease(app, info, 3)
+            self.assertEqual(info["CFBundleShortVersionString"], "0.2.0-beta.3")
+            self.assertEqual(info["CFBundleVersion"], "2000003")
+            on_disk = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            self.assertEqual((on_disk["CFBundleShortVersionString"], on_disk["CFBundleVersion"]), ("0.2.0-beta.3", "2000003"))
 
     def test_unsigned_notice(self):
         text = release.UNSIGNED % {"name": "Pretend Game", "file": "Pretend-Game.dmg", "sha": "ab", "system": "26.0"}

@@ -42,7 +42,7 @@ def configure(p):
     p.add_argument("--notary", metavar="PROFILE", help="keychain profile saved with `notarytool store-credentials`")
     p.add_argument("--seed-tool", default=os.path.join(common.repo_root(), "build", "macky_seed"), help="path of macky_seed (by default, build/macky_seed)")
     p.add_argument("--draft", metavar="OWNER/REPO", help="upload it there as a draft (publishing it stays by hand)")
-    p.add_argument("--prerelease", metavar="N", type=int, help="with --draft: the unsigned test version vX.Y.Z-beta.N, with the notice that says so")
+    p.add_argument("--prerelease", metavar="N", type=int, help="pre-release vX.Y.Z-beta.N (unsigned without --identity/--notary/--key, or signed+notarized for the Beta update channel)")
 
 
 def call(*command, text=True, **more):
@@ -133,6 +133,22 @@ def forget_builder(app, home):
             raise RuntimeError("%s has the name of the user of this Mac inside" % path.relative_to(app))
 
 
+def signed_release(args):
+    return bool(args.key or args.notary or args.identity != "-")
+
+
+def stamp_prerelease(app, info, number):
+    """Stamps X.Y.Z-beta.N and a build number strictly below X.Y.Z stable onto the copy's Info.plist."""
+    short = info["CFBundleShortVersionString"].split("-", 1)[0]
+    parts = [int(p) for p in short.split(".")]
+    if len(parts) != 3 or any(p < 0 or p >= 1000 for p in parts):
+        raise RuntimeError("CFBundleShortVersionString '%s' is not X.Y.Z" % short)
+    base = parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
+    info["CFBundleShortVersionString"] = "%s-beta.%d" % (short, number)
+    info["CFBundleVersion"] = str(base * 1_000 + number)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+
+
 def check(app, info, args):
     """What a player's copy cannot be missing. In a test it is only said; with --draft it stops."""
     out = []
@@ -146,14 +162,19 @@ def check(app, info, args):
             out.append("%s opens libraries that only this Mac has: %s" % (path.name, ", ".join(away)))
     if not icon_of(app, info).exists():
         out.append("the app has no icon")
-    if args.prerelease:
-        return out  # it does not update itself, and its notes say it
+    if args.prerelease and not signed_release(args):
+        return out  # unsigned test version: does not update itself, and its notes say it
     if not info.get("MackyUpdateKey"):
         out.append("the app does not look for updates (resources/update.cfg has no key)")
     elif args.key and call(args.seed_tool, "public-key", args.key).strip() != info["MackyUpdateKey"]:
         out.append("--key is not the one of the app's MackyUpdateKey: no installed app would accept this update")
     if args.draft and info.get("MackyUpdateURL") != "https://github.com/%s/releases/latest/download/" % args.draft:
         out.append("the app looks for updates in another place: %s" % info.get("MackyUpdateURL"))
+    want_beta = "https://github.com/%s/releases/download/beta/" % args.draft if args.draft else ""
+    if args.draft and args.prerelease and info.get("MackyUpdateBetaURL") != want_beta:
+        out.append("the app looks for beta updates in another place: %s" % info.get("MackyUpdateBetaURL"))
+    elif args.draft and info.get("MackyUpdateBetaURL") and info.get("MackyUpdateBetaURL") != want_beta:
+        out.append("the app looks for beta updates in another place: %s" % info.get("MackyUpdateBetaURL"))
     return out
 
 
@@ -225,9 +246,9 @@ def make_dmg(app, info, place, drawn, out):
 # ---- All of it ----
 
 def release(args, say):
-    if args.prerelease and (args.key or args.notary or args.identity != "-"):
-        raise RuntimeError("--prerelease is for an app without a signature: with one, make the release")
-    if args.draft and not args.prerelease and not (args.key and args.notary):
+    if args.prerelease is not None and not (1 <= args.prerelease <= 998):
+        raise RuntimeError("--prerelease must be between 1 and 998")
+    if args.draft and (not args.prerelease or signed_release(args)) and not (args.key and args.notary):
         raise RuntimeError("--draft needs --key and --notary: what a player downloads is always notarized and can update itself")
     if args.notary and args.identity == "-":
         raise RuntimeError("--notary needs --identity: Apple does not take an app without a developer")
@@ -240,6 +261,8 @@ def release(args, say):
         info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
         app = Path(tmp) / (info["CFBundleName"] + ".app")  # what Finder shows is the game's name, not the build's
         call("ditto", source, app)
+        if args.prerelease:
+            stamp_prerelease(app, info, args.prerelease)
         carry_sdl(app, sdl_folder())
         problems = check(app, info, args)
         if problems and args.draft:
@@ -274,12 +297,12 @@ def release(args, say):
         say("%s  %.1f MB  sha256 %s" % (f.name, f.stat().st_size / 1e6, hashlib.sha256(f.read_bytes()).hexdigest()))
     if args.draft:
         tag = "v" + info["CFBundleShortVersionString"]
-        if args.prerelease:
-            tag += "-beta.%d" % args.prerelease
+        if args.prerelease and not signed_release(args):
             notes = UNSIGNED % {"name": info["CFBundleName"], "file": dmg.name, "sha": hashlib.sha256(dmg.read_bytes()).hexdigest(), "system": info["LSMinimumSystemVersion"]}
             say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", "--prerelease", "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--notes", notes, *made).strip())
             return made
-        say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--generate-notes", *made).strip())
+        extra = ["--prerelease"] if args.prerelease else []
+        say("draft: " + call("gh", "release", "create", tag, "--repo", args.draft, "--draft", *extra, "--title", "%s %s" % (info["CFBundleName"], tag[1:]), "--generate-notes", *made).strip())
     return made
 
 

@@ -152,6 +152,73 @@ int main(int argc, char** argv) {
     o.feed_url.clear();
     assert(update::Look(o, &r) == update::Found::Off && install().kind == steps::StepEnd::Kind::Done && build() == 4);
 
+    // Stable vs Beta update channels: stable ignores beta; beta sees beta and graduates to newer stable; switching back does not downgrade.
+    std::map<std::string, std::string> beta_web;
+    const auto publish_to = [&](std::map<std::string, std::string>& target, int b, const std::string& ver, const std::string& mode = "good") {
+        MakeApp(t / "new/The Game.app", b, mode);
+        Sh("/usr/bin/ditto -c -k --keepParent '" + (t / "new/The Game.app").string() + "' '" + (t / "new.zip").string() + "'");
+        const std::string zip = Read(t / "new.zip");
+        const std::string json = update::WriteRelease({"test.game", ver, "Game.zip", Hash(zip), static_cast<uint64_t>(b), zip.size()});
+        const auto sig = ed25519::Sign(seed, reinterpret_cast<const uint8_t*>(json.data()), json.size());
+        target = {{"update.json", json}, {"update.json.sig", ed25519::ToHex(sig.data(), 64) + "\n"}, {"Game.zip", zip}};
+    };
+    o.feed_url = "https://x/";
+    o.beta_feed_url = "https://b/";
+    o.get = [&](const std::string& url, uint64_t offset, const std::function<void()>& restarted, const update::Sink& sink) {
+        const bool is_beta = url.rfind("https://b/", 0) == 0;
+        const auto& store = is_beta ? beta_web : web;
+        const auto it = store.find(url.substr(10));
+        if (it == store.end()) return false;
+        (void)restarted;
+        for (size_t i = offset; i < it->second.size(); i += 4096)
+            if (!sink(it->second.data() + i, std::min<size_t>(4096, it->second.size() - i))) return false;
+        return true;
+    };
+    MakeApp(app, 1000999, "good");  // 0.1.0 stable
+    publish_to(web, 1000999, "0.1.0");
+    publish_to(beta_web, 2000001, "0.2.0-beta.1");
+    o.channel = update::Channel::Stable;
+    assert(update::Look(o, &r) == update::Found::UpToDate);
+    o.channel = update::Channel::Beta;
+    assert(update::Look(o, &r) == update::Found::Newer && r.version == "0.2.0-beta.1" && r.build == 2000001);
+    assert(install().kind == steps::StepEnd::Kind::Done && build() == 2000001);
+    // Switching back to Stable on 0.2.0-beta.1 does not downgrade to 0.1.0.
+    o.channel = update::Channel::Stable;
+    assert(update::Look(o, &r) == update::Found::UpToDate);
+    // On Beta, when 0.2.0 stable ships (2000999 > 2000001), Beta graduates to stable.
+    o.channel = update::Channel::Beta;
+    publish_to(web, 2000999, "0.2.0");
+    assert(update::Look(o, &r) == update::Found::Newer && r.version == "0.2.0" && r.build == 2000999);
+    assert(install().kind == steps::StepEnd::Kind::Done && build() == 2000999);
+    // Missing beta feed (e.g. no beta published yet) does not fail Beta checks when stable succeeds.
+    beta_web.clear();
+    assert(update::Look(o, &r) == update::Found::UpToDate);
+    // Tampered beta signature is still rejected.
+    publish_to(beta_web, 3000001, "0.3.0-beta.1");
+    beta_web["update.json"][20] ^= 1;
+    std::string err;
+    assert(update::Look(o, &r, &err) == update::Found::Failed && err == "update_signature");
+    // Channel persistence in <state>/launcher.cfg and OptionsOf: stable app defaults to Stable, pre-release app defaults to Beta.
+    const std::string state_dir = (t / "state_ch").string();
+    assert(update::ReadChannel(state_dir) == update::Channel::Stable);
+    assert(update::DefaultChannel(app) == update::Channel::Stable);
+    {
+        const fs::path beta_app = t / "Apps/Beta Game.app";
+        MakeApp(beta_app, 2000001, "good");
+        const std::string p = Read(beta_app / "Contents/Info.plist");
+        Write(beta_app / "Contents/Info.plist",
+              p.substr(0, p.find("</dict>")) + "<key>CFBundleShortVersionString</key><string>0.2.0-beta.1</string></dict></plist>");
+        assert(update::IsPrerelease(beta_app) && update::DefaultChannel(beta_app) == update::Channel::Beta);
+        assert(update::OptionsOf(beta_app, state_dir + "/update").channel == update::Channel::Beta);
+        // Explicit Stable choice overrides pre-release default.
+        assert(update::WriteChannel(state_dir, update::Channel::Stable));
+        assert(update::OptionsOf(beta_app, state_dir + "/update").channel == update::Channel::Stable);
+    }
+    assert(update::WriteChannel(state_dir, update::Channel::Beta) && update::ReadChannel(state_dir) == update::Channel::Beta);
+    assert(update::OptionsOf(app, state_dir + "/update").channel == update::Channel::Beta);
+    assert(update::WriteChannel(state_dir, update::Channel::Stable) && update::ReadChannel(state_dir) == update::Channel::Stable);
+    assert(!update::Configured(app));
+
     for (const char* bad : {"", "[]", "{\"format\":1}", "{\"format\":1,\"bundle_id\":\"a\",\"version\":\"1\",\"build\":2,\"zip\":\"../x\",\"size\":3,\"sha256\":\"00\"}"}) assert(!update::ParseRelease(bad, &r));
     fs::remove_all(t);
     std::puts("app_update: ok");

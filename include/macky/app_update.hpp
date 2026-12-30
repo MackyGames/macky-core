@@ -34,15 +34,26 @@ using Sink = std::function<bool(const char* data, size_t size)>;
 using Get = std::function<bool(const std::string& url, uint64_t offset, const std::function<void()>& restarted, const Sink& sink)>;
 Get HttpGet();  // https only (http for this Mac's own address, for tests), nothing about the player is sent
 
+enum class Channel { Stable, Beta };
+Channel ChannelFromText(const std::string& text);
+const char* ChannelName(Channel channel);
+bool IsPrerelease(const std::string& app);
+Channel DefaultChannel(const std::string& app);
+Channel ReadChannel(const std::string& state_dir, Channel fallback = Channel::Stable);
+bool WriteChannel(const std::string& state_dir, Channel channel);
+bool Configured(const std::string& app);
+
 struct Options {
     std::string app;             // the .app that is replaced
     std::string feed_url;        // ends in '/'; "" = no updates
+    std::string beta_feed_url;   // ends in '/'; checked alongside feed_url when channel == Channel::Beta
     std::string public_key_hex;  // of the maintainers; "" = no updates
     std::string work_dir;        // <state>/update: the download in progress
+    Channel channel = Channel::Stable;
     Get get = HttpGet();
     double start_timeout = 60;   // seconds the new app has for `--opens`
 };
-// The app's own MackyUpdateURL and MackyUpdateKey (Info.plist).
+// The app's own MackyUpdateURL, MackyUpdateBetaURL and MackyUpdateKey (Info.plist), plus the saved channel in <state>.
 Options OptionsOf(const std::string& app, const std::string& work_dir);
 
 enum class Found { Newer, UpToDate, Off, Failed };  // Off: no address or key; Failed: no network or a bad signature

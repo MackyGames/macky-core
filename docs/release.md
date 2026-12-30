@@ -12,13 +12,21 @@ Like that it is a test: signed ad hoc, only for this Mac. For a real one:
 tools/macky release "<Name>.app" --out <folder> --identity "Developer ID Application: …" --notary macky --key <update key> --draft MackyGames/<repo>
 ```
 
-Before there is a signature, a test version for players:
+Before there is a signature, an unsigned test version for players:
 
 ```bash
 tools/macky release "<Name>.app" --out <folder> --prerelease 1 --draft MackyGames/<repo>
 ```
 
-It leaves the draft of a pre-release `vX.Y.Z-beta.1` whose notes open with the notice that it is not signed and how to open it (`UNSIGNED` in `release.py`). It still stops if the app would not open on another Mac. `vX.Y.Z` stays free for the first signed one.
+It leaves the draft of a pre-release `vX.Y.Z-beta.1` whose notes open with the notice that it is not signed and how to open it (`UNSIGNED` in `release.py`). It still stops if the app would not open on another Mac. `vX.Y.Z` stays free for the first stable release.
+
+For a signed and notarized pre-release on the opt-in **Beta** update channel:
+
+```bash
+tools/macky release "<Name>.app" --out <folder> --prerelease 1 --identity "Developer ID Application: …" --notary macky --key <update key> --draft MackyGames/<repo>
+```
+
+It stamps `X.Y.Z-beta.1` and a build number strictly below `X.Y.Z` stable onto the copy before signing, notarizing and packing `update.json`, and creates the draft pre-release `vX.Y.Z-beta.1` without touching `releases/latest`. When published, the repo's `beta-channel.yml` workflow mirrors its three updater files to the rolling `beta` pre-release tag (`releases/download/beta/`).
 
 ## What it does, in order
 
