@@ -11,6 +11,11 @@ coverage/edges.txt and log.txt. Each zip is validated here and merged into the g
     <game>/data/pso_list_d3d12.tsv         the same for a Direct3D 12 game (only from R2, not from zips)
     <game>/data/coverage/<sha256>/         exec.bin (OR'ed bitmap) and edges.txt (merged edges)
 
+Pipeline keys are shared by every edition of a game (Steam, EA and disc), so a valid pipeline list from an
+exe whose SHA-256 is not in data/exe_sha256.txt is still merged into pso_manifest.tsv (or
+pso_list_d3d12.tsv); its coverage is skipped because coverage stays tied to the known exes. The preview and
+--apply report that clearly.
+
 --from-r2 downloads what is new in the shared cache bucket (Worker infra/cache-worker) and merges it with
 the same validation as the zips. Bucket source, in this order:
   --r2-dir FOLDER     a local copy of the bucket (tests, or downloaded with rclone)
@@ -20,8 +25,9 @@ the same validation as the zips. Bucket source, in this order:
                       (wrangler cannot list: the file has one key per line)
 Objects already imported (or rejected) are noted in --state (by default
 ~/Library/Application Support/MackyGames/importar_datos_amigos/r2_importados.txt, outside the repo) and
-are not downloaded again. --delete-imported deletes from the bucket what was accepted after --apply (frees the
-Worker's quota). The game_id is the folder name of --game.
+are not downloaded again. --delete-imported deletes from the bucket what was accepted after --apply and
+records it as borrado in --state, the same as --delete-pending (frees the Worker's quota). The game_id is
+the folder name of --game.
 
 Without --apply it only shows what each friend would add (preview). It never copies log.txt or anything
 that is not one of those four things. Standard library only; run it with python3 -I.
@@ -182,20 +188,21 @@ def read_zip(path, expected, tool, tmp):
         sha = info.get("exe_sha256", "").lower()
         if not SHA_RE.match(sha):
             raise Rejected("info.txt without a valid exe_sha256")
-        if sha not in expected:
-            raise Rejected("exe %s is not the one the repo expects" % sha[:12])
-        res = {"info": info, "sha": sha, "pso": None, "pso_lines": 0, "pso_corrupt": 0, "bits": None, "edges": None}
+        known = sha in expected
+        res = {"info": info, "sha": sha, "pso": None, "pso_lines": 0, "pso_corrupt": 0, "bits": None, "edges": None,
+               "coverage_skipped": False}
         if "pso_user.tsv" in names:
             src = os.path.join(tmp, "pso_in.tsv")
             with open(src, "wb") as f:
                 f.write(read_member(z, "pso_user.tsv"))
             text, lines, corrupt = run_seed(tool, [src], os.path.join(tmp, "pso_out.tsv"))
             res["pso"], res["pso_lines"], res["pso_corrupt"] = text, lines, corrupt
+        bits = None
+        edges = set()
         if "coverage/exec.bin" in names:
             bits = read_member(z, "coverage/exec.bin")
             if not bits:
                 raise Rejected("empty exec.bin")
-            edges = set()
             if "coverage/edges.txt" in names:
                 try:
                     txt = read_member(z, "coverage/edges.txt").decode("ascii")
@@ -208,9 +215,15 @@ def read_zip(path, expected, tool, tmp):
                     if not m:
                         raise Rejected("edges.txt line %d is invalid" % n)
                     edges.add((KINDS.index(m.group(1)), int(m.group(2), 16), int(m.group(3), 16)))
-            res["bits"], res["edges"] = bits, edges
         elif "coverage/edges.txt" in names:
             raise Rejected("edges.txt without exec.bin")
+        if bits is not None:
+            if known:
+                res["bits"], res["edges"] = bits, edges
+            else:
+                res["coverage_skipped"] = True
+        if not known and not any(keys_of(res.get(kind) or "") for kind in LISTS):
+            raise Rejected("exe %s is not the one the repo expects and has no valid pipelines" % sha[:12])
         if res["pso"] is None and res["bits"] is None:
             raise Rejected("carries neither pipelines nor coverage")
         return res
@@ -266,12 +279,13 @@ def read_r2_object(data, game_id, expected, tool, tmp):
     sha = str(obj.get("exe_sha256", "")).lower()
     if obj.get("game_id") != game_id:
         raise Rejected("game_id %r, expected %s" % (obj.get("game_id"), game_id))
-    if not SHA_RE.match(sha) or sha not in expected:
-        raise Rejected("exe %s is not the one the repo expects" % sha[:12])
+    if not SHA_RE.match(sha):
+        raise Rejected("invalid exe_sha256")
+    known = sha in expected
     if not INSTALL_RE.match(str(obj.get("install_id", ""))):
         raise Rejected("invalid install_id")
     res = {"info": {"app_version": str(obj.get("app_version", "?"))}, "sha": sha, "pso": None, "pso_d3d12": None, "pso_lines": 0,
-           "pso_corrupt": 0, "bits": None, "edges": None}
+           "pso_corrupt": 0, "bits": None, "edges": None, "coverage_skipped": False}
     lines = obj.get("pso", [])
     if not isinstance(lines, list) or not all(isinstance(l, str) for l in lines):
         raise Rejected("invalid pso")
@@ -290,6 +304,7 @@ def read_r2_object(data, game_id, expected, tool, tmp):
         res["pso_lines"] += n
         res["pso_corrupt"] += corrupt
     cov = obj.get("cov")
+    bits, edges = None, set()
     if cov is not None:
         if not isinstance(cov, dict) or set(cov) != {"image_size", "addrs", "edges"}:
             raise Rejected("invalid cov")
@@ -304,7 +319,6 @@ def read_r2_object(data, game_id, expected, tool, tmp):
         bits = bytearray(size // 8)
         for a in addrs:
             bits[a >> 3] |= 1 << (a & 7)
-        edges = set()
         for n, l in enumerate(etxt.split("\n"), 1):
             if not l:
                 continue
@@ -312,7 +326,13 @@ def read_r2_object(data, game_id, expected, tool, tmp):
             if not m:
                 raise Rejected("edge %d is invalid" % n)
             edges.add((KINDS.index(m.group(1)), int(m.group(2), 16), int(m.group(3), 16)))
-        res["bits"], res["edges"] = bytes(bits), edges
+        bits = bytes(bits)
+        if known:
+            res["bits"], res["edges"] = bits, edges
+        else:
+            res["coverage_skipped"] = True
+    if not known and not any(keys_of(res.get(kind) or "") for kind in LISTS):
+        raise Rejected("exe %s is not the one the repo expects and has no valid pipelines" % sha[:12])
     if res["pso"] is None and res["pso_d3d12"] is None and res["bits"] is None:
         raise Rejected("carries neither pipelines nor coverage")
     return res
@@ -590,6 +610,8 @@ def run(args):
                     re.sub(r"[^ -~]", "?", inf.get("mac_model", "?"))[:30], re.sub(r"[^ -~]", "?", inf.get("gpu", "?"))[:30],
                     re.sub(r"[^ -~]", "?", inf.get("macos", "?"))[:12], re.sub(r"[^ -~]", "?", inf.get("app_version", "?"))[:12],
                     re.sub(r"[^ -~]", "?", inf.get("core_version", "?"))[:12]))
+                if d.get("coverage_skipped"):
+                    print("    exe %s is not in exe_sha256.txt: pipelines accepted, coverage skipped" % d["sha"][:12])
             except Rejected as e:
                 rejected += 1
                 rejected_r2.append(zp)
@@ -626,8 +648,10 @@ def run(args):
                 for k in rejected_r2:
                     f.write("%s rechazado\n" % k)
             if args.delete_imported:
-                for k in accepted:
-                    delete(k)
+                with open(state_path, "a", encoding="utf-8") as f:
+                    for k in accepted:
+                        delete(k)
+                        f.write("%s borrado\n" % k)
                 print("deleted from the bucket: %d imported objects" % len(accepted))
     return 1 if rejected else 0
 
