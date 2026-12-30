@@ -49,7 +49,8 @@ using ClientToHostFn = std::function<bool(int cx, int cy, uint32_t* window_id, f
 std::function<bool(int x, int y, int button)> SdlClickHook(ClientToHostFn to_host);
 
 // Hooks for macky::guion over the 64-bit executor (exec_now() is null until the game runs): virtual game clock,
-// click through SdlClickHook, keys and text through SDL's queue, the state "juego" and `quit`. No drawn-frame
+// click through SdlClickHook, keys through SDL's queue, text directly as WM_CHAR (avoiding sdl2-compat's synthetic
+// SDL_TEXTINPUT crash), the state "juego" and `quit`. No drawn-frame
 // counter or frame capture on the D3D12 path yet: scripts wait with esperar_log on the "[dxgi] present dump #N"
 // or "[x64 d3d12] Present #N" lines and take pictures with MACKY_DUMP_PRESENT_*.
 guion::Hooks X64GuionHooks(std::function<X64HybridExecutor*()> exec_now, ClientToHostFn to_host,

@@ -54,4 +54,8 @@ private:
 // WM_MOUSEMOVE + button down + up at game client coordinates. button 0 = left, 1 = right.
 void PostClick(Guest& guest, uint32_t x, uint32_t y, int button);
 
+// Converts UTF-8 text via win32kbd::HostKeyboard::OnText (cp1252) and posts WM_CHAR directly to the guest.
+// Avoids synthetic SDL_PushEvent(SDL_TEXTINPUT), which segfaults in sdl2-compat 2.32.76.
+void PostText(Guest& guest, const std::string& utf8);
+
 } // namespace macky::game

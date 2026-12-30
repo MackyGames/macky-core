@@ -31,12 +31,14 @@ public:
     bool OnEvent(const SDL_Event& e, X86HybridExecutor& ex, const PointMapper& map);
 };
 
-// PostClick (game_input.hpp) on the 32-bit executor.
+// PostClick / PostText (game_input.hpp) on the 32-bit executor.
 void PostClick(X86HybridExecutor& ex, uint32_t x, uint32_t y, int button);
+void PostText(X86HybridExecutor& ex, const std::string& utf8);
 
 // Hooks for macky::guion over the running executor (exec_now() is null until the game runs): game clock, drawn
-// frames, last frame's draws, click, keys and text through SDL's queue (the real keyboard's path), the states
-// "juego" (executor running) and "dibujando" (first drawn frame; state names scripts use), frame capture, and `quit`.
+// frames, last frame's draws, click, keys through SDL's queue (single keys and modifier chords), text directly as
+// WM_CHAR (avoiding sdl2-compat's synthetic SDL_TEXTINPUT crash), the states "juego" (executor running) and
+// "dibujando" (first drawn frame; state names scripts use), frame capture, and `quit`.
 guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::function<void()> quit);
 
 // "x86: <steps> steps in <secs> s" plus the lifted-code counters when a module is loaded (no newline).

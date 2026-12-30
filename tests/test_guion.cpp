@@ -3,6 +3,8 @@
 #include "macky/guion.hpp"
 #include "macky/x86_hybrid.hpp"
 
+#include <SDL2/SDL.h>
+
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -280,6 +282,35 @@ void TestFromEnv() {
     std::filesystem::remove(path);
 }
 
+void TestResolveSdlKeyChord() {
+    std::vector<int> sc;
+    // Single keys, including SDL key names that contain '+'.
+    assert(ResolveSdlKeyChord("Escape", sc) && sc == std::vector<int>{SDL_SCANCODE_ESCAPE});
+    assert(ResolveSdlKeyChord("Keypad +", sc) && sc == std::vector<int>{SDL_SCANCODE_KP_PLUS});
+    assert(ResolveSdlKeyChord("A", sc) && sc == std::vector<int>{SDL_SCANCODE_A});
+
+    // Standalone modifier aliases.
+    assert(ResolveSdlKeyChord("Ctrl", sc) && sc == std::vector<int>{SDL_SCANCODE_LCTRL});
+    assert(ResolveSdlKeyChord("Shift", sc) && sc == std::vector<int>{SDL_SCANCODE_LSHIFT});
+    assert(ResolveSdlKeyChord("Alt", sc) && sc == std::vector<int>{SDL_SCANCODE_LALT});
+    assert(ResolveSdlKeyChord("Cmd", sc) && sc == std::vector<int>{SDL_SCANCODE_LGUI});
+    assert(ResolveSdlKeyChord("Gui", sc) && sc == std::vector<int>{SDL_SCANCODE_LGUI});
+
+    // Multi-key modifier chords (case-insensitive aliases).
+    assert(ResolveSdlKeyChord("Ctrl+Shift+C", sc) &&
+           sc == (std::vector<int>{SDL_SCANCODE_LCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_C}));
+    assert(ResolveSdlKeyChord("ctrl+shift+c", sc) &&
+           sc == (std::vector<int>{SDL_SCANCODE_LCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_C}));
+    assert(ResolveSdlKeyChord("Cmd+A", sc) && sc == (std::vector<int>{SDL_SCANCODE_LGUI, SDL_SCANCODE_A}));
+    assert(ResolveSdlKeyChord("Alt+F4", sc) && sc == (std::vector<int>{SDL_SCANCODE_LALT, SDL_SCANCODE_F4}));
+
+    // Invalid names / malformed chords leave scancodes empty.
+    const char* bad[] = {"", "UnknownKey", "Ctrl+", "+C", "Ctrl++C", "Ctrl+UnknownKey"};
+    for (const char* b : bad) {
+        assert(!ResolveSdlKeyChord(b, sc) && sc.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -289,6 +320,7 @@ int main() {
     TestCapture();
     TestExecutorOneShot();
     TestFromEnv();
+    TestResolveSdlKeyChord();
     std::printf("guion: ok\n");
     return 0;
 }
