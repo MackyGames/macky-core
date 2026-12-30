@@ -10,6 +10,16 @@
 
 namespace macky::d3d12 {
 
+steps::Step ConverterStep() {
+    steps::Step step;
+    step.name = "converter";
+    step.present = [] { return CreateMetalShaderConverterTranslator("")->Available(); };
+    step.run = [present = step.present](const steps::Report&) {
+        return present() ? steps::StepEnd::Ok() : steps::StepEnd::Fail("converter_missing");
+    };
+    return step;
+}
+
 steps::Step GraphicsStep(GraphicsStepOptions o) {
     const std::string list_path = o.cache_dir + "/pso_user_d3d12.tsv", archive = o.cache_dir + "/pso_archive_d3d12";
     steps::Step step;

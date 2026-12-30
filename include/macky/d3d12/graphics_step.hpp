@@ -23,4 +23,9 @@ struct GraphicsStepOptions {
 // stop the player: they are counted in the "done" line ("failed=3") and the game says it again (on_prepared).
 steps::Step GraphicsStep(GraphicsStepOptions options);
 
+// "converter" as a step: Apple's Metal Shader Converter is there. It goes right after "tools", so the player is asked
+// before the long part and not at the end of it. It never downloads anything: error converter_missing, and the launcher
+// opens Apple's page when the player asks (launcher/LauncherConverter.swift).
+steps::Step ConverterStep();
+
 } // namespace macky::d3d12

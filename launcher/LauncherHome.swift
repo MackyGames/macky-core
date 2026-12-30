@@ -50,7 +50,7 @@ struct LauncherHome: View {
 
     /// Something broke, not a thing the player can fix by themself.
     private var hasFailed: Bool {
-        if case .failed(let code, _) = model.run.phase { return !["no_space", "copy_missing", "tools_missing", "store_closed"].contains(code) }
+        if case .failed(let code, _) = model.run.phase { return !["no_space", "copy_missing", "tools_missing", "store_closed", "converter_missing", "converter_offline"].contains(code) }
         return false
     }
 
