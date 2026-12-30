@@ -26,6 +26,8 @@ struct ScreenParams {
     std::string local_coverage_dir;      // where the recorder and the seed write coverage
     std::string module_path;             // "" = <state_dir>/<game_id>_native.dylib
     std::vector<std::string> recomp_args; // e.g. {"--lift-section", ".securom"}
+    // Lift the whole program statically without requiring coverage (e.g. a clean/no-DRM copy from a .zip).
+    bool whole_program = false;
     // Decrypted-code snapshot of a protected exe (image_snapshot.hpp): the module is lifted from it and its image
     // hash is the decrypted one; recomp_args is replaced by --image-snapshot --static (nobody has coverage of
     // code that only exists on this Mac: the whole program is lifted). "" = the exe's own bytes.

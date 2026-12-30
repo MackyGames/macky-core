@@ -225,6 +225,7 @@ struct HelperProgress {
         await ask(["settings"], read)
         await loadTexts()
         await refresh()
+        sweepUnpacked()
         if !root.isEmpty || setupDone { await run.look() }
         Task { await update.look() }
         sendReports()
@@ -334,7 +335,7 @@ struct HelperProgress {
         case "incomplete": .incomplete
         case "updating": .steamDownloading
         case "not_for_players": .modifiedFile
-        case "too_old", "too_new", "unsupported": .wrongVersion
+        case "too_old", "too_new", "unsupported", "ea_unsupported", "disc_unsupported": .wrongVersion
         default: .notTheGame
         }
     }
@@ -379,12 +380,34 @@ struct HelperProgress {
         }
     }
 
-    /// The disk with the most room: what comes out of the .zip is only there until the copy ends.
+    /// On the disk the game will most likely go to (the same choice as prepareWhere), so the copy is only a move.
     private func unpackFolder(for zip: URL) -> String? {
         let size = (try? zip.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-        guard let disk = Disk.all.max(by: { $0.free < $1.free }), disk.free > size * 2 else { return nil }
-        let base = disk.id == "/" ? NSHomeDirectory() + "/Library/Caches/MackyGames" : disk.id
-        return base + "/.\(game.prefix)-unpacked-" + UUID().uuidString
+        let room = Disk.all.filter { $0.free > size * 2 }
+        let own = room.first { $0.id == "/" && $0.free > size * 2 + game.roomToPrepare + 20_000_000_000 }
+        guard let disk = own ?? room.max(by: { $0.free < $1.free }) else { return nil }
+        return Self.unpackBase(disk.id) + "/.\(game.prefix)-unpacked-" + UUID().uuidString
+    }
+    private static func unpackBase(_ disk: String) -> String { disk == "/" ? NSHomeDirectory() + "/Library/Caches/MackyGames" : disk }
+    /// The disk a path is on: the longest mount point that holds it.
+    private func disk(of path: String) -> String? {
+        disks.map(\.id).filter { $0 == "/" || path == $0 || path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+    }
+    /// Leftovers of a .zip from a launcher that was closed or failed, except the one a half copy still reads from.
+    private func sweepUnpacked() {
+        let keep = ours?.unfinished == true ? ours?.origin : nil, prefix = ".\(game.prefix)-unpacked-"
+        let volumes = ((try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? []).map { "/Volumes/" + $0 }
+        let bases = [Self.unpackBase("/")] + volumes
+        Task.detached(priority: .background) {
+            let files = FileManager.default
+            for base in bases {
+                for name in (try? files.contentsOfDirectory(atPath: base)) ?? [] where name.hasPrefix(prefix) {
+                    let path = base + "/" + name
+                    if let keep, keep == path || keep.hasPrefix(path + "/") { continue }
+                    try? files.removeItem(atPath: path)
+                }
+            }
+        }
     }
     private func forgetUnpacked() {
         if let unpacked { try? FileManager.default.removeItem(atPath: unpacked) }
@@ -395,7 +418,9 @@ struct HelperProgress {
 
     /// The copy plus what preparing it takes.
     var needed: Int64 { (original?.bytes ?? 0) + game.roomToPrepare }
-    func fits(_ d: Disk) -> Bool { d.free > needed }
+    /// What came out of a .zip on this disk is moved, not copied: its bytes are already taken.
+    func needed(on d: Disk) -> Int64 { unpacked.flatMap(disk(of:)) == d.id ? game.roomToPrepare : needed }
+    func fits(_ d: Disk) -> Bool { d.free > needed(on: d) }
 
     func prepareWhere() {
         disks = Disk.all
@@ -403,7 +428,7 @@ struct HelperProgress {
         let room = disks.filter(fits)
         asksWhere = room.count != 1
         // This Mac's own disk if the game leaves it room to breathe; if not, the one with the most space.
-        if let own = room.first(where: { $0.id == "/" }), own.free > needed + 20_000_000_000 { chosenDisk = own.id }
+        if let own = room.first(where: { $0.id == "/" }), own.free > needed(on: own) + 20_000_000_000 { chosenDisk = own.id }
         else { chosenDisk = room.max { $0.free < $1.free }?.id ?? "" }
     }
     var destination: String? { ownFolder ?? place?.folder }
@@ -429,7 +454,8 @@ struct HelperProgress {
         Task {
             root = destination
             place?.prepare()
-            let end = await work(["copy", original.root, destination, original.source])
+            // What came out of a .zip is not needed afterwards: on the same disk it is moved, not written twice.
+            let end = await work(["copy", original.root, destination, original.source] + (unpacked != nil ? ["--move"] : []))
             asksToCancel = false
             switch end {
             case .done:
@@ -460,7 +486,7 @@ struct HelperProgress {
         }
     }
     func cancelCopy() {
-        if job != nil { erasesAfterStop = true; stopWork() } else { Task { asksToCancel = false; await erase(); original = nil; search() } }
+        if job != nil { erasesAfterStop = true; stopWork() } else { Task { asksToCancel = false; await erase(); original = nil; forgetUnpacked(); search() } }
     }
     /// false: some of it is still there, and we still know where.
     @discardableResult private func erase() async -> Bool {

@@ -271,6 +271,67 @@ Result CopyGame(const std::string& source, const std::string& dest, Marker marke
     return Result::Ok;
 }
 
+namespace {
+
+bool HasLinks(const std::string& root) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; it != end; it.increment(ec)) {
+        if (ec) return true;  // unreadable: let CopyGame say what is wrong
+        if (it->is_symlink(ec)) return true;
+    }
+    return !!ec;
+}
+
+// Missing, or a folder with nothing but .DS_Store.
+bool IsEmptyOrMissing(const std::string& dest) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(dest, ec))) return true;
+    if (!fs::is_directory(fs::symlink_status(dest, ec))) return false;
+    for (fs::directory_iterator it(dest, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename() != ".DS_Store") return false;
+    return !ec;
+}
+
+bool SameVolume(const std::string& a, const std::string& b) {
+    struct stat sa{}, sb{};
+    return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 && sa.st_dev == sb.st_dev;
+}
+
+} // namespace
+
+Result MoveGame(const std::string& source, const std::string& dest, Marker marker, const ProgressFn& progress) {
+    std::error_code ec;
+    if (!IsDir(source)) return Result::SourceMissing;
+    const std::string from = fs::weakly_canonical(source, ec).string() + "/", to = fs::weakly_canonical(dest, ec).string() + "/";
+    if (from.compare(0, to.size(), to) == 0 || to.compare(0, from.size(), from) == 0) return Result::NotOurs;
+    if (const Result r = CheckDestination(dest, marker.game_id); r != Result::Ok) return r;
+
+    const std::string parent = fs::path(dest).parent_path().string();
+    if (!SameVolume(source, parent) || HasLinks(source) || !IsEmptyOrMissing(dest))
+        return CopyGame(source, dest, marker, progress);
+
+    Tree tree;
+    if (!ListTree(source, &tree)) return ReadFailure(source);
+    marker.complete = false;
+    if (!WriteMarker(source, marker)) return WriteFailure(errno, source);
+    if (IsDir(dest)) {
+        fs::remove(fs::path(dest) / ".DS_Store", ec);
+        fs::remove(dest, ec);
+    }
+    if (::rename(source.c_str(), dest.c_str()) != 0) {
+        ::unlink((source + "/" + kMarkerName).c_str());  // the original stays as it was
+        return CopyGame(source, dest, marker, progress);  // EXDEV and anything a copy can still do or explain
+    }
+    marker.complete = true;
+    if (!WriteMarker(dest, marker)) return WriteFailure(errno, dest);
+    if (progress) {
+        Progress p;
+        p.done = p.total = tree.bytes;
+        progress(p);
+    }
+    return Result::Ok;
+}
+
 Result RemoveGame(const std::string& dest, const std::string& game_id) {
     std::error_code ec;
     if (!fs::exists(dest, ec)) return Result::DestMissing;
