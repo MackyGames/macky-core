@@ -66,6 +66,10 @@ Result CheckDestination(const std::string& dest, const std::string& game_id);
 
 // Copies `source` into `dest`. Call it again after any failure: it goes on from there.
 Result CopyGame(const std::string& source, const std::string& dest, Marker marker, const ProgressFn& progress = nullptr);
+// Moves `source` into `dest` (for what came out of a .zip, which nobody needs afterwards): on the same volume, a
+// missing or empty `dest` and no links inside, it is one rename and nothing is written twice. Anything else (another
+// volume, links, a half copy to resume) falls back to CopyGame, and `source` stays where it is.
+Result MoveGame(const std::string& source, const std::string& dest, Marker marker, const ProgressFn& progress = {});
 // Deletes `dest`, only with a marker of `game_id`.
 Result RemoveGame(const std::string& dest, const std::string& game_id);
 

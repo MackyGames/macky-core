@@ -1,6 +1,7 @@
 // macky::install over synthetic folders: copy, resume, cancel, what is refused, and uninstall.
 #include "macky/install.hpp"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -90,6 +91,48 @@ int main() {
     fs::create_symlink(dst, t / "alias");
     assert(RemoveGame((t / "alias").string(), "game-a") == Result::NotOurs);
     assert(RemoveGame(dst.string(), "game-a") == Result::Ok && !fs::exists(dst) && fs::exists(src / "EP1/b.package"));
+
+    // Move, same volume: one rename, the same file (same inode), nothing left behind.
+    {
+        const fs::path un = t / "unpacked", to = t / "Moved";
+        Put(un / "Base/a.package", std::string(1000, 'm'));
+        Put(un / "EP1/b.package", "bb");
+        fs::create_directory(to);
+        Put(to / ".DS_Store", "x");  // an empty folder Finder already looked at
+        struct stat before{}, after{};
+        assert(::stat((un / "Base/a.package").c_str(), &before) == 0);
+        uint64_t done = 0, total = 0;
+        assert(MoveGame(un.string(), to.string(), {"game-a", "pc", un.string(), false}, [&](const Progress& p) {
+            done = p.done; total = p.total; return true;
+        }) == Result::Ok);
+        assert(::stat((to / "Base/a.package").c_str(), &after) == 0 && after.st_ino == before.st_ino);
+        assert(!fs::exists(un) && Get(to / "EP1/b.package") == "bb" && done == 1002 && total == 1002);
+        assert(ReadMarker(to.string(), &read) && read.complete && read.game_id == "game-a" && read.origin == un.string());
+    }
+    // A half copy already there: resumed by copying, the source stays.
+    {
+        const fs::path un = t / "unpacked2", to = t / "Half";
+        Put(un / "Base/a.package", "aaaa");
+        Put(un / "EP1/b.package", "bb");
+        Put(to / "EP1/b.package", "bb");
+        WriteMarker(to.string(), {"game-a", "pc", un.string(), false});
+        assert(MoveGame(un.string(), to.string(), {"game-a", "pc", un.string(), false}) == Result::Ok);
+        assert(fs::exists(un / "Base/a.package") && Get(to / "Base/a.package") == "aaaa");
+        assert(ReadMarker(to.string(), &read) && read.complete);
+        assert(!fs::exists(un / kMarkerName));
+    }
+    // A link inside: copied (links are never followed nor carried), the source stays.
+    {
+        const fs::path un = t / "unpacked3", to = t / "Linked";
+        Put(un / "Base/a.package", "aaaa");
+        fs::create_symlink(t / "secret", un / "link");
+        assert(MoveGame(un.string(), to.string(), {"game-a", "pc", un.string(), false}) == Result::Ok);
+        assert(fs::exists(un / "Base/a.package") && Get(to / "Base/a.package") == "aaaa" && !fs::exists(to / "link"));
+        assert(ReadMarker(to.string(), &read) && read.complete);
+    }
+    // What is refused stays refused.
+    assert(MoveGame(src.string(), (t / "photos").string(), m) == Result::NotOurs && fs::exists(src / "EP1/b.package"));
+    assert(MoveGame(src.string(), (src / "inside").string(), m) == Result::NotOurs);
     fs::remove_all(t);
     std::cout << "install OK\n";
 }

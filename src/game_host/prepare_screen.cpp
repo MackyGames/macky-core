@@ -70,6 +70,7 @@ bool PrepareOptions(const ScreenParams& params, Options& o, std::string& summary
     o.module_path = params.module_path.empty() ? params.state_dir + "/" + params.game_id + "_native.dylib" : params.module_path;
     if (params.image_snapshot.empty()) {
         o.recomp_args = params.recomp_args;
+        o.whole_program = params.whole_program;
     } else {
         // The code exists only as the DRM decrypts it in memory. Without that snapshot (first launch, before the
         // license was validated) there is nothing to lift yet.

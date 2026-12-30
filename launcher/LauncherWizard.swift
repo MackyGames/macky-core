@@ -143,7 +143,7 @@ struct LauncherWizard: View {
         case .badZip: say(model.error == "no_space" ? "zip_no_room" : "bad_zip", back: sources, next: pickOther, .asking, "doc.zipper")
         case .modifiedFile: say("modified", back: sources, next: pickOther, .missing, "wrench.and.screwdriver.fill")
         case .wrongVersion:
-            Screen(title: t("modified_title"), subtitle: t("error_copy_" + (["too_old", "too_new"].contains(model.original?.state) ? model.original!.state : "unsupported")), back: sources,
+            Screen(title: t("modified_title"), subtitle: t("error_copy_" + (["too_old", "too_new", "ea_unsupported", "disc_unsupported"].contains(model.original?.state) ? model.original!.state : "unsupported")), back: sources,
                    others: [act("search_again") { model.search() }], next: model.original?.state == "too_new" ? nil : openSteam, mood: .missing, symbol: "clock.arrow.circlepath")
         case .noAccess: say("no_access", back: sources, others: [act("open_privacy") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!) }],
                             next: pickOther, .asking, "lock.fill")
