@@ -24,6 +24,11 @@ void PostClick(X86HybridExecutor& ex, uint32_t x, uint32_t y, int button) {
     PostClick(guest, x, y, button);
 }
 
+void PostText(X86HybridExecutor& ex, const std::string& utf8) {
+    X86Guest guest(ex);
+    PostText(guest, utf8);
+}
+
 guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::function<void()> quit) {
     guion::Hooks gh;
     gh.game_seconds = [exec_now]() {
@@ -44,9 +49,15 @@ guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::fu
         PostClick(*ex, static_cast<uint32_t>(x), static_cast<uint32_t>(y), button);
         return true;
     };
-    // Keys and text go through SDL's queue, so they take the same path as the real keyboard.
+    // Keys go through SDL's queue (real keyboard path). Text posts WM_CHAR directly via HostKeyboard::OnText
+    // because Homebrew's sdl2-compat 2.32.76 segfaults on synthetic SDL_PushEvent(SDL_TEXTINPUT).
     gh.key = [exec_now, k = guion::SdlKeyHook()](const std::string& name) { return exec_now() && k(name); };
-    gh.text = [exec_now, t = guion::SdlTextHook()](const std::string& text) { return exec_now() && t(text); };
+    gh.text = [exec_now](const std::string& text) {
+        auto* ex = exec_now();
+        if (!ex) return false;
+        PostText(*ex, text);
+        return true;
+    };
     gh.state = [exec_now](const std::string& name) -> int {
         auto* ex = exec_now();
         if (name == "juego") return ex ? 1 : 0;

@@ -2,6 +2,7 @@
 #include "macky/game_launch.hpp"
 #include "macky/x64_game_host.hpp"
 #include "macky/x86_game_host.hpp"
+#include "macky/x86_hybrid.hpp"
 
 #include <SDL2/SDL.h>
 #include <unistd.h>
@@ -191,6 +192,79 @@ static void TestScriptClickTakesTheMousePath() {
     std::puts("script click via SDL OK");
 }
 
+static void TestScriptKeyChordViaSdl() {
+    assert(SDL_Init(SDL_INIT_EVENTS) == 0);
+    while (SDL_PollEvent(nullptr)) SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    auto key = macky::guion::SdlKeyHook();
+    assert(!key(""));
+    assert(!key("Ctrl+NotAKey"));
+    assert(key("Ctrl+Shift+C"));
+    struct Ev { uint32_t type; SDL_Scancode sc; uint8_t state; };
+    std::vector<Ev> got;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP)
+            got.push_back({e.type, e.key.keysym.scancode, e.key.state});
+    }
+    assert(got.size() == 6);
+    // Down in order: LCTRL, LSHIFT, C; up in reverse order: C, LSHIFT, LCTRL.
+    assert(got[0].type == SDL_KEYDOWN && got[0].sc == SDL_SCANCODE_LCTRL && got[0].state == SDL_PRESSED);
+    assert(got[1].type == SDL_KEYDOWN && got[1].sc == SDL_SCANCODE_LSHIFT && got[1].state == SDL_PRESSED);
+    assert(got[2].type == SDL_KEYDOWN && got[2].sc == SDL_SCANCODE_C && got[2].state == SDL_PRESSED);
+    assert(got[3].type == SDL_KEYUP && got[3].sc == SDL_SCANCODE_C && got[3].state == SDL_RELEASED);
+    assert(got[4].type == SDL_KEYUP && got[4].sc == SDL_SCANCODE_LSHIFT && got[4].state == SDL_RELEASED);
+    assert(got[5].type == SDL_KEYUP && got[5].sc == SDL_SCANCODE_LCTRL && got[5].state == SDL_RELEASED);
+
+    // Single key name containing '+' still resolves directly.
+    assert(key("Keypad +"));
+    got.clear();
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP)
+            got.push_back({e.type, e.key.keysym.scancode, e.key.state});
+    }
+    assert(got.size() == 2 && got[0].type == SDL_KEYDOWN && got[0].sc == SDL_SCANCODE_KP_PLUS &&
+           got[1].type == SDL_KEYUP && got[1].sc == SDL_SCANCODE_KP_PLUS);
+    SDL_Quit();
+    std::puts("script key chord via SDL OK");
+}
+
+static void TestX86GuionTextPostsWmChar() {
+    // PostText converts UTF-8 to cp1252 WM_CHAR directly without pushing SDL_TEXTINPUT (which segfaults in
+    // sdl2-compat 2.32.76).
+    RecordingGuest rg;
+    PostText(rg, "A\xC3\xB1"); // "Añ" -> 'A' (0x41), 'ñ' (0xF1)
+    assert(rg.msgs.size() == 2);
+    assert(rg.msgs[0].m == macky::win32kbd::WM_CHAR && rg.msgs[0].wp == 'A' && rg.msgs[0].lp == 1u);
+    assert(rg.msgs[1].m == macky::win32kbd::WM_CHAR && rg.msgs[1].wp == 0xF1u && rg.msgs[1].lp == 1u);
+
+    assert(SDL_Init(SDL_INIT_EVENTS) == 0);
+    while (SDL_PollEvent(nullptr)) SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+    macky::X86HybridExecutor* active = nullptr;
+    auto hooks = X86GuionHooks([&]() { return active; }, [] {});
+    assert(!hooks.text("hello")); // no executor yet
+
+    macky::X86HybridExecutor ex;
+    active = &ex;
+    assert(hooks.text("hi\t!\xC3\xB1")); // tab (< 0x20) is dropped by Utf8ToCp1252Chars
+
+    // Confirm no SDL_TEXTINPUT was pushed to SDL's queue.
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) assert(e.type != SDL_TEXTINPUT);
+
+    std::vector<macky::X86HybridExecutor::HostWindowEvent> ev;
+    ex.DrainHostWindowEvents(ev);
+    const std::vector<uint32_t> expected = {'h', 'i', '!', 0xF1u};
+    assert(ev.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        assert(ev[i].message == macky::win32kbd::WM_CHAR);
+        assert(ev[i].wparam == expected[i]);
+        assert(ev[i].lparam == 1u);
+    }
+    SDL_Quit();
+    std::puts("x86 guion text -> WM_CHAR OK");
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("macky_game_host_" + std::to_string(getpid()));
     fs::create_directories(dir);
@@ -201,6 +275,8 @@ int main() {
     TestMouseKeyFlags();
     TestRetinaMapping();
     TestScriptClickTakesTheMousePath();
+    TestScriptKeyChordViaSdl();
+    TestX86GuionTextPostsWmChar();
     fs::remove_all(dir);
     std::puts("game_host OK");
     return 0;

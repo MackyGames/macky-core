@@ -106,7 +106,14 @@ guion::Hooks X64GuionHooks(std::function<X64HybridExecutor*()> exec_now, ClientT
         return exec_now() && c(x, y, button);
     };
     gh.key = [exec_now, k = guion::SdlKeyHook()](const std::string& name) { return exec_now() && k(name); };
-    gh.text = [exec_now, t = guion::SdlTextHook()](const std::string& text) { return exec_now() && t(text); };
+    // Post WM_CHAR directly: Homebrew's sdl2-compat 2.32.76 segfaults on synthetic SDL_PushEvent(SDL_TEXTINPUT).
+    gh.text = [exec_now](const std::string& text) {
+        auto* ex = exec_now();
+        if (!ex) return false;
+        X64Guest guest(*ex);
+        PostText(guest, text);
+        return true;
+    };
     gh.state = [exec_now](const std::string& name) -> int {
         if (name == "juego") return exec_now() ? 1 : 0;
         return -1;

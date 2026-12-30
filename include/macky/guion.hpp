@@ -19,7 +19,8 @@
 //   esperar_estado <name> [60s]    the game's own predicate (Hooks::state)
 //   clic <x> <y>                   left click at game (guest client) coordinates
 //   clic_derecho <x> <y>           right click
-//   tecla <name>                   press and release a key by SDL name (Escape, Return, Space, F1, A...)
+//   tecla <name>                   press and release a key or '+'-separated chord by SDL name
+//                                  (Escape, Return, Space, F1, A, Ctrl+Shift+C, Cmd+A...)
 //   escribir "text"                text, as typed
 //   captura <file.png> [10s]       the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
 //                                  default /tmp/macky_guion); the line reports size and how much is not black
@@ -166,8 +167,17 @@ private:
 // null. `attach_tee` copies stdout/stderr into it for esperar_log.
 std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee = true);
 
-// Default input hooks for SDL games: push SDL_KEYDOWN/KEYUP (by SDL key name) and SDL_TEXTINPUT into SDL's
-// queue, so the key goes through the game's own event loop exactly like a real one. Modifiers are not held.
+// Resolves a key name or '+'-separated modifier chord ("Escape", "Keypad +", "Ctrl+Shift+C", "Cmd+A")
+// into the ordered list of SDL_Scancode values to press (and release in reverse order). Tries
+// SDL_GetScancodeFromName on the whole string first so names containing '+' (e.g. "Keypad +") keep
+// working; otherwise splits on '+' and maps Ctrl/Shift/Alt/Cmd/Gui to Left Ctrl/Shift/Alt/GUI.
+// Returns false (and empties `scancodes`) if any part is empty or unknown.
+bool ResolveSdlKeyChord(const std::string& name, std::vector<int>& scancodes);
+
+// Default input hooks for SDL games: SdlKeyHook pushes SDL_KEYDOWN/KEYUP (single keys and '+'-separated
+// modifier chords) into SDL's queue so they take the real keyboard's path.
+// SdlTextHook pushes SDL_TEXTINPUT into SDL's queue; note that Homebrew's sdl2-compat 2.32.76 segfaults
+// on synthetic SDL_PushEvent(SDL_TEXTINPUT), so X86GuionHooks/X64GuionHooks use game::PostText instead.
 std::function<bool(const std::string&)> SdlKeyHook();
 std::function<bool(const std::string&)> SdlTextHook();
 

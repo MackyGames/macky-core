@@ -25,7 +25,7 @@ One step per line; `#` starts a comment; arguments are separated by spaces and `
 | `esperar_draws 1000 [60s]` | Waits for a frame with at least N draw calls (a heavy scene already on screen) |
 | `esperar_estado <nombre> [60s]` | Waits for a game-specific state (`Hooks::state`) |
 | `clic <x> <y>` / `clic_derecho <x> <y>` | Click at **game** coordinates (the guest client area, back-buffer coordinates), not Mac window coordinates |
-| `tecla <nombre>` | Presses and releases a key by its SDL name: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… No modifiers |
+| `tecla <nombre>` | Presses and releases a key or `+`-separated modifier chord by SDL name: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`, `Ctrl+Shift+C`, `Cmd+A`… Modifiers `Ctrl`/`Shift`/`Alt`/`Cmd`/`Gui` map to `Left Ctrl`/`Left Shift`/`Left Alt`/`Left GUI` (pressed in order, released in reverse); single key names containing `+` such as `"Keypad +"` are matched directly first |
 | `escribir "texto"` | Text as if typed (UTF-8) |
 | `captura <archivo.png> [10s]` | The next drawn frame as a PNG. Relative paths go under `MACKY_GUION_SALIDA` (default `/tmp/macky_guion`) |
 | `tope <N>s` | Default timeout for `esperar_*`, inputs and game commands from that point on (120 s at the start) |
@@ -78,7 +78,7 @@ What a new game (AoM, NFSU2…) does to get scripts. Everything generic is alrea
 | `drawn_frames` | Yes | `exec->PresentCountersNow().drawn_presents` |
 | `last_frame_draws` | Recommended | `exec->PresentCountersNow().last_draws` |
 | `click(x, y, boton)` | Yes | `WM_MOUSEMOVE` + `WM_xBUTTONDOWN/UP` with `lParam = y << 16 \| x` through `PostHostWindowEvent` (the same `post_click` as `MACKY_AUTOCLICK`); `false` without an executor |
-| `key` / `text` | Yes if the game uses the keyboard | `macky::guion::SdlKeyHook()` / `SdlTextHook()` wrapped in "there is an executor": they push events onto the SDL queue and follow the same path as the real keyboard |
+| `key` / `text` | Yes if the game uses the keyboard | `macky::guion::SdlKeyHook()` for keys (single keys and `+`-separated chords through SDL's queue); `macky::game::PostText` for text (posts `WM_CHAR` directly via `HostKeyboard::OnText` to avoid `sdl2-compat` 2.32.76's crash on synthetic `SDL_PushEvent(SDL_TEXTINPUT)`). Both wrapped in "there is an executor" (`X86GuionHooks` / `X64GuionHooks`) |
 | `request_frame(cb)` | Yes | `exec->RequestFrameCapture(cb)`; `false` without an executor |
 | `quit` | Yes | The same path as SIGTERM (`force_quit`: saves HKCU, `RequestStop`, writes coverage). **Not** `WM_CLOSE`: the game may open its own "quit?" dialog and sit waiting |
 | `state(nombre)` | Optional | `juego` (executor running), `dibujando` (first frame that draws); `-1` for an unknown name |

@@ -132,4 +132,11 @@ void PostClick(Guest& guest, uint32_t x, uint32_t y, int button) {
     guest.PostWindowMessage(right ? kWmRButtonUp : kWmLButtonUp, 0u, lp);
 }
 
+void PostText(Guest& guest, const std::string& utf8) {
+    win32kbd::HostKeyboard kbd;
+    std::vector<win32kbd::PostedMessage> msgs;
+    kbd.OnText(utf8, msgs);
+    for (const auto& m : msgs) guest.PostWindowMessage(m.message, m.wparam, m.lparam);
+}
+
 } // namespace macky::game
