@@ -1,11 +1,13 @@
 // Game host glue (game_launch.hpp, x86_game_host.hpp): pure parts, no window and no game.
 #include "macky/game_launch.hpp"
+#include "macky/x64_game_host.hpp"
 #include "macky/x86_game_host.hpp"
 
 #include <SDL2/SDL.h>
 #include <unistd.h>
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -96,6 +98,99 @@ static void TestMouseKeyFlags() {
     std::puts("mouse key flags OK");
 }
 
+static void TestRetinaMapping() {
+    // AoM on a 3024 x 1964 pixel panel at 2 pixels per point: the guest's full-screen client is a 1512 x 982
+    // point window; point (972.5, 576) is the guest pixel (1945, 1152) (the Welcome screen's Continue button).
+    assert(PixelsToPoints(3024, 2.0f) == 1512 && PixelsToPoints(1964, 2.0f) == 982);
+    assert(PixelsToPoints(853, 2.0f) == 427 && PixelsToPoints(0, 2.0f) == 1 && PixelsToPoints(640, 0.0f) == 640);
+    int cw = 0, ch = 0;
+    ClientPixels(1800, 1130, 3600, 2260, 1800, 3024, &cw, &ch); // scaled desktop, full screen
+    assert(cw == 3024 && ch == 1898);
+    ClientPixels(1512, 982, 3024, 1964, 1512, 3024, &cw, &ch); // the panel's own 2x desktop
+    assert(cw == 3024 && ch == 1964);
+    ClientPixels(800, 600, 800, 600, 1920, 3840, &cw, &ch); // never above the drawable
+    assert(cw == 800 && ch == 600);
+    ClientPixels(1800, 1130, 3600, 2260, 1800, 0, &cw, &ch); // unknown panel
+    assert(cw == 3600 && ch == 2260);
+    GamePoint p = WindowToClient(972.5f, 576.0f, 1512, 982, 3024, 1964);
+    assert(p.inside && p.x == 1945 && p.y == 1152);
+    p = WindowToClient(0.0f, 0.0f, 1512, 982, 3024, 1964);
+    assert(p.inside && p.x == 0 && p.y == 0);
+    p = WindowToClient(1511.9f, 981.9f, 1512, 982, 3024, 1964);
+    assert(p.inside && p.x == 3023 && p.y == 1963);
+    // Full screen on a scaled desktop, with the game drawing at the panel's 3024 x 1964: fitted to 1800 x 1130 points.
+    p = WindowToClient(900.0f, 565.0f, 1800, 1130, 3024, 1964);
+    assert(p.inside && p.x == 1512 && p.y == 982);
+    // Outside (title bar drag, past the edge): clamped, not inside.
+    p = WindowToClient(-3.0f, 2000.0f, 1512, 982, 3024, 1964);
+    assert(!p.inside && p.x == 0 && p.y == 1963);
+    // A window macOS clamped to a different size still maps by the real sizes of both.
+    p = WindowToClient(500.0f, 300.0f, 1000, 600, 3024, 1964);
+    assert(p.x == 1512 && p.y == 982);
+    assert(!WindowToClient(1, 1, 0, 0, 3024, 1964).inside);
+    float wx = 0, wy = 0;
+    assert(ClientToWindow(1945, 1152, 1512, 982, 3024, 1964, &wx, &wy));
+    p = WindowToClient(wx, wy, 1512, 982, 3024, 1964);
+    assert(p.x == 1945 && p.y == 1152);
+    assert(!ClientToWindow(1, 1, 1512, 982, 0, 0, &wx, &wy));
+    // A window zoomed to another shape (1800 x 1008 pt): the image is 1552 pt wide between two bars, so the point is
+    // measured on it. Stretched over the window this click landed 174 px to the left (AoM, 2026-12-24).
+    p = WindowToClient(1546.0f, 827.0f, 1800, 1008, 3024, 1964);
+    assert(p.inside && p.x >= 2770 && p.x <= 2772 && p.y == 1611);
+    p = WindowToClient(900.0f, 504.0f, 1800, 1008, 3024, 1964);
+    assert(p.inside && p.x == 1512 && p.y == 982);
+    p = WindowToClient(60.0f, 504.0f, 1800, 1008, 3024, 1964);   // on the left bar
+    assert(!p.inside && p.x == 0 && p.y == 982);
+    p = WindowToClient(500.0f, 20.0f, 1000, 1000, 3024, 1964);   // bars above and below
+    assert(!p.inside && p.y == 0);
+    assert(ClientToWindow(2771, 1611, 1800, 1008, 3024, 1964, &wx, &wy));
+    assert(std::fabs(wx - 1546.0f) < 0.6f && std::fabs(wy - 827.0f) < 0.6f);
+    std::puts("retina mapping OK");
+}
+
+// Records what GuestInput posts (the 64-bit host's X64Guest posts the same to HostInput).
+struct RecordingGuest final : Guest {
+    struct Msg { uint32_t m, wp, lp; };
+    std::vector<Msg> msgs;
+    void PostWindowMessage(uint32_t m, uint32_t wp, uint32_t lp) override { msgs.push_back({m, wp, lp}); }
+    uint64_t MessagePumpCount() const override { return 0; }
+    void RequestStop() override {}
+    void SetKeyToggle(uint32_t, bool) override {}
+};
+
+static void TestScriptClickTakesTheMousePath() {
+    // The script's click is pushed into SDL's queue and read back by the same loop as the physical mouse:
+    // SDL event -> GuestInput (window points -> client pixels) -> WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP.
+    assert(SDL_Init(SDL_INIT_EVENTS) == 0);
+    while (SDL_PollEvent(nullptr)) SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    constexpr int kWinW = 1512, kWinH = 982, kCw = 3024, kCh = 1964;
+    auto to_host = [](int cx, int cy, uint32_t* id, float* wx, float* wy) {
+        *id = 7;
+        return ClientToWindow(cx, cy, kWinW, kWinH, kCw, kCh, wx, wy);
+    };
+    auto click = SdlClickHook(to_host);
+    assert(click(1945, 1152, 0));
+    assert(!SdlClickHook([](int, int, uint32_t*, float*, float*) { return false; })(1, 1, 0)); // no window yet
+    GuestInput in;
+    RecordingGuest g;
+    const PointMapper map = [](float x, float y) { return WindowToClient(x, y, kWinW, kWinH, kCw, kCh); };
+    SDL_Event e;
+    int n = 0;
+    while (SDL_PollEvent(&e)) {
+        assert(e.type != SDL_MOUSEMOTION || e.motion.windowID == 7);
+        if (in.OnEvent(e, g, map)) ++n;
+    }
+    assert(n == 3 && g.msgs.size() == 3);
+    // One pixel of rounding at 2 pixels per point (SDL2 mouse events carry whole points).
+    const uint32_t lp = g.msgs[0].lp;
+    const uint32_t x = lp & 0xFFFF, y = lp >> 16;
+    assert(x >= 1944 && x <= 1945 && y >= 1152 && y <= 1153);
+    assert(g.msgs[0].m == 0x0200 && g.msgs[1].m == 0x0201 && g.msgs[2].m == 0x0202);
+    assert(g.msgs[1].wp == 0x0001 && g.msgs[1].lp == lp && g.msgs[2].wp == 0 && g.msgs[2].lp == lp);
+    SDL_Quit();
+    std::puts("script click via SDL OK");
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("macky_game_host_" + std::to_string(getpid()));
     fs::create_directories(dir);
@@ -104,6 +199,8 @@ int main() {
     TestPerExeName();
     TestWriteFileAtomic(dir);
     TestMouseKeyFlags();
+    TestRetinaMapping();
+    TestScriptClickTakesTheMousePath();
     fs::remove_all(dir);
     std::puts("game_host OK");
     return 0;

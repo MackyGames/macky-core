@@ -1109,6 +1109,11 @@ void CompareStringImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, con
 
 // ---- LCMapString --------------------------------------------------------------------------------
 
+} // namespace
+
+namespace nls {
+
+namespace {
 constexpr uint32_t kLcmapMapFlags = 0x100u | 0x200u | 0x400u | 0x800u | 0x100000u | 0x200000u | 0x400000u | 0x800000u | 0x2000000u | 0x4000000u;
 constexpr uint32_t kLcmapNormFlags = 0x1u | 0x2u | 0x4u | 0x10000u | 0x20000u | 0x1000u | 0x01000000u;
 
@@ -1122,6 +1127,31 @@ std::u16string MapCase(const std::u16string& s, bool upper) {
     }
     return out;
 }
+} // namespace
+
+uint32_t LcMapFlagsError(uint32_t flags) {
+    if ((flags & ~(kLcmapMapFlags | kLcmapNormFlags | 0x1000000u)) != 0 || (flags & kLcmapMapFlags) == 0 ||
+        ((flags & 0x100u) && (flags & 0x200u)) || ((flags & 0x400u) && (flags & (0x100u | 0x200u | 0x800u | 0x100000u | 0x200000u | 0x400000u | 0x800000u))) ||
+        ((flags & 0x100000u) && (flags & 0x200000u)) || ((flags & 0x400000u) && (flags & 0x800000u)))
+        return 1004u; // ERROR_INVALID_FLAGS
+    return 0;
+}
+
+std::u16string LcMapText(uint32_t flags, const std::u16string& s) {
+    std::u16string m = s;
+    if (flags & 0x100u) m = MapCase(m, false);
+    if (flags & 0x200u) m = MapCase(m, true);
+    if (flags & 0x100000u) m = Transform(m, kCFStringTransformHiraganaKatakana, true); // LCMAP_HIRAGANA (katakana -> hiragana)
+    if (flags & 0x200000u) m = Transform(m, kCFStringTransformHiraganaKatakana, false); // LCMAP_KATAKANA
+    if (flags & 0x400000u) m = Transform(m, kCFStringTransformFullwidthHalfwidth, false); // LCMAP_HALFWIDTH
+    if (flags & 0x800000u) m = Transform(m, kCFStringTransformFullwidthHalfwidth, true); // LCMAP_FULLWIDTH
+    if (flags & 0x800u) { for (char16_t& c : m) c = static_cast<char16_t>((c << 8) | (c >> 8)); } // LCMAP_BYTEREV
+    return m;
+}
+
+} // namespace nls
+
+namespace {
 
 void LcMapStringImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, const uint32_t* a) {
     // a: lcid, flags, src, cchSrc, dst, cchDst
@@ -1129,12 +1159,7 @@ void LcMapStringImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, const
     const uint32_t flags = a[1];
     const int32_t cch = static_cast<int32_t>(a[3]), cap = static_cast<int32_t>(a[5]);
     if (!lcid || !a[2] || cch == 0 || cch < -1 || cap < 0 || (cap > 0 && !a[4])) { Fail(cpu, 87u); return; }
-    if ((flags & ~(kLcmapMapFlags | kLcmapNormFlags | 0x1000000u)) != 0 || (flags & kLcmapMapFlags) == 0 ||
-        ((flags & 0x100u) && (flags & 0x200u)) || ((flags & 0x400u) && (flags & (0x100u | 0x200u | 0x800u | 0x100000u | 0x200000u | 0x400000u | 0x800000u))) ||
-        ((flags & 0x100000u) && (flags & 0x200000u)) || ((flags & 0x400000u) && (flags & 0x800000u))) {
-        Fail(cpu, 1004u);
-        return;
-    }
+    if (const uint32_t ferr = nls::LcMapFlagsError(flags)) { Fail(cpu, ferr); return; }
     const uint32_t acp = nls::AnsiCodePage(lcid);
     std::u16string s;
     if (wide) { if (!ReadGuestWideText(e, a[2], cch, s)) { Fail(cpu, 87u); return; } }
@@ -1148,14 +1173,7 @@ void LcMapStringImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, const
         WriteResult(cpu, e, a[4], static_cast<uint32_t>(cap), key.data(), static_cast<uint32_t>(key.size()), 1);
         return;
     }
-    std::u16string m = s;
-    if (flags & 0x100u) m = MapCase(m, false);
-    if (flags & 0x200u) m = MapCase(m, true);
-    if (flags & 0x100000u) m = nls::Transform(m, kCFStringTransformHiraganaKatakana, true); // LCMAP_HIRAGANA (katakana -> hiragana)
-    if (flags & 0x200000u) m = nls::Transform(m, kCFStringTransformHiraganaKatakana, false); // LCMAP_KATAKANA
-    if (flags & 0x400000u) m = nls::Transform(m, kCFStringTransformFullwidthHalfwidth, false); // LCMAP_HALFWIDTH
-    if (flags & 0x800000u) m = nls::Transform(m, kCFStringTransformFullwidthHalfwidth, true); // LCMAP_FULLWIDTH
-    if (flags & 0x800u) { for (char16_t& c : m) c = static_cast<char16_t>((c << 8) | (c >> 8)); } // LCMAP_BYTEREV
+    std::u16string m = nls::LcMapText(flags, s);
     if (had_nul) m.push_back(u'\0');
     if (wide) {
         WriteResult(cpu, e, a[4], static_cast<uint32_t>(cap), m.data(), static_cast<uint32_t>(m.size()), 2);
@@ -1220,26 +1238,30 @@ void DateTimeFormatImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, bo
 } // namespace
 
 void RegisterLocaleShims(X86HybridExecutor& exec) {
-    // EnumSystemLocalesA(LOCALE_ENUMPROCA, dwFlags): calls the guest procedure with "%08x" of each
+    // EnumSystemLocalesA / W(LOCALE_ENUMPROC, dwFlags): calls the guest procedure with "%08x" of each
     // supported LCID until it returns FALSE. The CRT's setlocale uses it to find a language.
-    exec.RegisterImportHandler("EnumSystemLocalesA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-        uint32_t a[2]{};
-        if (!PopN(cpu, e, a, 2)) return false;
-        if (!a[0]) return Fail(cpu, 87u);
-        if (a[1] == 0u || (a[1] & ~7u)) return Fail(cpu, 1004u); // LCID_INSTALLED | LCID_SUPPORTED | LCID_ALTERNATE_SORTS
-        const std::vector<uint32_t> lcids = nls::SupportedLcids();
-        const uint32_t buf = e.HeapAllocBlock(16u, true);
-        if (!buf) return Fail(cpu, 8u); // ERROR_NOT_ENOUGH_MEMORY
-        cpu.regs[0] = com::GuestEnum(
-            e, a[0], lcids.size(),
-            [lcids, buf](X86HybridExecutor& ex, size_t i) {
-                const std::string s = Fmt8(lcids[i]);
-                ex.WriteGuestBytes(buf, s.c_str(), s.size() + 1u);
-                return std::vector<uint32_t>{buf};
-            },
-            [buf](X86HybridExecutor& ex) { ex.HeapFreeBlock(buf); }, 1u);
-        return true;
-    });
+    for (const bool wide : {false, true}) {
+        exec.RegisterImportHandler(wide ? "EnumSystemLocalesW" : "EnumSystemLocalesA", [wide](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[2]{};
+            if (!PopN(cpu, e, a, 2)) return false;
+            if (!a[0]) return Fail(cpu, 87u);
+            if (a[1] == 0u || (a[1] & ~7u)) return Fail(cpu, 1004u); // LCID_INSTALLED | LCID_SUPPORTED | LCID_ALTERNATE_SORTS
+            const std::vector<uint32_t> lcids = nls::SupportedLcids();
+            const uint32_t buf = e.HeapAllocBlock(32u, true);
+            if (!buf) return Fail(cpu, 8u); // ERROR_NOT_ENOUGH_MEMORY
+            cpu.regs[0] = com::GuestEnum(
+                e, a[0], lcids.size(),
+                [lcids, buf, wide](X86HybridExecutor& ex, size_t i) {
+                    const std::string s = Fmt8(lcids[i]);
+                    const std::u16string w(s.begin(), s.end());
+                    if (wide) ex.WriteGuestBytes(buf, w.c_str(), (w.size() + 1u) * 2u);
+                    else ex.WriteGuestBytes(buf, s.c_str(), s.size() + 1u);
+                    return std::vector<uint32_t>{buf};
+                },
+                [buf](X86HybridExecutor& ex) { ex.HeapFreeBlock(buf); }, 1u);
+            return true;
+        });
+    }
 
     exec.RegisterImportHandler("GetLocaleInfoA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{}; // Locale, LCType, lpLCData, cchData

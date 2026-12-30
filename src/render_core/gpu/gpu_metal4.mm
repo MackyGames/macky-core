@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "tessellator_tables.hpp"
 #include "macky/gpu/gpu_device.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
 #include "macky/shader_prep.hpp"
@@ -44,6 +45,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -67,15 +69,35 @@ namespace macky::gpu {
 
 namespace {
 
+// Texture buffer over a buffer (GpuDevice::GetTextureBufferView), cached per range and format.
+struct TextureBufferKey {
+    uint64_t offset;
+    uint32_t width;
+    GpuFormat format;
+    bool operator==(const TextureBufferKey& o) const { return offset == o.offset && width == o.width && format == o.format; }
+    struct Hash {
+        size_t operator()(const TextureBufferKey& k) const {
+            uint64_t h = (k.offset ^ (uint64_t(k.width) << 34) ^ (uint64_t(k.format) << 24)) * 0x9E3779B97F4A7C15ull;
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+    };
+};
+
 struct BufferImpl : GpuBuffer {
     id<MTLBuffer> buf;
     bool placed = false;   // a range of a heap's MTLBuffer: no residency or address range of its own
+    std::unordered_map<TextureBufferKey, id<MTLTexture>, TextureBufferKey::Hash> tb_views;
 };
 
 struct TextureImpl : GpuTexture {
     id<MTLTexture> tex;
     id<MTLTexture> srgb;   // view of `tex` (desc.srgb_view); shares its allocation
     bool placed = false;   // lives in a placement MTLHeap, which is the resident allocation
+    bool is_view = false;  // a GetTextureView view: owned by its parent's `views`
+    // GetTextureView views (they share the allocation, so they need no residency of their own).
+    std::vector<std::pair<GpuTextureViewDesc, std::unique_ptr<TextureImpl>>> views;
+    id<MTLTexture> replaced;        // what `tex` was before AllowFormatViews: lists in flight may still use it
+    bool replaced_placed = false;
 };
 
 struct HeapImpl : GpuHeap {
@@ -178,6 +200,10 @@ MTLPixelFormat ToMtlFormat(GpuFormat f) {
         case GpuFormat::R32Uint: return MTLPixelFormatR32Uint;
         case GpuFormat::RG32Float: return MTLPixelFormatRG32Float;
         case GpuFormat::RGBA16Unorm: return MTLPixelFormatRGBA16Unorm;
+        case GpuFormat::RG16Unorm: return MTLPixelFormatRG16Unorm;
+        case GpuFormat::RGBA32Uint: return MTLPixelFormatRGBA32Uint;
+        case GpuFormat::RG32Uint: return MTLPixelFormatRG32Uint;
+        case GpuFormat::RGBA8Snorm: return MTLPixelFormatRGBA8Snorm;
         case GpuFormat::Invalid: break;
     }
     return MTLPixelFormatInvalid;
@@ -199,13 +225,17 @@ uint32_t BytesPerPixel(GpuFormat f) {
         case GpuFormat::RGBA8:
         case GpuFormat::RGBA8_sRGB:
         case GpuFormat::RG16Float:
+        case GpuFormat::RG16Unorm:
+        case GpuFormat::RGBA8Snorm:
         case GpuFormat::R32Float:
         case GpuFormat::BGR10A2Unorm:
         case GpuFormat::RGB10A2Unorm: return 4;
         case GpuFormat::RGBA16Float:
         case GpuFormat::RG32Float:
+        case GpuFormat::RG32Uint:
         case GpuFormat::RGBA16Unorm: return 8;
-        case GpuFormat::RGBA32Float: return 16;
+        case GpuFormat::RGBA32Float:
+        case GpuFormat::RGBA32Uint: return 16;
         default: return 0;
     }
 }
@@ -240,6 +270,8 @@ MTLVertexFormat ToMtlVertexFormat(GpuVertexFormat f) {
         case GpuVertexFormat::UChar4N_BGRA: return MTLVertexFormatUChar4Normalized_BGRA;
         case GpuVertexFormat::UChar4N: return MTLVertexFormatUChar4Normalized;
         case GpuVertexFormat::UChar4: return MTLVertexFormatUChar4;
+        case GpuVertexFormat::Char4N: return MTLVertexFormatChar4Normalized;
+        case GpuVertexFormat::Char4: return MTLVertexFormatChar4;
         case GpuVertexFormat::Short2N: return MTLVertexFormatShort2Normalized;
         case GpuVertexFormat::Short4N: return MTLVertexFormatShort4Normalized;
         case GpuVertexFormat::Short2: return MTLVertexFormatShort2;
@@ -377,7 +409,10 @@ MTLPrimitiveTopologyClass ToMtlTopologyClass(GpuPrimitive p) {
     return MTLPrimitiveTopologyClassTriangle;
 }
 
-constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+// Object and mesh: the draws of emulated hull / domain / geometry shaders. Left out of a barrier, they read buffers
+// that a copy recorded before the pass is still writing.
+constexpr MTLStages kRenderWork = MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh;
+constexpr MTLStages kAllWork = kRenderWork | MTLStageDispatch | MTLStageBlit;
 constexpr GpuTimeline kQueryPending = ~GpuTimeline(0);
 
 } // namespace
@@ -398,6 +433,8 @@ struct GpuPipeline {
     GpuPipelineDesc desc;
     id<MTLRenderPipelineState> pso;
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    bool mesh = false;               // emulation pipeline: DrawEmulated only
+    GpuEmulationPipelineDesc emu{};  // mesh: its desc (draw configuration)
 };
 
 struct GpuComputePipeline {
@@ -412,7 +449,99 @@ struct GpuComputePipeline {
 
 struct RingPool;
 
+// MACKY_GPU_TRACE_SLOW=<ms>: what each list drew and dispatched, printed when it takes longer on the GPU or fails. 0: off.
+uint64_t TraceSlowNs() {
+    static const uint64_t ns = [] {
+        const char* e = std::getenv("MACKY_GPU_TRACE_SLOW");
+        return e ? static_cast<uint64_t>(std::atof(e) * 1e6) : 0;
+    }();
+    return ns;
+}
+
+// MACKY_GPU_PASS_TIMES=<file>: once <file> exists, the GPU time of every pass and dispatch of the next frames, summed by
+// name and printed once. A pass costs from the end of the work before it to its own end: encoders wait for each other
+// (OpenBarrier), so the times add up. "(start of a list)" holds the time the GPU had nothing to do.
+class PassClock {
+public:
+    static PassClock& Get() {
+        static PassClock c;
+        return c;
+    }
+    // Slot for a stamp named `name`, or -1 when not recording.
+    int Take(id<MTLDevice> device, std::string name) {
+        if (path_.empty() || done_.load(std::memory_order_relaxed)) return -1;
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (!heap_) {
+            if (::access(path_.c_str(), F_OK) != 0) return -1;
+            MTL4CounterHeapDescriptor* d = [MTL4CounterHeapDescriptor new];
+            d.type = MTL4CounterHeapTypeTimestamp;
+            d.count = kStamps;
+            NSError* err = nil;
+            heap_ = [device newCounterHeapWithDescriptor:d error:&err];
+            if (!heap_) {
+                std::fprintf(stderr, "[gpu] pass times: no counter heap (%s)\n", err.localizedDescription.UTF8String);
+                done_ = true;
+                return -1;
+            }
+            [heap_ invalidateCounterRange:NSMakeRange(0, kStamps)];
+            names_.reserve(kStamps);
+            hz_ = static_cast<double>([device queryTimestampFrequency]);
+        }
+        if (names_.size() == kStamps) return -1;
+        names_.push_back(std::move(name));
+        return static_cast<int>(names_.size()) - 1;
+    }
+    id<MTL4CounterHeap> Heap() const { return heap_; }
+    // The commit of timeline `t` ended on the GPU.
+    void Finished(GpuTimeline t) {
+        if (path_.empty() || done_.load(std::memory_order_relaxed)) return;
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (names_.size() < kStamps) return;
+        if (!last_) last_ = t + 64;   // lists still being recorded may hold stamps
+        if (t < last_ || done_.exchange(true)) return;
+        NSData* data = [heap_ resolveCounterRange:NSMakeRange(0, kStamps)];
+        if (!data) return;
+        const auto* e = static_cast<const MTL4TimestampHeapEntry*>(data.bytes);
+        std::vector<std::pair<uint64_t, uint32_t>> order;
+        for (uint32_t i = 0; i < kStamps; ++i)
+            if (e[i].timestamp) order.emplace_back(e[i].timestamp, i);
+        std::sort(order.begin(), order.end());
+        std::map<std::string, std::pair<uint32_t, uint64_t>> sum;
+        for (size_t i = 1; i < order.size(); ++i) {
+            auto& s = sum[names_[order[i].second]];
+            ++s.first;
+            s.second += order[i].first - order[i - 1].first;
+        }
+        std::vector<std::pair<uint64_t, std::string>> by;
+        for (const auto& [name, s] : sum) by.emplace_back(s.second, name);
+        std::sort(by.rbegin(), by.rend());
+        const double all = order.empty() ? 0.0 : double(order.back().first - order.front().first);
+        std::fprintf(stderr, "[gpu] pass times: %zu stamps in %.1f ms\n", order.size(), all / hz_ * 1e3);
+        for (const auto& [ticks, name] : by)
+            std::fprintf(stderr, "[gpu] pass time %5.1f %% %8.3f ms each, %5u times: %s\n", 100.0 * double(ticks) / std::max(all, 1.0),
+                         double(ticks) / hz_ * 1e3 / sum[name].first, sum[name].first, name.c_str());
+    }
+
+private:
+    PassClock() {
+        if (const char* e = std::getenv("MACKY_GPU_PASS_TIMES")) path_ = e;
+    }
+    static constexpr uint32_t kStamps = 4096;
+    std::string path_;
+    std::mutex mu_;
+    std::atomic<bool> done_{false};
+    id<MTL4CounterHeap> heap_;
+    std::vector<std::string> names_;
+    double hz_ = 1.0;
+    GpuTimeline last_ = 0;
+};
+
 struct GpuDevice::Impl {
+    // Several threads may record at once, each on its own list, while another creates views (D3D12). What lists share is
+    // behind these two; everything else of the device still has one caller at a time. Leaves: nothing is called out from inside.
+    mutable std::recursive_mutex shared_mu;   // residency, address ranges, ring pool, scratch and tessellator buffers
+    std::mutex views_mu;                      // TextureImpl::views, BufferImpl::tb_views
+    using Shared = std::lock_guard<std::recursive_mutex>;
     id<MTLDevice> device;
     id<MTL4CommandQueue> queue;
     // Allocator pool (see AcquireAllocator). Pointers stay valid: open slots are never collected.
@@ -429,16 +558,38 @@ struct GpuDevice::Impl {
     bool frame_started = false;
 
     id<MTLSharedEvent> event;
-    GpuTimeline submitted = 0;
+    std::atomic<GpuTimeline> submitted{0};    // read by recording threads (Completed)
+    // Lists submitted with `hold`: they go to Metal in one commit, which costs the CPU as much as that of a single list.
+    std::vector<id<MTL4CommandBuffer>> held;
+    std::string held_work;
+    GpuTimeline committed = 0;
+    static constexpr size_t kMostHeld = 16;
+    void CommitHeld() {
+        const GpuTimeline t = submitted;
+        if (held.empty()) {
+            // Only lists without work since the last commit: they end when the work before them does.
+            if (t > committed && !lose_for_test) {
+                [queue signalEvent:event value:t];
+                committed = t;
+            }
+            return;
+        }
+        CommitResidency();
+        [queue commit:held.data() count:held.size() options:CommitOptions(t, std::move(held_work))];
+        [queue signalEvent:event value:t];
+        held.clear();
+        held_work.clear();
+        committed = t;
+    }
 
     id<MTLResidencySet> residency;
     bool residency_dirty = false;
     uint64_t resident_bytes = 0;              // allocatedSize of everything in `residency`
     bool working_set_warned = false;
 
-    MTL4CommitOptions* commit_options;        // feedback handler: GPU time + errors
     struct FeedbackCounters {
         std::atomic<uint64_t> completed{0}, errors{0}, ns_last{0}, ns_total{0};
+        std::atomic<GpuTimeline> last_failed{0};
     };
     // Shared with the handler block: feedback may arrive after the device is gone.
     std::shared_ptr<FeedbackCounters> fb = std::make_shared<FeedbackCounters>();
@@ -454,6 +605,36 @@ struct GpuDevice::Impl {
     std::vector<std::unique_ptr<TextureImpl>> textures;
     std::vector<std::unique_ptr<HeapImpl>> heaps;
     std::deque<Deferred> deferred;
+    // Intermediate of texture copies between pixel formats, reused by every list (encoders are ordered by queue
+    // barriers). One it outgrows stays alive until the device goes: a list still open may use it.
+    NSMutableArray<id<MTLBuffer>>* copy_scratch = nil;
+    id<MTLBuffer> CopyScratch(size_t bytes) {
+        const Shared lock(shared_mu);
+        if (copy_scratch.lastObject && copy_scratch.lastObject.length >= bytes) return copy_scratch.lastObject;
+        size_t size = 1u << 20;
+        while (size < bytes) size *= 2;
+        id<MTLBuffer> b = [device newBufferWithLength:size
+                                              options:MTLResourceStorageModePrivate |
+                                                      MTLResourceHazardTrackingModeUntracked];
+        if (!b) return nil;
+        b.label = @"macky.gpu.copy_scratch";
+        AddResident(b);
+        if (!copy_scratch) copy_scratch = [NSMutableArray array];
+        [copy_scratch addObject:b];
+        return b;
+    }
+    id<MTLBuffer> tess_tables = nil;
+    id<MTLBuffer> TessTables() {
+        const Shared lock(shared_mu);
+        if (tess_tables || !TessellatorTablesSize()) return tess_tables;
+        tess_tables = [device newBufferWithLength:TessellatorTablesSize()
+                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!tess_tables) return nil;
+        tess_tables.label = @"macky.gpu.tessellator_tables";
+        LoadTessellatorTables(tess_tables.contents);
+        AddResident(tess_tables);
+        return tess_tables;
+    }
     std::deque<PendingReadback> readbacks;
 
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<SamplerImpl>>> samplers;
@@ -462,9 +643,75 @@ struct GpuDevice::Impl {
     id<MTLBuffer> visibility;                 // kMaxOcclusionQueries uint64 counters (Shared)
     std::vector<GpuTimeline> query_done;      // timeline that ends each query; kQueryPending = not yet
 
-    GpuTimeline Completed() const { return event.signaledValue; }
+    // After too many GPU hangs macOS revokes the process's access (MTL4CommandQueueErrorAccessRevoked): from then on every
+    // submission fails and no signal of the queue lands, so a wait for one never ends. A single failed submission still
+    // signals right after, hence the time.
+    static constexpr uint64_t kLostNs = 2000000000;
+    mutable std::atomic<bool> lost{false};
+    mutable std::atomic<uint64_t> stuck_since{0};
+    mutable std::atomic<GpuTimeline> stuck_at{0};
+    bool lose_for_test = false;               // SimulateLossForTest: submissions fail without reaching the GPU
+
+    // The timeline the GPU is past. Everything submitted, once the device is lost: nothing runs any more.
+    GpuTimeline Completed() const {
+        if (lost.load(std::memory_order_relaxed)) return submitted;
+        const GpuTimeline done = event.signaledValue;
+        if (fb->last_failed.load(std::memory_order_relaxed) <= done) return done;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (stuck_since.load(std::memory_order_relaxed) == 0 || stuck_at.load(std::memory_order_relaxed) != done) {
+            stuck_at.store(done, std::memory_order_relaxed);
+            stuck_since.store(now, std::memory_order_relaxed);
+            return done;
+        }
+        if (now - stuck_since.load(std::memory_order_relaxed) < kLostNs) return done;
+        if (!lost.exchange(true))
+            std::fprintf(stderr, "[gpu] device lost: macOS stopped this process's GPU work after repeated GPU hangs "
+                                 "(completed %llu of %llu, %llu failed)\n",
+                         static_cast<unsigned long long>(done), static_cast<unsigned long long>(submitted),
+                         static_cast<unsigned long long>(fb->errors.load(std::memory_order_relaxed)));
+        return submitted;
+    }
+
+    // Blocks until the GPU is past `t`, or the device is lost.
+    void WaitFor(GpuTimeline t, const char* who) const {
+        for (int i = 1; Completed() < t; ++i) {
+            if ([event waitUntilSignaledValue:t timeoutMS:500]) return;
+            if (i % 10 == 0)
+                std::fprintf(stderr, "[gpu] %s: still waiting for timeline %llu (completed %llu)\n", who,
+                             static_cast<unsigned long long>(t), static_cast<unsigned long long>(Completed()));
+        }
+    }
+
+    // GPU feedback of one commit (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a handler a GPU
+    // fault on this path is invisible). A set of options reports once: each commit needs its own. The handler runs on a
+    // Metal thread.
+    MTL4CommitOptions* CommitOptions(GpuTimeline t, std::string work) {
+        MTL4CommitOptions* o = [MTL4CommitOptions new];
+        std::shared_ptr<FeedbackCounters> counters = fb;
+        [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            const double s = f.GPUEndTime - f.GPUStartTime;
+            const uint64_t ns = s > 0 ? static_cast<uint64_t>(s * 1e9) : 0;
+            counters->ns_last.store(ns, std::memory_order_relaxed);
+            counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
+            counters->completed.fetch_add(1, std::memory_order_relaxed);
+            PassClock::Get().Finished(t);
+            if (f.error) {
+                counters->last_failed.store(t, std::memory_order_relaxed);
+                const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 16 || (n & (n - 1)) == 0)
+                    std::fprintf(stderr, "[gpu] command buffer %llu failed on the GPU after %.1f ms (%llu so far): %s (%s %ld)\n",
+                                 static_cast<unsigned long long>(t), s * 1e3, static_cast<unsigned long long>(n),
+                                 f.error.localizedDescription.UTF8String, f.error.domain.UTF8String, static_cast<long>(f.error.code));
+            }
+            if (TraceSlowNs() && (f.error || ns > TraceSlowNs()))
+                std::fprintf(stderr, "[gpu] slow list %llu: %.1f ms, from %.4f to %.4f%s%s\n", static_cast<unsigned long long>(t), s * 1e3,
+                             f.GPUStartTime, f.GPUEndTime, f.error ? ", failed" : "", work.c_str());
+        }];
+        return o;
+    }
 
     void AddResident(id<MTLAllocation> a) {
+        const Shared lock(shared_mu);
         [residency addAllocation:a];
         residency_dirty = true;
         resident_bytes += a.allocatedSize;
@@ -477,21 +724,33 @@ struct GpuDevice::Impl {
         }
     }
     void RemoveResident(id<MTLAllocation> a) {
+        const Shared lock(shared_mu);
         [residency removeAllocation:a];
         residency_dirty = true;
         const uint64_t n = a.allocatedSize;
         resident_bytes = resident_bytes > n ? resident_bytes - n : 0;
     }
     void AddRange(id<MTLBuffer> b) {
+        const Shared lock(shared_mu);
         BufferRange r;
         r.buf = b;
         r.size = b.length;
         ranges[b.gpuAddress] = r;
     }
-    void RemoveRange(id<MTLBuffer> b) { ranges.erase(b.gpuAddress); }
+    void RemoveRange(id<MTLBuffer> b) {
+        const Shared lock(shared_mu);
+        ranges.erase(b.gpuAddress);
+    }
+    void CommitResidency() {
+        const Shared lock(shared_mu);
+        if (!residency_dirty) return;
+        [residency commit];   // only removals of GPU-retired allocations or additions
+        residency_dirty = false;
+    }
 
     // Resolves a GPU address to (buffer, offset). nil if it does not belong to us.
     id<MTLBuffer> Resolve(uint64_t addr, size_t* offset) const {
+        const Shared lock(shared_mu);
         auto it = ranges.upper_bound(addr);
         if (it == ranges.begin()) return nil;
         --it;
@@ -522,6 +781,7 @@ struct RingPool {
     std::vector<RingBlock*> free;
 
     RingBlock* NewBlock(size_t size) {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         auto blk = std::make_unique<RingBlock>();
         blk->buf = [dev->device newBufferWithLength:size
                                             options:MTLResourceStorageModeShared |
@@ -539,6 +799,7 @@ struct RingPool {
     }
 
     void Recycle() {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         const GpuTimeline done = dev->Completed();
         while (!retired.empty() && retired.front()->retire_at <= done) {
             RingBlock* b = retired.front();
@@ -558,6 +819,7 @@ struct RingPool {
     }
 
     RingBlock* TakeBlock() {
+        const GpuDevice::Impl::Shared lock(dev->shared_mu);
         Recycle();
         if (!free.empty()) {
             RingBlock* b = free.back();
@@ -600,6 +862,7 @@ struct GpuRingBuffer::Impl {
     }
 
     void Retire(GpuTimeline t) {
+        const GpuDevice::Impl::Shared lock(pool->dev->shared_mu);
         for (RingBlock* b : used) {
             b->retire_at = t;
             pool->retired.push_back(b);
@@ -623,6 +886,12 @@ size_t GpuRingBuffer::FreeBlockCount() const {
 // GpuCompiler
 // ================================================================================================
 
+namespace {
+void RecordPipelineRefusal(prep::CompileGuard* guard, const std::string& key, const char* what,
+                           const std::string& metal_error);
+std::string RememberedPipelineReason(const prep::NegativeEntry& e, const char* what);
+} // namespace
+
 struct GpuCompiler::Impl {
     GpuDevice::Impl* dev = nullptr;
     id<MTL4Compiler> compiler;
@@ -635,6 +904,7 @@ struct GpuCompiler::Impl {
     mutable std::mutex mu;
     std::unordered_map<uint64_t, std::unique_ptr<GpuShader>> shaders;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> pipelines;
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> emu_pipelines;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuComputePipeline>>> compute_pipelines;
     size_t pipeline_count = 0;
     size_t archive_hits = 0;
@@ -658,6 +928,110 @@ struct GpuCompiler::Impl {
     // Guarded compiles still running in Metal (a compile past the cap keeps running after
     // GetPipeline gave up on it): no archive is serialized while any runs.
     std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
+
+    // A render pipeline (classic or mesh) not in the cache: the indexed archive segment that names
+    // `identity`, the OpenArchive'd files, then the compile, guarded under `key_text` when a guard
+    // is set. nil on failure with *why set (why may be null). Called without `mu` held.
+    id<MTLRenderPipelineState> BuildRender(MTL4PipelineDescriptor* pd, uint64_t identity, const std::string& key_text,
+                                           const char* stages, std::string* why, bool* from_archive) {
+        // Fast path: the one segment whose index names this pipeline (never a loop over every
+        // archive: Metal pays per archive asked). A miss falls through to the compiler.
+        id<MTL4Archive> segment = nil;
+        NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        std::shared_ptr<prep::CompileGuard> guard;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            guard = this->guard;
+            segment = SegmentFor(identity);
+            if (!segment && archives.count) explicit_archives = [archives copy];
+        }
+        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
+        // past the cap, or was refused): not compiled again, not even looked up.
+        const std::string guard_key = guard ? key_text : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
+                return nil;
+            }
+        }
+        id<MTLRenderPipelineState> pso = nil;
+        *from_archive = false;
+        if (segment) {
+            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
+        // archive): asked directly, as the caller chose them. The indexed store never loops.
+        for (id<MTL4Archive> archive in explicit_archives) {
+            if (pso) break;
+            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
+            *from_archive = pso != nil;
+        }
+        NSError* err = nil;
+        std::string guard_error;
+        if (!pso && guard) {
+            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
+            // it, and the next start skips this key on this macOS build), and the wait stops at the
+            // cap. The synchronous call runs on its own thread so a hung compile only costs that
+            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
+            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
+            struct Box {
+                std::mutex mu;
+                id<MTLRenderPipelineState> pso = nil;
+            };
+            auto box = std::make_shared<Box>();
+            std::shared_ptr<std::atomic<int>> inflight = this->inflight;
+            const prep::CompileGuard::Outcome outcome = guard->Run(
+                guard_key, stages,
+                [&](prep::CompileGuard::Done done) {
+                    inflight->fetch_add(1);
+                    id<MTL4Compiler> c = compiler;
+                    MTL4CompilerTaskOptions* options = task_options;
+                    MTL4PipelineDescriptor* desc_copy = pd;
+                    std::thread([c, options, desc_copy, box, inflight, done] {
+                        @autoreleasepool {
+                            NSError* error = nil;
+                            id<MTLRenderPipelineState> state = [c newRenderPipelineStateWithDescriptor:desc_copy
+                                                                                          compilerTaskOptions:options
+                                                                                                        error:&error];
+                            {
+                                std::lock_guard<std::mutex> lock(box->mu);
+                                box->pso = state;
+                            }
+                            inflight->fetch_sub(1);   // before done(): a flush may follow it
+                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
+                        }
+                    }).detach();
+                },
+                &guard_error);
+            if (outcome == prep::CompileGuard::Outcome::Ok) {
+                std::lock_guard<std::mutex> lock(box->mu);
+                pso = box->pso;
+            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
+                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
+                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
+                if (why) *why = "compile timed out";
+                return nil;
+            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
+                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
+                return nil;
+            }
+        } else if (!pso) {
+            pso = [compiler newRenderPipelineStateWithDescriptor:pd
+                                                    compilerTaskOptions:task_options
+                                                                  error:&err];
+        }
+        if (!pso) {
+            const std::string metal_error = !guard_error.empty() ? guard_error
+                                            : err               ? std::string(err.localizedDescription.UTF8String)
+                                                                : std::string("unknown");
+            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
+            if (why) *why = "gpu pipeline build failed";
+            return nil;
+        }
+        return pso;
+    }
 
     MTL4FunctionDescriptor* FunctionDesc(GpuShader* s, uint32_t specialization) {
         MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
@@ -885,12 +1259,11 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         }
 
         MTL4RenderPipelineDescriptor* pd = [MTL4RenderPipelineDescriptor new];
+        pd.label = [NSString stringWithFormat:@"vs:%016llx fs:%016llx", desc.vertex_shader, desc.fragment_shader];
         pd.vertexFunctionDescriptor = impl_->FunctionDesc(vs, desc.specialization);
-        if (fs) {
-            pd.fragmentFunctionDescriptor = impl_->FunctionDesc(fs, desc.specialization);
-        } else {
-            pd.rasterizationEnabled = NO;
-        }
+        // Without a fragment shader the primitives still rasterize: that is how a depth prepass or a shadow map
+        // writes depth and stencil (rasterizationEnabled = NO would discard them before the depth test).
+        if (fs) pd.fragmentFunctionDescriptor = impl_->FunctionDesc(fs, desc.specialization);
 
         const GpuVertexLayout& L = desc.layout;
         if (L.attr_count > 0) {
@@ -913,7 +1286,7 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
             pd.vertexDescriptor = vd;
         }
 
-        for (uint32_t i = 0; i < desc.color_count && i < 4; ++i) {
+        for (uint32_t i = 0; i < desc.color_count && i < 8; ++i) {
             const GpuColorAttachmentDesc& c = desc.color[i];
             MTL4RenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
             ca.pixelFormat = ToMtlFormat(c.format);
@@ -931,107 +1304,14 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         // Metal 4 pipelines take depth/stencil formats from the render pass, so
         // desc.depth_stencil_format only participates in the cache key.
 
-        // Fast path: the one segment whose index names this pipeline (never a loop over every
-        // archive: Metal pays per archive asked). A miss falls through to the compiler.
         const uint64_t identity = PipelineIdentity(desc);
-        id<MTL4Archive> segment = nil;
-        NSArray<id<MTL4Archive>>* explicit_archives = nil;
-        std::shared_ptr<prep::CompileGuard> guard;
-        {
-            std::lock_guard<std::mutex> lock(impl_->mu);
-            guard = impl_->guard;
-            segment = impl_->SegmentFor(identity);
-            if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
-        }
-        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
-        // past the cap, or was refused): not compiled again, not even looked up.
-        const std::string guard_key = guard ? GuardKey(desc) : std::string();
-        if (guard && guard->Negative()) {
-            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
-                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
-                return nullptr;
-            }
-        }
-        id<MTLRenderPipelineState> pso = nil;
+        char stages[64];
+        std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
+                      static_cast<unsigned long long>(desc.vertex_shader),
+                      static_cast<unsigned long long>(desc.fragment_shader));
         bool from_archive = false;
-        if (segment) {
-            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
-        // archive): asked directly, as the caller chose them. The indexed store never loops.
-        for (id<MTL4Archive> archive in explicit_archives) {
-            if (pso) break;
-            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
-            from_archive = pso != nil;
-        }
-        NSError* err = nil;
-        std::string guard_error;
-        if (!pso && guard) {
-            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
-            // it, and the next start skips this key on this macOS build), and the wait stops at the
-            // cap. The synchronous call runs on its own thread so a hung compile only costs that
-            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
-            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
-            struct Box {
-                std::mutex mu;
-                id<MTLRenderPipelineState> pso = nil;
-            };
-            auto box = std::make_shared<Box>();
-            std::shared_ptr<std::atomic<int>> inflight = impl_->inflight;
-            char stages[64];
-            std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
-                          static_cast<unsigned long long>(desc.vertex_shader),
-                          static_cast<unsigned long long>(desc.fragment_shader));
-            const prep::CompileGuard::Outcome outcome = guard->Run(
-                guard_key, stages,
-                [&](prep::CompileGuard::Done done) {
-                    inflight->fetch_add(1);
-                    id<MTL4Compiler> compiler = impl_->compiler;
-                    MTL4CompilerTaskOptions* options = impl_->task_options;
-                    MTL4RenderPipelineDescriptor* desc_copy = pd;
-                    std::thread([compiler, options, desc_copy, box, inflight, done] {
-                        @autoreleasepool {
-                            NSError* error = nil;
-                            id<MTLRenderPipelineState> state = [compiler newRenderPipelineStateWithDescriptor:desc_copy
-                                                                                          compilerTaskOptions:options
-                                                                                                        error:&error];
-                            {
-                                std::lock_guard<std::mutex> lock(box->mu);
-                                box->pso = state;
-                            }
-                            inflight->fetch_sub(1);   // before done(): a flush may follow it
-                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
-                        }
-                    }).detach();
-                },
-                &guard_error);
-            if (outcome == prep::CompileGuard::Outcome::Ok) {
-                std::lock_guard<std::mutex> lock(box->mu);
-                pso = box->pso;
-            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
-                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
-                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
-                if (why) *why = "compile timed out";
-                return nullptr;
-            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
-                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
-                return nullptr;
-            }
-        } else if (!pso) {
-            pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
-                                                    compilerTaskOptions:impl_->task_options
-                                                                  error:&err];
-        }
-        if (!pso) {
-            const std::string metal_error = !guard_error.empty() ? guard_error
-                                            : err               ? std::string(err.localizedDescription.UTF8String)
-                                                                : std::string("unknown");
-            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
-            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
-            if (why) *why = "gpu pipeline build failed";
-            return nullptr;
-        }
+        id<MTLRenderPipelineState> pso = impl_->BuildRender(pd, identity, GuardKey(desc), stages, why, &from_archive);
+        if (!pso) return nullptr;
         std::lock_guard<std::mutex> lock(impl_->mu);
         auto& bucket = impl_->pipelines[key];
         for (auto& p : bucket) {
@@ -1046,6 +1326,151 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         p->desc = desc;
         p->pso = pso;
         p->primitive = ToMtlPrimitive(desc.topology);
+        GpuPipeline* out = p.get();
+        bucket.push_back(std::move(p));
+        ++impl_->pipeline_count;
+        return out;
+    }
+}
+
+uint64_t GpuCompiler::EmulationPipelineIdentity(const GpuEmulationPipelineDesc& desc) {
+    // Tagged like compute identities, so a mesh pipeline never collides with a classic one.
+    uint64_t h = HashBytesFnv1a("mackymsh", 8);
+    const auto* b = reinterpret_cast<const uint8_t*>(&desc);
+    for (size_t i = 0; i < sizeof(desc); ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h | 1u;
+}
+
+GpuPipeline* GpuCompiler::GetEmulationPipeline(const GpuEmulationPipelineDesc& desc, std::string* why) {
+    @autoreleasepool {
+        if (why) why->clear();
+        const uint64_t identity = EmulationPipelineIdentity(desc);
+        GpuShader *vs = nullptr, *fs = nullptr, *stage_in = nullptr, *hs = nullptr, *ds = nullptr, *gs = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            for (auto& p : impl_->emu_pipelines[identity])
+                if (p->emu == desc) return p.get();
+            auto find = [&](uint64_t hash, GpuShader** out, const char* what) {
+                if (!hash) return true;
+                auto it = impl_->shaders.find(hash);
+                if (it == impl_->shaders.end()) {
+                    std::fprintf(stderr, "[gpu] GetEmulationPipeline: %s %016llx not loaded\n", what,
+                                 static_cast<unsigned long long>(hash));
+                    return false;
+                }
+                *out = it->second.get();
+                return true;
+            };
+            if (!desc.base.vertex_shader || !desc.stage_in || (!desc.geometry && !desc.domain) ||
+                (desc.hull != 0) != (desc.domain != 0)) {
+                if (why) *why = "emulation pipeline: incomplete stage set";
+                return nullptr;
+            }
+            if (!find(desc.base.vertex_shader, &vs, "vertex shader") || !find(desc.stage_in, &stage_in, "stage-in") ||
+                !find(desc.base.fragment_shader, &fs, "fragment shader") || !find(desc.hull, &hs, "hull shader") ||
+                !find(desc.domain, &ds, "domain shader") || !find(desc.geometry, &gs, "geometry shader")) {
+                if (why) *why = "emulation pipeline: shader not loaded";
+                return nullptr;
+            }
+        }
+        auto fn = [](id<MTLLibrary> lib, NSString* name, MTLFunctionConstantValues* cv) -> MTL4FunctionDescriptor* {
+            MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
+            fd.library = lib;
+            fd.name = name;
+            if (!cv) return fd;
+            MTL4SpecializedFunctionDescriptor* sd = [MTL4SpecializedFunctionDescriptor new];
+            sd.functionDescriptor = fd;
+            sd.constantValues = cv;
+            return sd;
+        };
+        // Function constants as IRRuntimeNewGeometryEmulationPipeline /
+        // IRRuntimeNewGeometryTessellationEmulationPipeline set them.
+        const bool tess = desc.hull != 0;
+        BOOL tess_enabled = tess ? YES : NO, stream_out = NO;
+        int32_t vs_size = static_cast<int32_t>(desc.vs_output_size);
+        float max_tf = desc.max_tess_factor;
+        MTLFunctionConstantValues* object_cv = [MTLFunctionConstantValues new];
+        [object_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+
+        MTL4MeshRenderPipelineDescriptor* pd = [MTL4MeshRenderPipelineDescriptor new];
+        pd.objectFunctionDescriptor = fn(vs->library, vs->entry, object_cv);
+        MTL4StaticLinkingDescriptor* object_link = [MTL4StaticLinkingDescriptor new];
+        MTL4StaticLinkingDescriptor* mesh_link = [MTL4StaticLinkingDescriptor new];
+        MTL4FunctionDescriptor* stage_in_fn = fn(stage_in->library, @"irconverter_stage_in_shader", nil);
+        if (tess) {
+            MTLFunctionConstantValues* hull_cv = [MTLFunctionConstantValues new];
+            [hull_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+            [hull_cv setConstantValue:&max_tf type:MTLDataTypeFloat withName:@"max_tessellation_factor_fc"];
+            // The stage-in and hull functions are linked to the object stage, the tessellator and
+            // the domain function to the mesh stage.
+            object_link.functionDescriptors = @[ stage_in_fn, fn(hs->library, @"irconverter_hull_shader", hull_cv) ];
+            mesh_link.functionDescriptors = @[ fn(hs->library, @"irconverter_tessellator", hull_cv),
+                                               fn(ds->library, @"irconverter_dxil_domain_shader", nil) ];
+            pd.meshStaticLinkingDescriptor = mesh_link;
+            if (gs) {
+                MTLFunctionConstantValues* gs_cv = [MTLFunctionConstantValues new];
+                [gs_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+                [gs_cv setConstantValue:&stream_out type:MTLDataTypeBool withName:@"streamOutEnabled"];
+                [gs_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+                pd.meshFunctionDescriptor = fn(gs->library, gs->entry, gs_cv);
+            } else {
+                NSString* passthrough = desc.tess_output_primitive == 1   ? @"irconverter_domain_shader_point_passthrough"
+                                        : desc.tess_output_primitive == 2 ? @"irconverter_domain_shader_line_passthrough"
+                                                                          : @"irconverter_domain_shader_triangle_passthrough";
+                pd.meshFunctionDescriptor = fn(ds->library, passthrough, nil);
+            }
+        } else {
+            MTLFunctionConstantValues* gs_cv = [MTLFunctionConstantValues new];
+            [gs_cv setConstantValue:&tess_enabled type:MTLDataTypeBool withName:@"tessellationEnabled"];
+            [gs_cv setConstantValue:&vs_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+            pd.meshFunctionDescriptor = fn(gs->library, gs->entry, gs_cv);
+            object_link.functionDescriptors = @[ stage_in_fn ];
+        }
+        pd.objectStaticLinkingDescriptor = object_link;
+        if (fs) pd.fragmentFunctionDescriptor = fn(fs->library, fs->entry, nil);   // none: depth / stencil only
+        const GpuPipelineDesc& b = desc.base;
+        for (uint32_t i = 0; i < b.color_count && i < 8; ++i) {
+            const GpuColorAttachmentDesc& c = b.color[i];
+            MTL4RenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
+            ca.pixelFormat = ToMtlFormat(c.format);
+            ca.blendingState = c.blend_enable ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+            ca.sourceRGBBlendFactor = ToMtlBlend(c.src_rgb);
+            ca.destinationRGBBlendFactor = ToMtlBlend(c.dst_rgb);
+            ca.rgbBlendOperation = ToMtlBlendOp(c.op_rgb);
+            ca.sourceAlphaBlendFactor = ToMtlBlend(c.src_alpha);
+            ca.destinationAlphaBlendFactor = ToMtlBlend(c.dst_alpha);
+            ca.alphaBlendOperation = ToMtlBlendOp(c.op_alpha);
+            ca.writeMask = ToMtlWriteMask(c.write_mask);
+        }
+        pd.rasterSampleCount = b.sample_count ? b.sample_count : 1;
+
+        char stages[128];
+        std::snprintf(stages, sizeof(stages), "vs:%016llx hs:%016llx ds:%016llx gs:%016llx fs:%016llx",
+                      static_cast<unsigned long long>(desc.base.vertex_shader),
+                      static_cast<unsigned long long>(desc.hull), static_cast<unsigned long long>(desc.domain),
+                      static_cast<unsigned long long>(desc.geometry),
+                      static_cast<unsigned long long>(desc.base.fragment_shader));
+        bool from_archive = false;
+        id<MTLRenderPipelineState> pso =
+            impl_->BuildRender(pd, identity, "mpso:" + prep::Hex64(identity), stages, why, &from_archive);
+        if (!pso) return nullptr;
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& bucket = impl_->emu_pipelines[identity];
+        for (auto& p : bucket)
+            if (p->emu == desc) return p.get();   // another thread built it meanwhile
+        if (from_archive) {
+            ++impl_->archive_hits;
+        } else if (!impl_->store_dir.empty() && !impl_->segment_of.count(identity)) {
+            impl_->unsaved.push_back(identity);
+        }
+        auto p = std::make_unique<GpuPipeline>();
+        p->desc = desc.base;
+        p->pso = pso;
+        p->mesh = true;
+        p->emu = desc;
         GpuPipeline* out = p.get();
         bucket.push_back(std::move(p));
         ++impl_->pipeline_count;
@@ -1087,6 +1512,7 @@ GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint3
             cs = s->second.get();
         }
         MTL4ComputePipelineDescriptor* pd = [MTL4ComputePipelineDescriptor new];
+        pd.label = [NSString stringWithFormat:@"cs:%016llx", shader];
         pd.computeFunctionDescriptor = impl_->FunctionDesc(cs, 0);
         // The size is fixed by the shader ([numthreads]); telling Metal lets it check and optimize.
         pd.requiredThreadsPerThreadgroup = MTLSizeMake(t[0], t[1], t[2]);
@@ -1414,8 +1840,9 @@ struct GpuCommandList::Impl {
     id<MTL4ComputeCommandEncoder> blit;
     id<MTL4ArgumentTable> vtable;   // supportAttributeStrides: vertex streams + vertex-stage buffers
     id<MTL4ArgumentTable> ftable;
+    id<MTL4ArgumentTable> mtable;   // object + mesh stages (emulation pipelines); mirrors vtable bindings
     id<MTL4ArgumentTable> ctable;   // compute stage (the caller's bindings)
-    id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments)
+    id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments, FillBuffer, FillTexture)
     GpuPipeline* pipeline = nullptr;
     GpuComputePipeline* compute = nullptr;          // set by SetComputePipeline
     GpuComputePipeline* encoder_compute = nullptr;  // the one set on `blit`
@@ -1430,6 +1857,25 @@ struct GpuCommandList::Impl {
     std::vector<uint32_t> ended_queries;     // get their timeline at Submit
     id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
     double drawable_min_duration = 0.0;      // presentAfterMinimumDuration (SyncInterval >= 2)
+    std::string work;                        // MACKY_GPU_TRACE_SLOW: passes and dispatches of this list
+    bool has_work = false;                   // an encoder was opened since BeginCommandList
+    int pass_stamp = -1;                     // MACKY_GPU_PASS_TIMES: slot of the open render pass
+
+    void Note(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        char b[256];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        if (work.size() < 60000) work += b;
+    }
+
+    void StampDispatch() {
+        char name[48];
+        std::snprintf(name, sizeof(name), "dispatch cs:%016llx", static_cast<unsigned long long>(compute->shader));
+        const int i = PassClock::Get().Take(dev->device, name);
+        if (i >= 0) [blit writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:PassClock::Get().Heap() atIndex:NSUInteger(i)];
+    }
 
     void OpenBarrier(id<MTL4CommandEncoder> enc, MTLStages before) {
         // Conservative: wait for all prior queue work before this encoder's stages.
@@ -1452,6 +1898,7 @@ struct GpuCommandList::Impl {
         assert(!render && "transfer and compute commands are not allowed inside a render pass");
         if (blit) return;
         blit = [cb computeCommandEncoder];
+        has_work = true;
         OpenBarrier(blit, MTLStageBlit | MTLStageDispatch);
         encoder_work = 0;
         encoder_compute = nullptr;
@@ -1513,7 +1960,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
     @autoreleasepool {
         MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
         uint32_t w = 0, h = 0;
-        for (uint32_t i = 0; i < d.color_count && i < 4; ++i) {
+        for (uint32_t i = 0; i < d.color_count && i < 8; ++i) {
             const auto& c = d.color[i];
             if (!c.tex) continue;
             MTLRenderPassColorAttachmentDescriptor* ca = rp.colorAttachments[i];
@@ -1544,11 +1991,25 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
         rp.visibilityResultBuffer = L.dev->visibility;
         rp.visibilityResultType = MTLVisibilityResultTypeAccumulate;   // queries may span passes
         L.render = [L.cb renderCommandEncoderWithDescriptor:rp];
+        L.has_work = true;
         assert(L.render && "renderCommandEncoderWithDescriptor failed");
     }
-    L.OpenBarrier(L.render, MTLStageVertex | MTLStageFragment);
+    if (TraceSlowNs()) {
+        const GpuTexture* t = d.color_count && d.color[0].tex ? d.color[0].tex : d.depth_stencil;
+        L.Note("\n  pass %s %ux%u colors %u depth %d", t ? static_cast<const TextureImpl*>(t)->tex.label.UTF8String : "none",
+               t ? t->desc.width : 0, t ? t->desc.height : 0, d.color_count, d.depth_stencil != nullptr);
+    }
+    L.OpenBarrier(L.render, kRenderWork);
+    {
+        const GpuTexture* t = d.color_count && d.color[0].tex ? d.color[0].tex : d.depth_stencil;
+        NSString* label = t ? static_cast<const TextureImpl*>(t)->tex.label : nil;
+        L.pass_stamp = PassClock::Get().Take(L.dev->device, std::string("pass ") + (label ? label.UTF8String : "?") + " " +
+                                                                std::to_string(t ? t->desc.width : 0) + " colors " +
+                                                                std::to_string(d.color_count) + (d.depth_stencil ? " depth" : ""));
+    }
     [L.render setArgumentTable:L.vtable atStages:MTLRenderStageVertex];
     [L.render setArgumentTable:L.ftable atStages:MTLRenderStageFragment];
+    [L.render setArgumentTable:L.mtable atStages:MTLRenderStageObject | MTLRenderStageMesh];
     L.pipeline = nullptr;
     if (L.active_query >= 0) L.SetQueryMode();
 }
@@ -1606,6 +2067,7 @@ void GpuCommandList::SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_addre
     assert(slot < kVertexBufferBase);
     if (stages & kStageVertex)
         [impl_->vtable setAddress:gpu_address attributeStride:MTLAttributeStrideStatic atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setAddress:gpu_address atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setAddress:gpu_address atIndex:slot];
     if (stages & kStageCompute) [impl_->ctable setAddress:gpu_address atIndex:slot];
 }
@@ -1615,6 +2077,7 @@ void GpuCommandList::SetTexture(uint8_t stages, uint32_t slot, const GpuTexture*
     const MTLResourceID id = ToResourceID(use_srgb && tex->srgb_resource_id ? tex->srgb_resource_id
                                                                             : tex->resource_id);
     if (stages & kStageVertex) [impl_->vtable setTexture:id atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setTexture:id atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setTexture:id atIndex:slot];
 }
 
@@ -1622,11 +2085,13 @@ void GpuCommandList::SetSampler(uint8_t stages, uint32_t slot, const GpuSampler*
     assert(slot < kMaxSamplerSlots && s);
     const MTLResourceID id = ToResourceID(s->resource_id);
     if (stages & kStageVertex) [impl_->vtable setSamplerState:id atIndex:slot];
+    if (stages & (kStageVertex | kStageObject | kStageMesh)) [impl_->mtable setSamplerState:id atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setSamplerState:id atIndex:slot];
 }
 
 void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, uint32_t base_instance) {
-    assert(impl_->render && impl_->pipeline);
+    assert(impl_->render && impl_->pipeline && !impl_->pipeline->mesh);
+    if (TraceSlowNs()) impl_->Note("\n    draw %u x%u vs:%016llx fs:%016llx", count, instances, impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawPrimitives:impl_->pipeline->primitive
                       vertexStart:first
                       vertexCount:count
@@ -1637,6 +2102,7 @@ void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, ui
 void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
                                  uint32_t instances, uint32_t base_instance) {
     assert(impl_->render && impl_->pipeline);
+    if (TraceSlowNs()) impl_->Note("\n    indexed %u x%u vs:%016llx fs:%016llx", count, instances, impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
                               indexCount:count
                                indexType:index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -1649,11 +2115,13 @@ void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t 
 
 void GpuCommandList::DrawIndirect(uint64_t args) {
     assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    if (TraceSlowNs()) impl_->Note("\n    indirect vs:%016llx fs:%016llx", impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawPrimitives:impl_->pipeline->primitive indirectBuffer:args];
 }
 
 void GpuCommandList::DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args) {
     assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    if (TraceSlowNs()) impl_->Note("\n    indexed indirect vs:%016llx fs:%016llx", impl_->pipeline->desc.vertex_shader, impl_->pipeline->desc.fragment_shader);
     [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
                                indexType:index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                              indexBuffer:index_address
@@ -1672,8 +2140,10 @@ void GpuCommandList::Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t gro
     if (!L.compute || !groups_x || !groups_y || !groups_z) return;
     L.EnsureDispatch(L.compute);
     const uint32_t* t = L.compute->threads;
+    if (TraceSlowNs()) L.Note("\n  dispatch %ux%ux%u of %ux%ux%u cs:%016llx", groups_x, groups_y, groups_z, t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
            threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+    L.StampDispatch();
 }
 
 void GpuCommandList::DispatchIndirect(uint64_t args) {
@@ -1682,7 +2152,9 @@ void GpuCommandList::DispatchIndirect(uint64_t args) {
     if (!L.compute) return;
     L.EnsureDispatch(L.compute);
     const uint32_t* t = L.compute->threads;
+    if (TraceSlowNs()) L.Note("\n  dispatch indirect of %ux%ux%u cs:%016llx", t[0], t[1], t[2], L.compute->shader);
     [L.blit dispatchThreadgroupsWithIndirectBuffer:args threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+    L.StampDispatch();
 }
 
 namespace {
@@ -1748,8 +2220,354 @@ void GpuCommandList::CompactIndirectArguments(uint64_t dst, uint64_t src, uint32
     L.encoder_compute = nullptr;
 }
 
+namespace {
+
+// UAV clears (D3D12 ClearUnorderedAccessView*): one thread per texel / 32-bit word. Compiled at
+// runtime like kCompactIndirectMsl (no Metal Toolchain needed). The value comes as raw bits.
+const char* kFillMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct FillTex {
+    uint4 value;
+    uint x, y, w, h;
+    uint slice, slices, level, pad;
+};
+struct FillBuf {
+    device uint* dst;
+    uint words;
+    uint value;
+};
+kernel void macky_fill_buffer(constant FillBuf& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < p.words) p.dst[gid] = p.value;
+}
+struct FillElem {
+    device uchar* dst;
+    uint count;
+    uint bytes;
+    uint4 value;
+};
+kernel void macky_fill_elements(constant FillElem& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) return;
+    if (p.bytes == 1) { p.dst[gid] = uchar(p.value.x); return; }
+    if (p.bytes == 2) { ((device ushort*)p.dst)[gid] = ushort(p.value.x); return; }
+    const uint n = p.bytes / 4;
+    for (uint i = 0; i < n; ++i) ((device uint*)p.dst)[gid * n + i] = p.value[i];
+}
+#define FILL_GUARD if (g.x >= p.w || g.y >= p.h || g.z >= p.slices) return; const uint2 c = uint2(p.x + g.x, p.y + g.y);
+kernel void macky_fill_2d_f(texture2d<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), c, p.level);
+}
+kernel void macky_fill_2d_u(texture2d<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, c, p.level);
+}
+kernel void macky_fill_2da_f(texture2d_array<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                             uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), c, p.slice + g.z, p.level);
+}
+kernel void macky_fill_2da_u(texture2d_array<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                             uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, c, p.slice + g.z, p.level);
+}
+kernel void macky_fill_3d_f(texture3d<float, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(as_type<float4>(p.value), uint3(c, p.slice + g.z), p.level);
+}
+kernel void macky_fill_3d_u(texture3d<uint, access::write> t [[texture(0)]], constant FillTex& p [[buffer(0)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    FILL_GUARD t.write(p.value, uint3(c, p.slice + g.z), p.level);
+}
+)MSL";
+// Fixed keys: the source never changes. 0x6d61636b7966.. = "mackyf" + kernel index.
+constexpr uint64_t kFillHashBase = 0x6d61636b79660000ull;
+constexpr uint32_t kFillBufferThreads = 64;
+
+GpuComputePipeline* FillPipeline(GpuCompiler& c, uint32_t index, const char* entry, const uint32_t threads[3]) {
+    const uint64_t hash = kFillHashBase + index;
+    if (!c.CompileMsl(kFillMsl, entry, hash)) return nullptr;
+    return c.GetComputePipeline(hash, threads);
+}
+
+bool IsIntegerFormat(GpuFormat f) {
+    return f == GpuFormat::R8Uint || f == GpuFormat::R16Uint || f == GpuFormat::R32Uint || f == GpuFormat::RG32Uint ||
+           f == GpuFormat::RGBA32Uint;
+}
+
+// metal_irconverter_runtime.h (MSC 4.0.3) structures and helpers, rebuilt here so the gpu core does
+// not depend on the converter: IRRuntimeDrawInfo, IRRuntimePrimitiveTypeVertexCount / Overlap,
+// IRRuntimeCalculateDrawInfoForGSEmulation / ForGSTSEmulation and the threadgroup counts.
+struct EmuDrawInfo {
+    uint16_t index_type;           // 0 non-indexed, 1 uint16, 2 uint32 (MTLIndexType + 1)
+    uint8_t primitive_topology;    // IRRuntimePrimitiveType
+    uint8_t threads_per_patch;
+    uint16_t max_input_prims_per_mesh_tg;
+    uint16_t object_tg_vertex_stride;
+    uint16_t mesh_tg_primitive_stride;
+    uint16_t gs_instance_count;
+    uint16_t patches_per_object_tg;
+    uint16_t input_control_points_per_patch;
+    uint64_t index_buffer;
+};
+static_assert(sizeof(EmuDrawInfo) == 24, "IRRuntimeDrawInfo layout");
+
+uint32_t EmuPrimitiveVertexCount(uint8_t p) {
+    static const uint8_t k[8] = {1, 2, 2, 3, 3, 4, 6, 4};   // point, line, line strip, tri, tri strip, line adj, tri adj, line strip adj
+    return p < 8 ? k[p] : 0;
+}
+uint32_t EmuPrimitiveOverlap(uint8_t p) {
+    return p == 2 ? 1u : p == 4 ? 2u : p == 7 ? 3u : 0u;   // strips only
+}
+
+} // namespace
+
+void GpuCommandList::FillBuffer(uint64_t dst, size_t bytes, uint32_t pattern) {
+    Impl& L = *impl_;
+    assert(!(dst & 3) && !(bytes & 3));
+    if (!bytes) return;
+    size_t off = 0;
+    id<MTLBuffer> buf = L.dev->Resolve(dst, &off);
+    assert(buf && "FillBuffer: address is not a GPU allocation of this device");
+    if (!buf) return;
+    const uint8_t b0 = pattern & 0xFF;
+    const bool bytewise = pattern == b0 * 0x01010101u;
+    GpuComputePipeline* p = nullptr;
+    if (!bytewise) {
+        const uint32_t threads[3] = {kFillBufferThreads, 1, 1};
+        p = FillPipeline(*L.dev->compiler, 0, "macky_fill_buffer", threads);
+        assert(p && "FillBuffer: internal kernel failed to build");
+        if (!p) return;
+    }
+    L.OpenCompute();
+    // Earlier transfers and dispatches may touch the range (D3D12 orders a clear like a copy).
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    if (bytewise) {
+        [L.blit fillBuffer:buf range:NSMakeRange(off, bytes) value:b0];
+    } else {
+        struct Params {
+            uint64_t dst;
+            uint32_t words, value;
+        };
+        const Params prm{dst, static_cast<uint32_t>(bytes / 4), pattern};
+        GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+        std::memcpy(a.cpu, &prm, sizeof(prm));
+        [L.itable setAddress:a.gpu_address atIndex:0];
+        [L.blit setArgumentTable:L.itable];
+        [L.blit setComputePipelineState:p->pso];
+        [L.blit dispatchThreads:MTLSizeMake(prm.words, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kFillBufferThreads, 1, 1)];
+    }
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+}
+
+void GpuCommandList::FillBufferElements(uint64_t dst, uint32_t count, uint32_t element_bytes, const uint32_t pattern[4]) {
+    Impl& L = *impl_;
+    assert(element_bytes == 1 || element_bytes == 2 || element_bytes == 4 || element_bytes == 8 || element_bytes == 16);
+    assert(!(dst % std::min(element_bytes, 4u)));
+    if (!count) return;
+    // One repeated 32-bit word over a word-aligned range is FillBuffer's case (blit for a zero clear).
+    uint32_t word = pattern[0];
+    if (element_bytes == 1) word = (word & 0xFFu) * 0x01010101u;
+    if (element_bytes == 2) word = (word & 0xFFFFu) * 0x00010001u;
+    bool one_word = true;
+    for (uint32_t i = 1; i < element_bytes / 4; ++i) one_word = one_word && pattern[i] == word;
+    const uint64_t bytes = uint64_t(count) * element_bytes;
+    if (one_word && !((dst | bytes) & 3)) return FillBuffer(dst, static_cast<size_t>(bytes), word);
+    const uint32_t threads[3] = {kFillBufferThreads, 1, 1};
+    GpuComputePipeline* p = FillPipeline(*L.dev->compiler, 7, "macky_fill_elements", threads);
+    assert(p && "FillBufferElements: internal kernel failed to build");
+    if (!p) return;
+    struct Params {
+        uint64_t dst;
+        uint32_t count, bytes;
+        uint32_t value[4];
+    };
+    const Params prm{dst, count, element_bytes, {pattern[0], pattern[1], pattern[2], pattern[3]}};
+    GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+    std::memcpy(a.cpu, &prm, sizeof(prm));
+    L.OpenCompute();
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [L.itable setAddress:a.gpu_address atIndex:0];
+    [L.blit setArgumentTable:L.itable];
+    [L.blit setComputePipelineState:p->pso];
+    [L.blit dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(kFillBufferThreads, 1, 1)];
+    [L.blit barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+}
+
+bool GpuCommandList::FillTexture(GpuTexture* tex, uint32_t level, uint32_t slice, uint32_t slices, uint32_t x,
+                                 uint32_t y, uint32_t w, uint32_t h, const uint32_t value[4]) {
+    Impl& L = *impl_;
+    assert(tex && value);
+    if (!tex || !value) return false;
+    const GpuTextureDesc& d = tex->desc;
+    if (IsBlockCompressed(d.format) || d.format == GpuFormat::D32Float || d.format == GpuFormat::D32Float_S8 ||
+        d.format == GpuFormat::RGB9E5Float || d.sample_count > 1 || !(d.usage & kUsageStorage))
+        return false;
+    if (d.type == GpuTextureType::Cube) return false;   // D3D12 has no cube UAVs
+    if (!w || !h || !slices) return true;
+    const bool integer = IsIntegerFormat(d.format);
+    uint32_t index = 0;
+    const char* entry = nullptr;
+    switch (d.type) {
+        case GpuTextureType::Tex2D: index = integer ? 2 : 1; entry = integer ? "macky_fill_2d_u" : "macky_fill_2d_f"; break;
+        case GpuTextureType::Tex2DArray:
+            index = integer ? 4 : 3;
+            entry = integer ? "macky_fill_2da_u" : "macky_fill_2da_f";
+            break;
+        case GpuTextureType::Tex3D: index = integer ? 6 : 5; entry = integer ? "macky_fill_3d_u" : "macky_fill_3d_f"; break;
+        default: return false;
+    }
+    const uint32_t threads[3] = {8, 8, 1};
+    GpuComputePipeline* p = FillPipeline(*L.dev->compiler, index, entry, threads);
+    assert(p && "FillTexture: internal kernel failed to build");
+    if (!p) return false;
+    struct Params {
+        uint32_t value[4];
+        uint32_t x, y, w, h;
+        uint32_t slice, slices, level, pad;
+    };
+    Params prm{{value[0], value[1], value[2], value[3]}, x, y, w, h, slice, slices, level, 0};
+    GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
+    std::memcpy(a.cpu, &prm, sizeof(prm));
+    L.OpenCompute();
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [L.itable setAddress:a.gpu_address atIndex:0];
+    [L.itable setTexture:ToResourceID(tex->resource_id) atIndex:0];
+    [L.blit setArgumentTable:L.itable];
+    [L.blit setComputePipelineState:p->pso];
+    [L.blit dispatchThreads:MTLSizeMake(w, h, slices) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [L.blit barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
+    return true;
+}
+
+// Patches one object threadgroup may take. The object function of Metal Shader Converter asks for
+// ceil(strip vertices of its patches / mesh stride) mesh threadgroups and clamps that to 1024: past it, the last
+// patches of the group are not drawn. The converter's reflection (and its runtime) only count threads and payload:
+// 32 quad patches with factor 64 need 1,430 groups of 190. A quad patch with every factor F takes at most
+// 2F^2 + 8F + 32 strip vertices (8,491 with F = 64); triangles and isolines take fewer.
+static uint32_t TessPatchesPerObjectGroup(const GpuEmulationPipelineDesc& e, uint32_t mesh_stride) {
+    constexpr uint32_t kMaxMeshGroups = 1024;
+    uint32_t f = 1;
+    while (f < 64 && float(f) < e.max_tess_factor) f *= 2;   // pow2 partitioning rounds up; no declared maximum is 0
+    if (!(e.max_tess_factor > 0.0f)) f = 64;
+    f = std::min(64u, f + 1);                                // fractional_odd: the next odd factor
+    const uint32_t vertices = 2 * f * f + 8 * f + 32;
+    const uint32_t groups = kMaxMeshGroups / std::max(1u, e.gs_instance_count);
+    const uint32_t fit = groups * mesh_stride / vertices;
+    if (!fit) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr, "[gpu] tessellation: one patch with factor %g may need more than %u mesh threadgroups; "
+                                 "part of it may be missing\n", e.max_tess_factor, kMaxMeshGroups);
+    }
+    return std::min(e.hs_patches_per_object_tg, std::max(1u, fit));
+}
+
+void GpuCommandList::DrawEmulated(const GpuEmulatedDraw& d) {
+    Impl& L = *impl_;
+    assert(L.render && L.pipeline && L.pipeline->mesh);
+    const GpuEmulationPipelineDesc& e = L.pipeline->emu;
+    const bool tess = e.hull != 0;
+    EmuDrawInfo info{};
+    info.index_type = d.indexed ? (d.index32 ? 2 : 1) : 0;
+    info.primitive_topology = d.primitive;
+    info.index_buffer = d.indexed ? d.index_buffer : 0;
+    uint32_t object_tg_threads = 0, mesh_tg_threads = 0, stride = 0, non_provoking = 0;
+    if (tess) {
+        // IRRuntimeCalculateDrawInfoForGSTSEmulation: the mesh threadgroup overlaps tessellated
+        // primitives by 0 (points), 1 (lines) or 2 (triangles).
+        const uint32_t overlap = e.tess_output_primitive == 1 ? 0u : e.tess_output_primitive == 2 ? 1u : 2u;
+        info.mesh_tg_primitive_stride = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg - overlap);
+        const uint32_t patches = TessPatchesPerObjectGroup(e, info.mesh_tg_primitive_stride);
+        stride = patches * e.hs_input_control_points;
+        info.object_tg_vertex_stride = static_cast<uint16_t>(stride);
+        info.patches_per_object_tg = static_cast<uint16_t>(patches);
+        info.threads_per_patch = static_cast<uint8_t>(e.hs_object_threads_per_patch);
+        info.input_control_points_per_patch = static_cast<uint16_t>(e.hs_input_control_points);
+        info.gs_instance_count = static_cast<uint16_t>(e.gs_instance_count);
+        info.max_input_prims_per_mesh_tg = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        object_tg_threads = patches * e.hs_object_threads_per_patch;
+        mesh_tg_threads = e.max_input_prims_per_mesh_tg;
+    } else {
+        // IRRuntimeCalculateDrawInfoForGSEmulation: 16 KB of payload (32 for metadata) and 256
+        // object threads bound the primitives one object threadgroup takes.
+        const uint32_t pv = EmuPrimitiveVertexCount(d.primitive);
+        if (!pv || !e.vs_output_size) return;
+        const uint32_t max_vertices_by_payload = ((16384u - 32u) / e.vs_output_size) / pv * pv;
+        uint32_t prims = std::min(max_vertices_by_payload / pv, 1024u * e.max_input_prims_per_mesh_tg);
+        prims = std::min(prims, 256u / pv);
+        stride = prims * pv;
+        info.threads_per_patch = static_cast<uint8_t>(pv);
+        info.max_input_prims_per_mesh_tg = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        info.object_tg_vertex_stride = static_cast<uint16_t>(stride);
+        info.mesh_tg_primitive_stride = static_cast<uint16_t>(e.max_input_prims_per_mesh_tg);
+        info.gs_instance_count = static_cast<uint16_t>(d.instances);   // as the runtime passes it
+        info.patches_per_object_tg = static_cast<uint16_t>(prims);
+        info.input_control_points_per_patch = static_cast<uint16_t>(pv);
+        non_provoking = EmuPrimitiveOverlap(d.primitive);
+        object_tg_threads = stride + non_provoking;
+        mesh_tg_threads = e.max_input_prims_per_mesh_tg;
+    }
+    if (!stride || !object_tg_threads || !mesh_tg_threads || d.count <= non_provoking || !d.instances) return;
+    const uint32_t groups = (d.count - non_provoking + stride - 1) / stride;
+
+    // IRRuntimeDrawParams (IRRuntimeDrawArgument or IRRuntimeDrawIndexedArgument) then the info.
+    uint32_t dp[6] = {};
+    dp[0] = d.count;
+    dp[1] = d.instances;
+    dp[2] = d.start;
+    if (d.indexed) {
+        std::memcpy(&dp[3], &d.base_vertex, 4);
+        dp[4] = d.base_instance;
+    } else {
+        dp[3] = d.base_instance;
+    }
+    GpuAllocation a = L.ring->Allocate(sizeof(dp) + sizeof(info), 16);
+    std::memcpy(a.cpu, dp, sizeof(dp));
+    std::memcpy(static_cast<uint8_t*>(a.cpu) + sizeof(dp), &info, sizeof(info));
+    [L.mtable setAddress:a.gpu_address atIndex:4];                   // kIRArgumentBufferDrawArgumentsBindPoint
+    [L.mtable setAddress:a.gpu_address + sizeof(dp) atIndex:5];      // kIRArgumentBufferUniformsBindPoint
+    if (d.vertex_buffers) [L.mtable setAddress:d.vertex_buffers atIndex:6];   // kIRVertexBufferBindPoint
+    if (tess) {
+        id<MTLBuffer> tables = L.dev->TessTables();
+        if (!tables) return;
+        [L.mtable setAddress:tables.gpuAddress atIndex:kTessellatorTablesSlot];
+        [L.render setObjectThreadgroupMemoryLength:15360 atIndex:0];
+    }
+    [L.render drawMeshThreadgroups:MTLSizeMake(groups, d.instances, 1)
+       threadsPerObjectThreadgroup:MTLSizeMake(object_tg_threads, 1, 1)
+         threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg_threads, 1, 1)];
+}
+
 void GpuCommandList::EndRenderPass() {
     if (!impl_->render) return;
+    if (impl_->pass_stamp >= 0)
+        [impl_->render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                          afterStage:MTLRenderStageFragment
+                                            intoHeap:PassClock::Get().Heap()
+                                             atIndex:NSUInteger(impl_->pass_stamp)];
+    impl_->pass_stamp = -1;
     [impl_->render endEncoding];
     impl_->render = nil;
     impl_->pipeline = nullptr;
@@ -1829,6 +2647,13 @@ MTLBlitOption PlaneOption(const GpuTexture* t, bool stencil) {
     return stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
 }
 
+// Bytes of one texel of the plane a copy moves; 0 for block-compressed formats.
+uint32_t PlaneBytes(const GpuTexture* t, bool stencil) {
+    const GpuFormat f = t->desc.format;
+    if (f == GpuFormat::D32Float || f == GpuFormat::D32Float_S8) return stencil ? 1u : 4u;
+    return IsBlockCompressed(f) ? 0u : BytesPerPixel(f);
+}
+
 bool RegionFits(const GpuTexture* t, const GpuTextureRegion& r) {
     const GpuTextureDesc& d = t->desc;
     if (r.level >= std::max(1u, d.mip_levels) || !r.w || !r.h || !r.d) return false;
@@ -1904,10 +2729,51 @@ void GpuCommandList::CopyTextureToTexture(GpuTexture* src, const GpuTextureRegio
     dr.x = dst_x;
     dr.y = dst_y;
     dr.z = dst_z;
-    const bool fits = RegionFits(src, r) && RegionFits(dst, dr) && from.pixelFormat == to.pixelFormat;
-    assert(fits && "CopyTextureToTexture: region outside a subresource or formats differ");
+    const bool fits = RegionFits(src, r) && RegionFits(dst, dr);
+    assert(fits && "CopyTextureToTexture: region outside a subresource");
     if (!fits) return;
     const bool src3d = src->desc.type == GpuTextureType::Tex3D, dst3d = dst->desc.type == GpuTextureType::Tex3D;
+    if (from.pixelFormat != to.pixelFormat) {
+        // Metal copies texture to texture only within one pixel format. Formats of one size are the same bits
+        // (D3D12: the formats of a typeless family, such as D32_FLOAT -> R32_FLOAT): through a buffer.
+        const uint32_t texel = PlaneBytes(src, r.stencil);
+        dr.stencil = HasStencil(dst->desc.format) && texel == 1;
+        if (!texel || texel != PlaneBytes(dst, dr.stencil)) {
+            static bool logged = false;
+            if (!logged) std::fprintf(stderr, "[gpu] CopyTextureToTexture between formats %d and %d: not supported, skipped\n",
+                                      static_cast<int>(src->desc.format), static_cast<int>(dst->desc.format));
+            logged = true;
+            return;
+        }
+        const uint32_t depth = src3d || dst3d ? r.d : 1u;
+        const size_t pitch = AlignUp(static_cast<size_t>(r.w) * texel, 256), image = pitch * r.h;
+        id<MTLBuffer> scratch = impl_->dev->CopyScratch(image * depth);
+        if (!scratch) return;
+        impl_->EnsureBlit();
+        impl_->BlitBarrier();   // after earlier transfers of this encoder (they may use the same scratch)
+        [impl_->blit copyFromTexture:s->tex
+                         sourceSlice:(src3d ? 0 : r.slice)
+                         sourceLevel:r.level
+                        sourceOrigin:MTLOriginMake(r.x, r.y, src3d ? r.z : 0)
+                          sourceSize:MTLSizeMake(r.w, r.h, depth)
+                            toBuffer:scratch
+                   destinationOffset:0
+              destinationBytesPerRow:pitch
+            destinationBytesPerImage:image
+                             options:PlaneOption(src, r.stencil)];
+        impl_->BlitBarrier();
+        [impl_->blit copyFromBuffer:scratch
+                       sourceOffset:0
+                  sourceBytesPerRow:pitch
+                sourceBytesPerImage:(dst3d ? image : 0)
+                         sourceSize:MTLSizeMake(r.w, r.h, depth)
+                          toTexture:d->tex
+                   destinationSlice:(dst3d ? 0 : dst_slice)
+                   destinationLevel:dst_level
+                  destinationOrigin:MTLOriginMake(dst_x, dst_y, dst3d ? dst_z : 0)
+                            options:PlaneOption(dst, dr.stencil)];
+        return;
+    }
     impl_->EnsureBlit();
     [impl_->blit copyFromTexture:from
                      sourceSlice:(src3d ? 0 : r.slice)
@@ -1992,6 +2858,7 @@ void GpuDevice::Impl::ReleaseBuffer(BufferImpl* b) {
 
 void GpuDevice::Impl::ReleaseTexture(TextureImpl* t) {
     if (!t->placed) RemoveResident(t->tex);
+    if (t->replaced && !t->replaced_placed) RemoveResident(t->replaced);
     textures.erase(std::remove_if(textures.begin(), textures.end(),
                                   [t](const std::unique_ptr<TextureImpl>& p) { return p.get() == t; }),
                    textures.end());
@@ -2027,22 +2894,15 @@ void GpuDevice::Impl::ProcessCompleted() {
         if (d.heap) ReleaseHeap(d.heap);
     }
     ring_pool->Recycle();
-    if (residency_dirty) {
-        [residency commit];   // only removals of GPU-retired allocations or additions
-        residency_dirty = false;
-    }
+    CommitResidency();
 }
 
 void GpuDevice::Impl::BeginFrame() {
     if (frame_started) slot = (slot + 1) % kFramesInFlight;
     frame_started = true;
     const GpuTimeline fence = slot_fence[slot];
-    if (fence > Completed()) {
-        while (![event waitUntilSignaledValue:fence timeoutMS:5000]) {
-            std::fprintf(stderr, "[gpu] BeginFrame: still waiting for timeline %llu\n",
-                         static_cast<unsigned long long>(fence));
-        }
-    }
+    if (fence > committed) CommitHeld();
+    WaitFor(fence, "BeginFrame");
     ProcessCompleted();
     CollectIdleAllocator();
 }
@@ -2143,26 +3003,6 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
         I.event = [dev newSharedEvent];
         I.event.signaledValue = 0;
         I.event.label = @"macky.gpu.timeline";
-
-        // GPU feedback (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a
-        // handler a GPU fault on this path is invisible). The handler runs on a Metal thread.
-        I.commit_options = [MTL4CommitOptions new];
-        {
-            std::shared_ptr<Impl::FeedbackCounters> counters = I.fb;
-            [I.commit_options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                const double s = fb.GPUEndTime - fb.GPUStartTime;
-                const uint64_t ns = s > 0 ? static_cast<uint64_t>(s * 1e9) : 0;
-                counters->ns_last.store(ns, std::memory_order_relaxed);
-                counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
-                counters->completed.fetch_add(1, std::memory_order_relaxed);
-                if (fb.error) {
-                    const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (n <= 16 || (n & (n - 1)) == 0)
-                        std::fprintf(stderr, "[gpu] command buffer failed on the GPU (%llu so far): %s\n",
-                                     static_cast<unsigned long long>(n), fb.error.localizedDescription.UTF8String);
-                }
-            }];
-        }
 
         // Memory line at start (VIvid glue.rs L231-262): what Metal recommends vs what the Mac has.
         {
@@ -2310,8 +3150,8 @@ MTLTextureDescriptor* MakeTextureDescriptor(const GpuTextureDesc& d, MTLPixelFor
             std::fprintf(stderr, "[gpu] CreateTexture: srgb_view on a format without an sRGB variant\n");
             return nil;
         }
-        if (*srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
     }
+    if (d.format_views) td.usage |= MTLTextureUsagePixelFormatView;
     return td;
 }
 
@@ -2432,6 +3272,224 @@ GpuTexture* GpuDevice::CreatePlacedTexture(GpuHeap* heap, size_t offset, const G
         t->placed = true;
         I.textures.push_back(std::move(t));
         return I.textures.back().get();
+    }
+}
+
+namespace {
+
+MTLTextureType ToMtlTextureType(GpuTextureType t, uint8_t samples) {
+    switch (t) {
+        case GpuTextureType::Tex2D: return samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+        case GpuTextureType::Tex2DArray: return MTLTextureType2DArray;
+        case GpuTextureType::Cube: return MTLTextureTypeCube;
+        case GpuTextureType::Tex3D: return MTLTextureType3D;
+    }
+    return MTLTextureType2D;
+}
+
+uint32_t SliceCount(const GpuTextureDesc& d) {
+    switch (d.type) {
+        case GpuTextureType::Tex2DArray: return std::max(1u, d.depth);
+        case GpuTextureType::Cube: return 6;
+        default: return 1;
+    }
+}
+
+} // namespace
+
+void GpuDevice::SetLabel(GpuBuffer* b, const char* name) {
+    if (b && name) static_cast<BufferImpl*>(b)->buf.label = [NSString stringWithUTF8String:name];
+}
+
+void GpuDevice::SetLabel(GpuTexture* t, const char* name) {
+    if (t && name) static_cast<TextureImpl*>(t)->tex.label = [NSString stringWithUTF8String:name];
+}
+
+std::string GpuDevice::LabelOf(const GpuTexture* t) const {
+    NSString* s = t ? static_cast<const TextureImpl*>(t)->tex.label : nil;
+    return s ? s.UTF8String : "";
+}
+
+size_t GpuDevice::AddressableBytes(uint64_t va, void** cpu) const {
+    size_t offset = 0;
+    id<MTLBuffer> b = impl_->Resolve(va, &offset);
+    if (!b || offset >= b.length) return 0;
+    if (cpu && b.storageMode != MTLStorageModePrivate) *cpu = static_cast<uint8_t*>(b.contents) + offset;
+    return b.length - offset;
+}
+
+namespace {
+
+// What Metal asks to see a texture of one format as another. Same size class only (its rule for
+// MTLTextureUsagePixelFormatView); an sRGB toggle needs no flag. Depth formats are never reinterpreted.
+enum class Reinterpretation { Free, NeedsFlag, Impossible };
+Reinterpretation ReinterpretationOf(GpuFormat from, GpuFormat to) {
+    if (from == to) return Reinterpretation::Free;
+    auto depth = [](GpuFormat f) { return f == GpuFormat::D32Float || f == GpuFormat::D32Float_S8; };
+    if (depth(from) || depth(to)) return Reinterpretation::Impossible;
+    if (SrgbVariant(from) == ToMtlFormat(to) || SrgbVariant(to) == ToMtlFormat(from)) return Reinterpretation::Free;
+    const bool same_class = (BytesPerPixel(from) && BytesPerPixel(from) == BytesPerPixel(to)) ||
+                            (BlockBytes(from) && BlockBytes(from) == BlockBytes(to));
+    return same_class ? Reinterpretation::NeedsFlag : Reinterpretation::Impossible;
+}
+
+// `v` with its counts filled in.
+id<MTLTexture> MakeView(const TextureImpl* t, const GpuTextureViewDesc& v) {
+    const GpuTextureDesc& td = t->desc;
+    const MTLPixelFormat pf = ToMtlFormat(v.format);
+    const bool whole = v.type == td.type && v.base_level == 0 && v.level_count == std::max(1u, td.mip_levels) &&
+                       v.base_slice == 0 && v.slice_count == SliceCount(td);
+    if (whole && t->srgb && t->srgb.pixelFormat == pf) return t->srgb;   // made at creation (srgb_resource_id)
+    return [t->tex newTextureViewWithPixelFormat:pf
+                                     textureType:ToMtlTextureType(v.type, td.sample_count)
+                                          levels:NSMakeRange(v.base_level, v.level_count)
+                                          slices:NSMakeRange(v.base_slice, v.slice_count)];
+}
+
+} // namespace
+
+bool GpuDevice::AllowFormatViews(GpuTexture* texture, GpuFormat format, std::vector<std::pair<uint64_t, uint64_t>>* moved) {
+    auto* t = static_cast<TextureImpl*>(texture);
+    if (!t || !t->tex || t->is_view) return false;
+    Impl& I = *impl_;
+    const std::lock_guard<std::mutex> lock(I.views_mu);
+    if (t->desc.format_views || ReinterpretationOf(t->desc.format, format) != Reinterpretation::NeedsFlag) return false;
+    @autoreleasepool {
+        GpuTextureDesc d = t->desc;
+        d.format_views = true;
+        MTLPixelFormat srgb_format;
+        MTLTextureDescriptor* td = MakeTextureDescriptor(d, &srgb_format);
+        id<MTLTexture> next = td ? [I.device newTextureWithDescriptor:td] : nil;
+        if (!next) return false;
+        next.label = t->tex.label;
+        // A queue of its own: this runs on whatever thread creates the view, while others record and submit.
+        [I.event waitUntilSignaledValue:I.committed timeoutMS:2000];
+        id<MTLCommandBuffer> cb = [[I.device newCommandQueue] commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:t->tex toTexture:next];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const uint64_t old_id = t->resource_id, old_srgb = t->srgb_resource_id;
+        t->replaced = t->tex;
+        t->replaced_placed = t->placed;
+        t->tex = next;
+        t->placed = false;
+        t->srgb = nil;
+        if (!FinishTexture(t, d, srgb_format)) std::fprintf(stderr, "[gpu] AllowFormatViews: no sRGB view\n");
+        I.AddResident(t->tex);
+        auto note = [&](uint64_t from, uint64_t to) {
+            if (moved && from && from != to) moved->emplace_back(from, to);
+        };
+        note(old_id, t->resource_id);
+        if (old_srgb != old_id) note(old_srgb, t->srgb_resource_id);
+        for (auto& [v, view] : t->views) {
+            const uint64_t before = view->resource_id;
+            view->tex = MakeView(t, v);
+            view->resource_id = view->tex.gpuResourceID._impl;
+            note(before, view->resource_id);
+        }
+    }
+    return true;
+}
+
+GpuTexture* GpuDevice::GetTextureView(GpuTexture* texture, const GpuTextureViewDesc& in) {
+    auto* t = static_cast<TextureImpl*>(texture);
+    if (!t) return nullptr;
+    if (t->is_view) {
+        std::fprintf(stderr, "[gpu] GetTextureView: a view of a view is not supported\n");
+        return nullptr;
+    }
+    const GpuTextureDesc& td = t->desc;
+    GpuTextureViewDesc v = in;
+    if (v.format == GpuFormat::Invalid) v.format = td.format;
+    const uint32_t mips = std::max(1u, td.mip_levels), slices = SliceCount(td);
+    if (v.base_level >= mips || v.base_slice >= slices) return nullptr;
+    if (!v.level_count || v.level_count > mips - v.base_level) v.level_count = mips - v.base_level;
+    if (!v.slice_count || v.slice_count > slices - v.base_slice) v.slice_count = slices - v.base_slice;
+    if (v.format == td.format && v.type == td.type && v.base_level == 0 && v.level_count == mips &&
+        v.base_slice == 0 && v.slice_count == slices)
+        return t;
+    if (v.format != td.format) {
+        const Reinterpretation r = ReinterpretationOf(td.format, v.format);
+        if (r == Reinterpretation::Impossible || (r == Reinterpretation::NeedsFlag && !td.format_views)) {
+            std::fprintf(stderr, "[gpu] GetTextureView: format %u cannot be viewed as %u%s\n", unsigned(td.format),
+                         unsigned(v.format), td.format_views ? "" : " (texture without format_views)");
+            return nullptr;
+        }
+    }
+    const std::lock_guard<std::mutex> lock(impl_->views_mu);
+    for (auto& e : t->views)
+        if (e.first == v) return e.second.get();
+    @autoreleasepool {
+        const MTLPixelFormat pf = ToMtlFormat(v.format);
+        if (pf == MTLPixelFormatInvalid) return nullptr;
+        id<MTLTexture> view = MakeView(t, v);
+        if (!view) {
+            std::fprintf(stderr, "[gpu] GetTextureView: Metal refused a view (format %u -> %u, type %u -> %u)\n",
+                         unsigned(td.format), unsigned(v.format), unsigned(td.type), unsigned(v.type));
+            return nullptr;
+        }
+        auto vi = std::make_unique<TextureImpl>();
+        vi->tex = view;
+        vi->is_view = true;
+        vi->placed = true;   // never resident on its own
+        vi->resource_id = view.gpuResourceID._impl;
+        vi->srgb_resource_id = 0;
+        vi->desc = td;
+        vi->desc.format = v.format;
+        vi->desc.type = v.type;
+        vi->desc.width = std::max(1u, td.width >> v.base_level);
+        vi->desc.height = std::max(1u, td.height >> v.base_level);
+        vi->desc.depth = v.type == GpuTextureType::Tex3D ? std::max(1u, td.depth >> v.base_level)
+                         : v.type == GpuTextureType::Tex2DArray ? v.slice_count
+                                                                 : 1u;
+        vi->desc.mip_levels = v.level_count;
+        vi->desc.srgb_view = false;
+        t->views.emplace_back(v, std::move(vi));
+        return t->views.back().second.get();
+    }
+}
+
+uint64_t GpuDevice::GetTextureBufferView(GpuBuffer* buffer, uint64_t offset, GpuFormat format, uint32_t elements,
+                                         uint32_t* first_element) {
+    auto* b = static_cast<BufferImpl*>(buffer);
+    if (first_element) *first_element = 0;
+    const uint32_t bpe = BytesPerPixel(format);
+    if (!b || !b->buf || !bpe || !elements || offset > b->size || uint64_t(elements) * bpe > b->size - offset) return 0;
+    Impl& I = *impl_;
+    const MTLPixelFormat pf = ToMtlFormat(format);
+    if (pf == MTLPixelFormatInvalid) return 0;
+    // Byte offset inside the MTLBuffer (placed buffers are ranges of their heap's buffer).
+    const uint64_t abs = (b->gpu_address - b->buf.gpuAddress) + offset;
+    const uint64_t align = std::max<uint64_t>(16, [I.device minimumTextureBufferAlignmentForPixelFormat:pf]);
+    const uint64_t aligned = abs / align * align;
+    const uint64_t pad_bytes = abs - aligned;
+    if (pad_bytes % bpe || pad_bytes / bpe > 0xFF) return 0;   // the metadata keeps 8 bits of element offset
+    const uint32_t pad = static_cast<uint32_t>(pad_bytes / bpe);
+    const uint32_t width = elements + pad;
+    if (aligned + uint64_t(width) * bpe > b->buf.length) return 0;
+    if (first_element) *first_element = pad;
+    const std::lock_guard<std::mutex> lock(I.views_mu);
+    const TextureBufferKey key{aligned, width, format};
+    if (const auto it = b->tb_views.find(key); it != b->tb_views.end()) return it->second.gpuResourceID._impl;
+    @autoreleasepool {
+        // Interlocked* on an RWBuffer<uint> becomes an atomic on the texture buffer.
+        // The BGR orders and the shared exponent are read-only as texture buffers (Metal validation).
+        const bool read_only = pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGR10A2Unorm || pf == MTLPixelFormatRGB9E5Float;
+        MTLTextureUsage usage = MTLTextureUsageShaderRead;
+        if (!read_only) usage |= MTLTextureUsageShaderWrite;
+        if (pf == MTLPixelFormatR32Uint || pf == MTLPixelFormatR32Sint) usage |= MTLTextureUsageShaderAtomic;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            textureBufferDescriptorWithPixelFormat:pf
+                                             width:width
+                                   resourceOptions:b->buf.resourceOptions
+                                             usage:usage];
+        id<MTLTexture> tex = [b->buf newTextureWithDescriptor:td offset:aligned bytesPerRow:AlignUp(uint64_t(width) * bpe, align)];
+        if (!tex) return 0;
+        b->tb_views.emplace(key, tex);
+        return tex.gpuResourceID._impl;
     }
 }
 
@@ -2565,14 +3623,16 @@ GpuCommandList* GpuDevice::BeginCommandList() {
         ad.supportAttributeStrides = NO;
         ad.label = @"macky.gpu.ftable";
         li->ftable = [I.device newArgumentTableWithDescriptor:ad error:&err];
+        ad.label = @"macky.gpu.mtable";
+        li->mtable = [I.device newArgumentTableWithDescriptor:ad error:&err];
         ad.label = @"macky.gpu.ctable";
         li->ctable = [I.device newArgumentTableWithDescriptor:ad error:&err];
         ad.maxBufferBindCount = 1;
-        ad.maxTextureBindCount = 0;
+        ad.maxTextureBindCount = 1;   // FillTexture
         ad.maxSamplerStateBindCount = 0;
         ad.label = @"macky.gpu.itable";
         li->itable = [I.device newArgumentTableWithDescriptor:ad error:&err];
-        if (!li->vtable || !li->ftable || !li->ctable || !li->itable) {
+        if (!li->vtable || !li->ftable || !li->mtable || !li->ctable || !li->itable) {
             std::fprintf(stderr, "[gpu] newArgumentTable failed: %s\n",
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;
@@ -2593,6 +3653,9 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     L.cb = [I.device newCommandBuffer];
     L.cb.label = [NSString stringWithFormat:@"macky.gpu.cb.%llu", static_cast<unsigned long long>(I.submitted + 1)];
     [L.cb beginCommandBufferWithAllocator:L.allocator->alloc];
+    if (const int i = PassClock::Get().Take(I.device, "(start of a list)"); i >= 0)
+        [L.cb writeTimestampIntoHeap:PassClock::Get().Heap() atIndex:NSUInteger(i)];
+    L.has_work = false;
     L.pending_after = 0;
     L.pending_before = 0;
     L.pipeline = nullptr;
@@ -2600,7 +3663,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     return list;
 }
 
-GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
+GpuTimeline GpuDevice::Submit(GpuCommandList* list, bool hold) {
     Impl& I = *impl_;
     assert(list);
     GpuCommandList::Impl& L = *list->impl_;
@@ -2610,18 +3673,27 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     L.EndBlit();
     [L.cb endCommandBuffer];
-    if (I.residency_dirty) {
-        [I.residency commit];
-        I.residency_dirty = false;
-    }
     assert(L.active_query < 0 && "occlusion query still active at Submit");
     if (L.active_query >= 0) {
         L.ended_queries.push_back(static_cast<uint32_t>(L.active_query));
         L.active_query = -1;
     }
-    id<MTL4CommandBuffer> bufs[1] = {L.cb};
-    if (L.drawable) [I.queue waitForDrawable:L.drawable];
-    [I.queue commit:bufs count:1 options:I.commit_options];
+    if (L.drawable) {
+        I.CommitHeld(); // only this list waits for the screen
+        [I.queue waitForDrawable:L.drawable];
+    }
+    const GpuTimeline t = ++I.submitted;
+    if (I.lose_for_test) {
+        I.fb->errors.fetch_add(1, std::memory_order_relaxed);
+        I.fb->last_failed.store(t, std::memory_order_relaxed);
+    } else {
+        // A list that opened no encoder is not sent: the GPU spends about 15 us on each one, and AoM closes some 60 a frame (0.73 ms for 48 lists
+        // in a micro-test; in the match, median 17.89 -> 17.69 ms with about 1 ms of noise: not proven there).
+        if (L.has_work || L.drawable) I.held.push_back(L.cb);
+        if (I.held_work.size() < 60000) I.held_work += L.work;
+        if (!hold || L.drawable || t - I.committed >= Impl::kMostHeld) I.CommitHeld();
+    }
+    L.work.clear();
     if (L.drawable) {
         [I.queue signalDrawable:L.drawable];
         if (L.drawable_min_duration > 0.0) [L.drawable presentAfterMinimumDuration:L.drawable_min_duration];
@@ -2629,8 +3701,6 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
         L.drawable = nil;
         L.drawable_min_duration = 0.0;
     }
-    const GpuTimeline t = ++I.submitted;
-    [I.queue signalEvent:I.event value:t];
     for (uint32_t q : L.ended_queries) I.query_done[q] = t;
     L.ended_queries.clear();
     I.slot_fence[I.slot] = t;
@@ -2650,17 +3720,24 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
 }
 
 GpuTimeline GpuDevice::CompletedValue() const { return impl_->Completed(); }
+bool GpuDevice::Lost() const { return impl_->Completed(), impl_->lost.load(std::memory_order_relaxed); }
+void GpuDevice::SimulateLossForTest() { impl_->lose_for_test = true; }
 GpuTimeline GpuDevice::SubmittedValue() const { return impl_->submitted; }
+void GpuDevice::Flush(bool only_if_idle) {
+    if (!only_if_idle || impl_->Completed() >= impl_->committed) impl_->CommitHeld();
+}
 
 void GpuDevice::Wait(GpuTimeline t) {
     Impl& I = *impl_;
     assert(t <= I.submitted && "Wait on a timeline value that was never submitted");
     if (t > I.submitted) t = I.submitted;
-    while (![I.event waitUntilSignaledValue:t timeoutMS:5000]) {
-        std::fprintf(stderr, "[gpu] Wait: still waiting for timeline %llu (completed %llu)\n",
-                     static_cast<unsigned long long>(t), static_cast<unsigned long long>(I.Completed()));
-    }
+    if (t > I.committed) I.CommitHeld();
+    I.WaitFor(t, "Wait");
     I.ProcessCompleted();
+}
+
+bool GpuDevice::WaitReached(GpuTimeline t, uint32_t ms) const {
+    return impl_->Completed() >= t || [impl_->event waitUntilSignaledValue:t timeoutMS:ms];
 }
 
 std::string GpuDevice::Name() const { return impl_->device.name.UTF8String; }
@@ -2853,6 +3930,7 @@ bool GpuPresenter::Present(GpuCommandList* list, const GpuTexture* src, GpuScale
         rp.renderTargetWidth = target.width;
         rp.renderTargetHeight = target.height;
         id<MTL4RenderCommandEncoder> enc = [L.cb renderCommandEncoderWithDescriptor:rp];
+        L.has_work = true;
         if (!enc) return false;
         L.OpenBarrier(enc, MTLStageVertex | MTLStageFragment);
 

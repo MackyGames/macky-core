@@ -1,6 +1,8 @@
 #include "state.hpp"
 
+#include "macky/d3d12/d3d12_pso_key.hpp"
 #include "macky/pipeline_key.hpp"
+#include "macky/seed_update.hpp"
 
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
@@ -13,7 +15,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
-#include <regex>
+#include <string_view>
 #include <sstream>
 
 namespace macky::shared_cache::detail {
@@ -111,9 +113,19 @@ bool Gunzip(const std::string& in, size_t limit, std::string* out) {
     return r == Z_STREAM_END;
 }
 
+// By hand, not std::regex: this also runs from the atexit hook, and a function-local static made after
+// the hook was registered (a seed applied at start) is already destroyed by then.
 bool IsEdgeLine(const std::string& line) {
-    static const std::regex re("^(br|call|icall|ijmp|ret) [0-9a-f]{1,8} [0-9a-f]{1,8}$");
-    return std::regex_match(line, re);
+    const size_t a = line.find(' ');
+    if (a == std::string::npos) return false;
+    const size_t b = line.find(' ', a + 1);
+    if (b == std::string::npos) return false;
+    const std::string_view l(line), kind = l.substr(0, a);
+    if (kind != "br" && kind != "call" && kind != "icall" && kind != "ijmp" && kind != "ret") return false;
+    const auto hex = [](std::string_view h) {
+        return !h.empty() && h.size() <= 8 && h.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    };
+    return hex(l.substr(a + 1, b - a - 1)) && hex(l.substr(b + 1));
 }
 
 fs::path CacheDir(const std::string& state_dir) { return fs::path(state_dir) / "cache_compartida"; }
@@ -165,16 +177,39 @@ void SaveBaseline(const std::string& state_dir, const std::string& sha256, const
     WriteAtomic(CacheDir(state_dir) / "cov_enviado.sha", sha256);
 }
 
-std::vector<std::string> NormalizedPsoLines(const std::string& text) {
+const std::array<PsoFormat, 2>& PsoFormats() {
+    static const std::array<PsoFormat, 2> formats = {{
+        {"pso_user.tsv", seed::kPsoFile, "# macky pipeline list v1: one pipeline per line, append-only (never trimmed)\n",
+         "# macky pipeline list v1: seed\n",
+         [](const std::string& line, std::string* out) {
+             PipelineKey k;
+             if (!ParsePipelineKey(line, &k)) return false;
+             NormalizePipelineKey(&k);
+             *out = FormatPipelineKey(k);
+             return true;
+         }},
+        {"pso_user_d3d12.tsv", seed::kPsoD3D12File,
+         "# macky D3D12 pipeline list v1: DXIL content hashes + normalized state, append-only (no shader bytes)\n",
+         "# macky D3D12 pipeline list v1: DXIL content hashes + normalized state, append-only (no shader bytes)\n",
+         [](const std::string& line, std::string* out) {
+             // As the game wrote it or not at all: NormalizePsoState on a line whose targets blend differently would make another pipeline.
+             d3d12::D3D12PsoKey k;
+             if (!d3d12::ParseShareablePsoLine(line, &k)) return false;
+             *out = line;
+             return true;
+         }},
+    }};
+    return formats;
+}
+
+std::vector<std::string> NormalizedPsoLines(const PsoFormat& format, const std::string& text) {
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
     std::istringstream is(text);
     for (std::string l; std::getline(is, l);) {
         if (l.empty() || l[0] == '#') continue;
-        PipelineKey k;
-        if (!ParsePipelineKey(l, &k)) continue;
-        NormalizePipelineKey(&k);
-        std::string n = FormatPipelineKey(k);
+        std::string n;
+        if (!format.normalize(l, &n)) continue;
         if (seen.insert(n).second) out.push_back(std::move(n));
     }
     return out;

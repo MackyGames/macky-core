@@ -41,6 +41,12 @@ const std::vector<LanguageInfo>& Catalog() {
         {"zh-Hant", "繁體中文"},
         {"th", "ไทย"},
         {"he", "עברית"},
+        {"el", "Ελληνικά"},
+        {"hi", "हिन्दी"},
+        {"ms", "Bahasa Melayu"},
+        {"tr", "Türkçe"},
+        {"vi", "Tiếng Việt"},
+        {"es-MX", "Español (México)"},
     };
     return kCatalog;
 }
@@ -131,6 +137,8 @@ std::string MatchSupported(const std::string& tag, const std::vector<std::string
         static const char* kGb[] = {"GB", "IE", "AU", "NZ", "ZA", "IN", "SG"};
         if (!t.region.empty() && Contains(supported, kGb, 7, t.region)) add("en-GB");
     }
+    // Spanish of the Americas, when the game has it apart from Spain's.
+    if (t.lang == "es" && !t.region.empty() && t.region != "ES") add("es-MX");
     add(t.lang);
     for (const std::string& c : candidates) {
         const std::string hit = find(c);
@@ -318,6 +326,9 @@ std::map<std::string, std::string> LoadLanguageFiles(const std::vector<std::stri
 bool LoadTables(const std::vector<std::string>& table_dirs, const std::string& language, const std::string& fallback) {
     bool found = false, found_fb = false;
     auto primary = LoadLanguageFiles(table_dirs, language, &found);
+    // "es-MX" is read over "es": a variant only has to bring what it says differently.
+    if (const size_t dash = language.find('-'); dash != std::string::npos)
+        for (auto& kv : LoadLanguageFiles(table_dirs, language.substr(0, dash), &found)) primary.insert(kv);
     auto fb = language == fallback ? primary : LoadLanguageFiles(table_dirs, fallback, &found_fb);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_current = language;
@@ -415,7 +426,7 @@ std::vector<std::string> MissingUsedKeys(const std::string& src_dir, const std::
     for (const auto& e : fs::recursive_directory_iterator(src_dir)) {
         if (!e.is_regular_file()) continue;
         const std::string ext = e.path().extension().string();
-        if (ext != ".cpp" && ext != ".mm" && ext != ".h" && ext != ".hpp") continue;
+        if (ext != ".cpp" && ext != ".mm" && ext != ".h" && ext != ".hpp" && ext != ".swift") continue;
         const std::string text = ReadWhole(e.path());
         for (std::sregex_iterator it(text.begin(), text.end(), re), end; it != end; ++it) {
             ++seen;

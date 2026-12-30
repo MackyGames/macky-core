@@ -26,14 +26,6 @@ std::string Minutes(double eta_s) {
     return eta_s < 60.0 ? L("macky.prepare.eta_short") : L("macky.prepare.eta", {static_cast<int>(std::ceil(eta_s / 60.0))});
 }
 
-std::string StageText(const Progress& p) {
-    switch (p.stage) {
-        case Stage::Compiling: return L("macky.prepare.stage_native", {p.done, p.total});
-        case Stage::Linking: return L("macky.prepare.stage_linking");
-        default: return L("macky.prepare.stage_analyzing");
-    }
-}
-
 } // namespace
 
 std::string BundleContentsDir() {
@@ -45,16 +37,29 @@ std::string BundleContentsDir() {
     return exe.parent_path().parent_path().string(); // <app>/Contents/MacOS/<exe> -> <app>/Contents
 }
 
-ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
-    ScreenOutcome out;
+namespace {
+
+// The plan is the game's; without one the screen shows the build's own fraction.
+void Report(progress::Plan* plan, const std::string& stage, const Progress& p, boot_screen::State& ui) {
+    if (!plan) {
+        ui.progress = p.fraction;
+        return;
+    }
+    plan->Begin(stage);
+    if (p.stage == Stage::Compiling && p.total) plan->Count(p.done, p.total);
+    boot_screen::ApplySnapshot(plan->Take(), ui);
+}
+
+} // namespace
+
+bool PrepareOptions(const ScreenParams& params, Options& o, std::string& summary) {
     const char* off = std::getenv("MACKY_PREPARE");
     if (off && std::string(off) == "0") {
-        out.summary = "prepare: off (MACKY_PREPARE=0)";
-        return out;
+        summary = "prepare: off (MACKY_PREPARE=0)";
+        return false;
     }
 
     const std::string contents = BundleContentsDir();
-    Options o;
     o.game_id = params.game_id;
     o.state_dir = params.state_dir;
     o.exe_path = params.exe_path;
@@ -65,15 +70,17 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
     o.module_path = params.module_path.empty() ? params.state_dir + "/" + params.game_id + "_native.dylib" : params.module_path;
     if (params.image_snapshot.empty()) {
         o.recomp_args = params.recomp_args;
+        o.whole_program = params.whole_program;
     } else {
         // The code exists only as the DRM decrypts it in memory. Without that snapshot (first launch, before the
         // license was validated) there is nothing to lift yet.
         std::error_code snap_ec;
         if (!fs::exists(params.image_snapshot, snap_ec)) {
-            out.summary = "prepare: no decrypted code yet (saved at the first validated launch)";
-            return out;
+            summary = "prepare: no decrypted code yet (saved at the first validated launch)";
+            return false;
         }
-        o.recomp_args = {"--image-snapshot", params.image_snapshot};
+        o.recomp_args = {"--image-snapshot", params.image_snapshot, "--static"};
+        o.whole_program = true;
         const std::string exe = params.exe_path, snap_path = params.image_snapshot;
         o.image_hash = [exe, snap_path]() -> uint32_t {
             PeImage pe;
@@ -82,6 +89,19 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
             return X86StaticLifter::ImageCodeHash(pe);
         };
     }
+    return true;
+}
+
+bool PrepareWillWait(const ScreenParams& params) {
+    Options o;
+    std::string why;
+    return PrepareOptions(params, o, why) && Preparer(o).Evaluate().must_wait;
+}
+
+ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
+    ScreenOutcome out;
+    Options o;
+    if (!PrepareOptions(params, o, out.summary)) return out;
 
     auto prep_owner = std::make_unique<Preparer>(o);
     Preparer& prep = *prep_owner;
@@ -143,24 +163,33 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
     Progress p;
     do {
         p = prep.Poll();
-        ui.status = L("macky.prepare.title") + "  " + StageText(p);
-        ui.detail = (p.eta_s >= 0.0 ? Minutes(p.eta_s) : L("macky.prepare.first_time")) + " · " + L("macky.prepare.play_now");
-        ui.progress = p.fraction;
+        ui.status = L("macky.loading.native");
+        const std::string count = p.stage == Stage::Compiling && p.total ? L("macky.loading.native_n", {p.done, p.total}) : std::string();
+        if (params.brief) {
+            ui.count = count;
+        } else {
+            ui.detail = count.empty() ? L("macky.loading.first_time") : count;
+            if (p.eta_s >= 0.0) ui.detail += " · " + Minutes(p.eta_s);
+            ui.hint = L("macky.prepare.play_now");
+        }
+        Report(params.plan, params.plan_stage, p, ui);
         ui.pulse = 0.5f + 0.5f * std::sin(SDL_GetTicks() / 250.0f);
         if (params.draw) params.draw(ui);
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) {
                 prep.Cancel();
+                if (params.plan) params.plan->Cancel();
                 out.quit = true;
                 return out;
             }
-            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_SPACE) play_now = true;
+            if (!params.brief && e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_SPACE) play_now = true;
         }
         if (!p.finished) SDL_Delay(50);
     } while (!p.finished && !play_now);
 
     if (play_now && !p.finished) {
+        if (params.plan) params.plan->Skip(params.plan_stage); // not measured: it did not end here
         prep_owner.release(); // the helper keeps running (low priority); its module is promoted at the next start
         out.summary += " | play now: interpreter, the module is active from the next launch";
         return out;
@@ -168,14 +197,24 @@ ScreenOutcome RunPrepareScreen(const ScreenParams& params) {
     if (prep.Finish()) {
         out.native_module = prep.ModuleToLoad();
         out.summary += " | native module ready";
+        if (params.plan) params.plan->End();
     } else {
         const Progress end = prep.Poll();
+        if (params.plan) {
+            params.plan->Fail(); // the game goes on without it
+            boot_screen::ApplySnapshot(params.plan->Take(), ui);
+        }
         out.summary += " | failed: " + end.error;
         std::cerr << params.log_tag << " prepare: " << end.error << "\n";
-        ui.status = L("macky.prepare.failed", {end.error.substr(0, 80)});
-        ui.detail = "";
-        if (params.draw) params.draw(ui);
-        SDL_Delay(2500);
+        ui.status = L("macky.loading.native"); // the error itself is in the log
+        ui.detail = L("macky.loading.native_failed");
+        ui.hint.clear();
+        ui.count.clear();
+        for (int i = 0; i < 100; ++i) { // 5 s: time to read it
+            if (params.draw) params.draw(ui);
+            SDL_PumpEvents();
+            SDL_Delay(50);
+        }
     }
     return out;
 }

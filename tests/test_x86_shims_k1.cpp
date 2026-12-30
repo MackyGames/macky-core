@@ -494,6 +494,35 @@ void TestFileTimeSystemTime() {
     std::cout << "[test_x86_shims_k1] FileTimeToSystemTime / SystemTimeToFileTime (range, leap years, errors) OK.\n";
 }
 
+void SetZone(const char* tz);
+
+void TestTzSpecificLocalTime() {
+    constexpr uint32_t kIn = kData + 0x100, kOut = kData + 0x200;
+    Program p;
+    auto m = p.At(kText);
+    for (uint32_t i = 0; i < 2; ++i) {
+        m.Call("SystemTimeToTzSpecificLocalTime", {I(0), I(kIn + i * 16), I(kOut + i * 32)}).Store(kData + i * 8);
+        m.Call("TzSpecificLocalTimeToSystemTime", {I(0), I(kOut + i * 32), I(kOut + i * 32 + 16)}).Store(kData + i * 8 + 4);
+    }
+    m.Call("SystemTimeToTzSpecificLocalTime", {I(kIn), I(kIn), I(kOut)}).Store(kData + 0x20).StoreLastError(kData + 0x24);
+    m.Xor().Ret();
+    const uint16_t in[2][8] = {{2020, 6, 1, 1, 2, 30, 5, 7}, {2020, 1, 3, 1, 2, 30, 5, 7}}; // UTC
+    SetZone("America/New_York");
+    auto run = Execute(p, [&](macky::X86HybridExecutor& e) { e.WriteGuestBytes(kIn, in, sizeof(in)); });
+    assert(run->res.halted_cleanly);
+    auto st = [&](uint32_t va, int i) { uint16_t v = 0; run->exec.ReadGuestBytes(va + i * 2u, &v, 2); return static_cast<int>(v); };
+    // The offset of the date converted, whatever today is: EDT in June, EST in January.
+    assert(run->U32(kData) == 1u && st(kOut, 1) == 5 && st(kOut, 3) == 31 && st(kOut, 4) == 22 && st(kOut, 5) == 30 && st(kOut, 7) == 7);
+    assert(run->U32(kData + 8) == 1u && st(kOut + 32, 0) == 2019 && st(kOut + 32, 3) == 31 && st(kOut + 32, 4) == 21);
+    for (uint32_t i = 0; i < 2; ++i) {
+        assert(run->U32(kData + i * 8 + 4) == 1u);
+        for (int k = 0; k < 8; ++k) assert(st(kOut + i * 32 + 16, k) == in[i][k]);
+    }
+    assert(run->U32(kData + 0x20) == 0u && run->U32(kData + 0x24) == 87u); // an explicit zone is not supported
+    SetZone("UTC");
+    std::cout << "[test_x86_shims_k1] SystemTimeToTzSpecificLocalTime and back OK.\n";
+}
+
 struct TzCase { const char* tz; };
 
 void SetZone(const char* tz) {
@@ -591,6 +620,7 @@ int main() {
     TestFileTypeFlushAndTimes();
     TestFindFirstFileDates();
     TestFileTimeSystemTime();
+    TestTzSpecificLocalTime();
     TestLocalFileTimeAndZone();
     TestProcessTimes();
     std::cout << "[test_x86_shims_k1] all OK.\n";

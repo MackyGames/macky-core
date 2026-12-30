@@ -427,6 +427,17 @@ void RegisterKernelMiscShims(X86HybridExecutor& exec) {
         return true;
     });
 
+    // WININET InternetOpenA(agent, access, proxy, bypass, flags): no internet session for x86 guests. NULL is the
+    // answer callers handle first; The Sims 2 Legacy only opens one to post EA telemetry
+    // (freeform-river.data.ea.com/genericEvents), so nothing is sent and the game goes on.
+    exec.RegisterImportHandler("InternetOpenA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[5]{};
+        if (!PopN(cpu, e, a, 5)) return false;
+        SetLastError(12029u); // ERROR_INTERNET_CANNOT_CONNECT
+        Ret(cpu, 0);
+        return true;
+    });
+
     // RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): the MSVC __except/C++ EH
     // runtime unwinds its own frames afterwards; here the SEH chain (fs:[0]) is cut back to
     // TargetFrame. Intermediate handlers are not called with EXCEPTION_UNWINDING.

@@ -359,7 +359,7 @@ bool ParseRootSignature(const uint8_t* data, size_t size, RootSignatureDesc& out
 }
 
 bool RootArgumentLayout::operator==(const RootArgumentLayout& o) const {
-    if (size != o.size || params.size() != o.params.size()) return false;
+    if (size != o.size || static_samplers != o.static_samplers || params.size() != o.params.size()) return false;
     for (size_t i = 0; i < params.size(); ++i)
         if (params[i].type != o.params[i].type || params[i].offset != o.params[i].offset ||
             params[i].size != o.params[i].size)
@@ -382,6 +382,10 @@ RootArgumentLayout ComputeRootArgumentLayout(const RootSignatureDesc& desc) {
         }
         at = x.offset + x.size;
         l.params.push_back(x);
+    }
+    if (!desc.samplers.empty()) {
+        l.static_samplers = (at + 7u) & ~7u;
+        at = l.static_samplers + 8;
     }
     l.size = (at + 7u) & ~7u;
     return l;

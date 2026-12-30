@@ -1,5 +1,7 @@
 #pragma once
 
+#include "macky/d3d12/dxil_translator.hpp"
+
 // D3D12 pipeline list and the local DXIL source store (the D3D9 design of macky/pipeline_key.hpp,
 // with D3D12 keys; NX2Apple "Prewarm lists" / "The prepare step").
 //
@@ -23,9 +25,12 @@
 //   compute; per macOS build) and the crashes / timeouts of either, per macOS build. Metadata
 //   only (keys, reasons, OS build).
 
+#include "macky/d3d12/d3d12_pso_key.hpp"
 #include "macky/d3d12/d3d12_root_signature.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -44,70 +49,9 @@ namespace macky::d3d12 {
 class D3D12Device;
 class DxilTranslator;
 
-constexpr uint32_t kPsoKeyFormatD3D12 = 1;   // "D1" (first token of every line)
-constexpr uint32_t kPsoMaxInputElements = 16;
-
-struct D3D12PsoElement {
-    uint32_t semantic_hash = 0;   // SemanticHash(SemanticName)
-    uint32_t semantic_index = 0;
-    uint32_t format = 0;          // DXGI_FORMAT
-    uint32_t slot = 0;
-    uint32_t offset = 0;          // resolved (D3D12_APPEND_ALIGNED_ELEMENT already applied)
-    uint32_t per_instance = 0;
-    uint32_t step_rate = 0;
-};
-
-struct D3D12PsoBlend {
-    uint32_t enable = 0, src = 0, dst = 0, op = 0, src_alpha = 0, dst_alpha = 0, op_alpha = 0;
-    uint32_t write_mask = 0, logic_enable = 0, logic_op = 0;
-};
-
-// Plain 32-bit words, no padding: compared with memcmp, written as hex words.
-struct D3D12PsoState {
-    uint32_t compute = 0;
-    uint32_t topology_type = 0;   // D3D12_PRIMITIVE_TOPOLOGY_TYPE
-    uint32_t num_render_targets = 0;
-    uint32_t rtv_formats[8] = {};
-    uint32_t dsv_format = 0;
-    uint32_t sample_count = 0, sample_quality = 0, sample_mask = 0;
-    uint32_t alpha_to_coverage = 0, independent_blend = 0;
-    D3D12PsoBlend blend[8] = {};
-    uint32_t fill_mode = 0, cull_mode = 0, front_ccw = 0, depth_bias = 0, depth_bias_clamp = 0;   // float bits
-    uint32_t slope_scaled_depth_bias = 0, depth_clip = 0, multisample = 0, antialiased_line = 0;
-    uint32_t forced_sample_count = 0, conservative = 0;
-    uint32_t depth_enable = 0, depth_write_mask = 0, depth_func = 0;
-    uint32_t stencil_enable = 0, stencil_read_mask = 0, stencil_write_mask = 0;
-    uint32_t front_face[4] = {}, back_face[4] = {};   // fail, depth fail, pass, func
-    uint32_t ib_strip_cut = 0;
-    uint32_t num_elements = 0;
-    D3D12PsoElement elements[kPsoMaxInputElements] = {};
-};
-static_assert(std::has_unique_object_representations_v<D3D12PsoState>, "D3D12PsoState must have no padding");
-static_assert(sizeof(D3D12PsoState) % 4 == 0, "D3D12PsoState is written in 32-bit words");
-
-// Zeroes what no pipeline reads (disabled blend factors, render targets past the count, stencil
-// state with stencil off, compute's graphics state ...), so one pipeline has one line.
-void NormalizePsoState(D3D12PsoState* s);
-// FNV-1a 32 of the upper-cased semantic name ("TEXCOORD"); the converter reports "texcoord1".
-uint32_t SemanticHash(std::string_view name);
-
-struct D3D12PsoKey {
-    // DXIL content hashes (DxilContentHash). Graphics: VS, PS, DS, HS, GS. Compute: CS in [0].
-    uint64_t shaders[5] = {};
-    uint64_t root_signature = 0;   // FNV-1a 64 of the serialized RTS0 blob; 0 = none
-    D3D12PsoState state;
-
-    bool operator==(const D3D12PsoKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
-};
-static_assert(std::has_unique_object_representations_v<D3D12PsoKey>, "D3D12PsoKey must have no padding");
-
-struct D3D12PsoKeyHash {
-    size_t operator()(const D3D12PsoKey& k) const;
-};
-
-// "D1\t<g|c>\t<vs>,<ps>,<ds>,<hs>,<gs>\t<rs>\t<state words, trailing zeros dropped>\t<check>".
-std::string FormatPsoKey(const D3D12PsoKey& key);
-bool ParsePsoKey(std::string_view line, D3D12PsoKey* out);
+// The emulation settings of a PSO with HS/DS/GS (DxilTranslator::TranslateEmulated): input
+// topology from its topology type, and its input layout for the vertex stage's stage-in function.
+DxilEmulation PsoEmulation(const D3D12PsoState& state);
 
 struct D3D12PsoListStats {
     uint32_t lines = 0, corrupt = 0, other_version = 0, duplicates = 0;
@@ -155,13 +99,16 @@ struct D3D12PrepareStats {
     uint32_t rejected = 0;    // a stage the converter refused
     uint32_t not_buildable = 0;   // translated, but the gpu core cannot build it (tessellation, geometry ...)
     uint32_t remembered = 0;  // skipped by a verdict of an earlier run (crash, timeout, refusal), any stage
+    bool stopped = false;
     double seconds = 0.0;
+    // Pipelines that did not get ready now. A remembered verdict is not news: the run that got it reported it.
+    uint32_t Failed() const { return listed - std::min(listed, built + remembered); }
 };
 
 // Opens <cache_dir>/d3d12_guard/ (next to pso_archive_d3d12): one CompileGuard + NegativeCache
 // shared by the converter (DxilTranslator::SetCompileGuard, keys "msc:<hash>") and the gpu core
 // (gpu::GpuCompiler::SetCompileGuard, keys "pso:<identity>"). The negative file is reset when
-// `tool_identity` (the translator's Identity(): converter version + library path/size/mtime) or
+// `tool_identity` (the translator's Identity(): converter version + the build of the library) or
 // kD3D12GuardVersion changes. Turns the markers a crashed run left into "crash" verdicts first
 // (RecoverCrashes); *recovered gets how many. nullptr when cache_dir is empty.
 constexpr const char* kD3D12GuardVersion = "d3d12-guard 1";
@@ -169,8 +116,12 @@ std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cac
                                                           size_t* recovered = nullptr);
 
 // Rebuilds every listed pipeline with `threads` workers (0 = hardware concurrency - 1, max 8).
-// The archive store of `device` should be open; flushes it at the end.
+// The archive store of `device` should be open; it is flushed every kPrepareBatch pipelines, so a stop or a kill keeps
+// what was built. `progress` is called from any worker, in no order. `stop` is asked before each pipeline.
+constexpr size_t kPrepareBatch = 256;
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
-                                        const DxilSourceStore& sources, unsigned threads = 0);
+                                        const DxilSourceStore& sources, unsigned threads = 0,
+                                        const std::function<void(uint32_t done, uint32_t total)>& progress = {},
+                                        const std::function<bool()>& stop = {});
 
 } // namespace macky::d3d12

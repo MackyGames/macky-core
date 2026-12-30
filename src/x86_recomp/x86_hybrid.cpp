@@ -496,6 +496,8 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
                       ? 0u
                       : (image_base_ > 0x00400000u ? image_base_ - 0x00400000u : 0u);
 
+    const uint32_t low_heap_size = (std::min(memory_size, 0x70000000u) / 2u) & ~0xFFFFu; // before the clips below: see high_image
+
     // The main window must not run into the import trampolines / TEB / PEB above it: they share
     // the flat space now, so an overlap would let the heap overwrite them.
     if (guest_base_ < kTrampolineBase && static_cast<uint64_t>(guest_base_) + memory_size > kTrampolineBase) {
@@ -504,11 +506,20 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
         memory_size = static_cast<uint32_t>(GuestMemory::kSpan - guest_base_);
     }
     if (static_cast<uint64_t>(image_base_) + pe.SizeOfImage() > static_cast<uint64_t>(guest_base_) + memory_size) return false;
+    // Image above 2 GB: the main window is only the image and the main stack, and the heap goes to low
+    // addresses, as big as a low image gets it (half the requested window). From 1 GB up: below stay free
+    // the homes of the DLLs these games load (steamclient.dll 0x38000000, steam_api.dll 0x3B400000).
+    const bool high_image = guest_base_ >= 0x80000000u;
+    const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
+    if (high_image) memory_size = std::min(memory_size, image_end_aligned - guest_base_ + 0x00400000u);
     main_size_ = memory_size;
+    low_heap_lo_ = 0xFFFFFFFFu;
+    low_heap_hi_ = 0;
     teb_committed_ = false;
     main_lo_ = 0xFFFFFFFFu;
     main_hi_ = 0;
     if (!memory_.Reset() || !memory_.Commit(guest_base_, main_size_) ||
+        (high_image && !memory_.Commit(kLowHeapBase, low_heap_size)) ||
         !memory_.Commit(kTrampolineBase, kTrampolineSpan) || !memory_.Commit(kTebBase, kTebSize)) {
         main_size_ = 0;
         return false;
@@ -525,6 +536,9 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     next_synth_tramp_ = kTrampolineBase + 0x10000u;
     decrypted_reached_ = false;
     deferred_lifted_.clear();
+    memory_module_pages_.clear();
+    DropMemoryModules(0);
+    memory_modules_translated_ = 0;
     guest_modules_.clear();
     pending_dll_inits_.clear();
     dll_tls_.clear();
@@ -533,16 +547,23 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     text_modified_ = false;
     text_va_start_ = 0;
     text_va_end_ = 0;
-    const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
-    heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
-    heap_limit_ = guest_base_ + memory_size - 0x00200000u; // leave 2 MB at top for stack
+    const uint32_t stack_limit = guest_base_ + memory_size - 0x00200000u; // 2 MB at the top for the main stack
+    if (high_image) {
+        low_heap_lo_ = kLowHeapBase;
+        low_heap_hi_ = uint64_t{kLowHeapBase} + low_heap_size;
+        heap_cursor_ = kLowHeapBase;
+        heap_limit_ = kLowHeapBase + low_heap_size;
+    } else {
+        heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
+        heap_limit_ = stack_limit;
+    }
     // Sims2EP9 (not LARGE_ADDRESS_AWARE, 2 GB user space on Windows) reserves ~900 MB through
     // VirtualAlloc(NULL) before the main menu; serving it from the bump heap alone (upper half)
     // returned NULL at 0x1ed3b8d and 0x41891a wrote to NULL+0xC. The lower half is free too.
     valloc_live_.clear();
     live_hit_.store(0, std::memory_order_relaxed);
     valloc_free_.clear();
-    if (heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
+    if (!high_image && heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
 
     // Map PE headers (up to first section or 0x1000 bytes) at ImageBase
     if (!pe.RawBytes().empty()) {
@@ -572,7 +593,12 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
             valloc_arenas_.push_back({static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)});
             VirtualFreeInsert(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo));
         };
-        if (main_hi < kLowArenaEnd) add_arena(main_hi, kLowArenaEnd);
+        if (high_image) {
+            add_arena(kNullGuardEnd, low_heap_lo_);
+            add_arena(low_heap_hi_, kLowArenaEnd);
+        } else if (main_hi < kLowArenaEnd) {
+            add_arena(main_hi, kLowArenaEnd);
+        }
         if (large_address_aware_active_) add_arena(kUpperArenaBase, kUpperArenaEnd);
     }
 
@@ -602,10 +628,10 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     // Initialize minimal 32-bit Windows TEB/PEB at 0x7FFDE000..0x7FFE2000 for fs:[0x30] etc.
     // (committed above in the flat space: zero, so lifted fs: accesses hit the same bytes)
     WriteGuestU32(kTebBase + 0x00u, 0xFFFFFFFFu);        // TEB.NtTib.ExceptionList
-    // Main stack: [heap_limit_, initial ESP) (RunFromEntryImpl starts ESP 1 MB below the top).
+    // Main stack: [stack_limit, initial ESP) (RunFromEntryImpl starts ESP 1 MB below the top).
     // The VS2003+ CRT's _except_handler3 (__ValidateEH3RN) rejects SEH nodes outside these bounds.
     WriteGuestU32(kTebBase + 0x04u, guest_base_ + memory_size - 0x00100000u); // TEB.NtTib.StackBase
-    WriteGuestU32(kTebBase + 0x08u, heap_limit_);        // TEB.NtTib.StackLimit
+    WriteGuestU32(kTebBase + 0x08u, stack_limit);        // TEB.NtTib.StackLimit
     WriteGuestU32(kTebBase + 0x18u, kTebBase);           // TEB.NtTib.Self
     WriteGuestU32(kTebBase + 0x20u, 1000u);              // TEB.ClientId.UniqueProcess
     WriteGuestU32(kTebBase + 0x24u, 1001u);              // TEB.ClientId.UniqueThread
@@ -762,6 +788,7 @@ bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
     // not silently land in guest memory and run on into the image at 0x400000.
     const uint64_t main_lo = std::max<uint64_t>(guest_base_, kNullGuardEnd);
     if (va >= main_lo && end <= static_cast<uint64_t>(guest_base_) + main_size_) return true;
+    if (va >= low_heap_lo_ && end <= low_heap_hi_) return true;
     if (teb_committed_ && va >= kTebBase && end <= static_cast<uint64_t>(kTebBase) + kTebSize) return true;
     // Last live reservation that answered (see live_hit_): O(1) for runs of accesses in one region.
     {
@@ -815,6 +842,7 @@ void X86HybridExecutor::ReleaseDynamicRegion(size_t idx) {
     auto touched = [&](uint64_t a, uint64_t b) {
         auto overlaps = [&](uint64_t x, uint64_t y) { return x < b && a < y; };
         if (overlaps(guest_base_, static_cast<uint64_t>(guest_base_) + main_size_)) return true;
+        if (low_heap_hi_ && overlaps(low_heap_lo_, low_heap_hi_)) return true;
         if (overlaps(kTrampolineBase, static_cast<uint64_t>(kTrampolineBase) + kTrampolineSpan)) return true;
         if (overlaps(kTebBase, static_cast<uint64_t>(kTebBase) + kTebSize)) return true;
         for (const auto& r : dynamic_regions_) {
@@ -1445,11 +1473,17 @@ bool X86HybridExecutor::DispatchWrappedImport(TrampSlot& slot, HybridCpuState& c
 }
 
 void X86HybridExecutor::OnDecryptedCodeReached() {
-    decrypted_reached_ = true;
+    __atomic_store_n(&decrypted_reached_, true, __ATOMIC_RELEASE);
     const PeSection* text = pe_ ? pe_->FindSectionByName(".text") : nullptr;
+    DropMemoryModules(0); // the protection's module did its work; the exe's own module takes the entry bitmap
     if (!text || text->raw_size == 0) return;
     std::vector<uint8_t> live(text->raw_size);
     if (!ReadGuestBytes(image_base_ + text->virtual_address, live.data(), live.size())) return;
+    if (!text_modified_) {
+        const uint8_t* file = pe_->DataAtVa(image_base_ + text->virtual_address, text->raw_size);
+        text_modified_ = !file || std::memcmp(file, live.data(), live.size()) != 0;
+        if (!text_modified_) return; // an exe whose .text was never encrypted
+    }
     const uint32_t live_hash = SnapshotBytesHash(live.data(), live.size());
     if (!decrypted_snapshot_path_.empty()) {
         ImageSnapshot old;
@@ -1481,8 +1515,10 @@ void X86HybridExecutor::OnDecryptedCodeReached() {
 
 bool X86HybridExecutor::RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name,
                                          HybridCpuState& cpu) {
-    // First import from the exe's own .text after the protection rewrote it: its code now exists.
-    if (!decrypted_reached_ && text_modified_ && (!decrypted_snapshot_path_.empty() || !deferred_lifted_.empty()) &&
+    if (memory_module_translator_ && !decrypted_reached_) MaybeTranslateMemoryModule(import_return_va_);
+    // First import from the exe's own .text after the protection rewrote it: its code now exists. Native code
+    // of a memory module writes .text without the interpreter seeing it.
+    if (!decrypted_reached_ && (text_modified_ || memory_modules_translated_ != 0) && (!decrypted_snapshot_path_.empty() || !deferred_lifted_.empty()) &&
         import_return_va_ - text_va_start_ < text_va_end_ - text_va_start_)
         OnDecryptedCodeReached();
     auto* it = &entry;
@@ -1666,6 +1702,10 @@ uint32_t X86HybridExecutor::CurrentThreadId() const {
 void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries) {
     if (!call) return;
     for (uint32_t va : entries) lifted_fns_[va] = call;
+    RebuildLiftedBitmap();
+}
+
+void X86HybridExecutor::RebuildLiftedBitmap() {
     // Bitmap over [min, max] of every registered VA: RunLoop tests one bit per interpreted
     // instruction and only hashes into lifted_fns_ when it is set (function entries).
     uint32_t lo = UINT32_MAX, hi = 0;
@@ -2289,7 +2329,8 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         throw LiftedUnwind{std::move(r), cpu, false};
     }
     cpu.eip = eip;
-    if (ex.NativeSliceExpired(first)) { // the nested run's first iteration switches threads
+    const bool slice_expired = ex.NativeSliceExpired(first);
+    if (slice_expired) { // the nested run's first iteration switches threads
         ++ex.lifted_stats_.slice_switches;
         ex.RequestYield();
     }
@@ -2306,11 +2347,79 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         uint32_t dead = 0;
         if (plant && ex.ReadGuestU32(frame_esp, dead) && dead == stop) ex.WriteGuestU32(frame_esp, ret);
     };
-    try {
-        ran = ex.RunNested(cpu, first, stop, plant ? 0u : frame_esp);
-    } catch (...) {
-        restore_dead_slot();
-        throw;
+    // SecuROM jumps to native entries via jmp [slot] in the middle of a function (esp != frame_esp).
+    // When esp == frame_esp, lifted code already tail-calls native entries directly (and only calls
+    // s.interp for uncovered stubs or unsupported instructions, which must run in the interpreter).
+    // Also skip direct re-entry if an active lifted frame is already handing off this exact EIP.
+    bool done_direct = false;
+    uint64_t step = first;
+    bool already_handed_off = false;
+    for (size_t i = 0; i + 1 < ex.lifted_frames_.size(); ++i) {
+        if (ex.lifted_frames_[i].handoff_va == eip) {
+            already_handed_off = true;
+            break;
+        }
+    }
+    const bool stack_ok = !ex.host_stack_low_ ||
+                          reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) >= ex.host_stack_low_ + kHostStackReserve;
+    if (s.esp != frame_esp && !already_handed_off && !slice_expired && stack_ok && ex.nested_depth_ < 0x3FFEu &&
+        ex.MaybeLiftedEntry(eip)) {
+        auto lf = ex.lifted_fns_.find(eip);
+        if (lf != ex.lifted_fns_.end()) {
+            bool called = false;
+            {
+                struct DirectDepth {
+                    uint32_t& d;
+                    uint32_t& stop_esp;
+                    const uint32_t saved_stop_esp;
+                    DirectDepth(uint32_t& v, uint32_t& se, uint32_t now) : d(v), stop_esp(se), saved_stop_esp(se) {
+                        ++d;
+                        se = now;
+                    }
+                    ~DirectDepth() {
+                        --d;
+                        stop_esp = saved_stop_esp;
+                    }
+                } depth(ex.nested_depth_, ex.nested_stop_esp_, plant ? 0u : frame_esp);
+                try {
+                    called = ex.CallLifted(cpu, step, lf->second);
+                } catch (OuterSentinelReturn& o) {
+                    if (o.sentinel != stop) {
+                        restore_dead_slot();
+                        throw;
+                    }
+                    cpu = o.cpu;
+                    step = o.step;
+                    ++ex.lifted_stats_.abandoned_frames;
+                    called = true;
+                    done_direct = true;
+                } catch (...) {
+                    restore_dead_slot();
+                    throw;
+                }
+            }
+            if (ex.pending_unwind_.kind == PendingUnwind::kOuterSentinel && ex.pending_unwind_.sentinel == stop) {
+                ex.pending_unwind_.kind = PendingUnwind::kNone;
+                cpu = ex.pending_unwind_.cpu;
+                step = ex.pending_unwind_.step;
+                ++ex.lifted_stats_.abandoned_frames;
+                ++ex.lifted_stats_.outer_returns;
+                done_direct = true;
+            } else if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
+                done_direct = true;
+            } else if (called && ((plant && cpu.eip == stop) || (!plant && cpu.regs[4] > frame_esp))) {
+                done_direct = true;
+            }
+            ran = step - first;
+        }
+    }
+    if (!done_direct) {
+        try {
+            ran += ex.RunNested(cpu, step, stop, plant ? 0u : frame_esp);
+        } catch (...) {
+            restore_dead_slot();
+            throw;
+        }
     }
     if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
         restore_dead_slot();

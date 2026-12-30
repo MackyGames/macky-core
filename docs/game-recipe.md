@@ -18,6 +18,7 @@ They used to be copied in `sims2-mac/src/main.cpp`. The game now supplies only w
 | Summary | `X86RunSummary` | The `x86: N steps in S s` line with the lifted-code counters | Nothing |
 | Prepare | `macky/prepare_screen.hpp` | "Preparing the game" over `macky::prepare`: no Command Line Tools, "play now", pipelines in the title | `recomp_args` (e.g. `--lift-section .securom`) or the decrypted snapshot |
 | Boot screen | `macky/boot_screen_d3d9.hpp` | `boot_screen` over the host's own D3D9 device, redrawn only on change | Its `Style` (logo, colors) |
+| Loading bar | `macky/progress_plan.hpp`, `macky/loading_overlay.hpp` | One bar for the whole start, each stage as long as it really takes on this Mac; VoiceOver; the stone wall over an x64 game's window ([details](preparacion-y-cache.md#one-bar-for-the-whole-start-mackyprogress)) | Its stages with measured defaults, and its look |
 | Registry | `macky/win32_registry.hpp` | `RegSetSz`, `RegSetDword`, `EnableHkcuPersistenceIn(state_dir)` | The keys its real installer writes |
 
 What stays in Sims 2 because it is its own: EA's registry seeding, the engine's 10 px margin (`GameContentSize`, 0x696235), `userProps.xml`, skipping the intro, the Delete key, Cmd+A as its select sequence, the language mapping, preparing its shaders from `Materials.package`, and its CPU translator (the coverage module).
@@ -29,7 +30,7 @@ A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecu
 1. `HomeDir`, `StateDir`, `ReadLaunch` (launch.cfg + argv); `diag::StartLogCapture`; `RaiseOpenFileLimit`.
 2. `ConfigureGameSaveRoot`; `SDL_Init`; `locale::Init` (after SDL, before menus).
 3. A window the shape of the display (`PickWindowSizeForDisplay`), native full screen (`EnableNativeFullscreen`, `StartInNativeFullscreenIfWanted`).
-4. `InstallPipelineProgressTitle`, `CreateDevice`, `BootScreenD3D9` with the game's style.
+4. `SetPipelinePrepareProgress` with `SDL_PumpEvents`, so the app keeps answering (the title of the window is the name of the game and nothing else), `CreateDevice`, `BootScreenD3D9` with the game's style.
 5. Game root, `EnableHkcuPersistenceIn`, registry seeding.
 6. The exe by SHA-256 (`macky::sources::InspectExe`), coverage and module named with `PerExeName`, `RunPrepareScreen`.
 7. `InstallX86Services`, `locale::InstallMenu`, the executor thread (`ClockPolicy::kWallSync`, `LoadLiftedModule`, `RunFromEntry`, `X86RunSummary`).
@@ -38,7 +39,7 @@ A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecu
 
 ## How the work was done
 
-- **DRM last.** First the game runs from an unprotected copy (for Sims 2, `rld-s2mg`); SecuROM and Steam came later, with their own snapshot of the decrypted code.
+- **DRM last.** First the game runs from an unprotected copy (for Sims 2, the one these docs call `dev-copy`); SecuROM and Steam came later, with their own snapshot of the decrypted code.
 - **Fixes by family, with a test.** A symptom is fixed for its whole family of calls (all of `Reg*`, the whole window message) and lands with its `ctest`. The row goes to `docs/sintomas.md`.
 - **Disassemble before changing.** No assumption about the exe without reading the function (`tools/macky`, `analyze_pe`); the address is quoted in the comment (e.g. 0x696235).
 - **Coverage, then recompile.** The game records coverage while playing; `data: coverage…` commits bring it to `data/` (metadata only) and `macky_recomp` builds the module on the player's Mac. Never a `.dylib` in git or in the bundle.

@@ -11,11 +11,15 @@ workers_dev = true
 # with: python3 -I scripts/sync_games.py ../../../sims2-mac ../../../<other-game>
 # (do not edit by hand; the BEGIN/END markers delimit what the script rewrites).
 # BEGIN GAMES
-GAMES = '{"sims2-mac":["94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"]}'
+GAMES = '{"aomretold-mac":["7170d0307495ca2b4cf0fda2d2b624ced0b5a3f3664440e12253dcfbb5ac823a"],"sims2-mac":["94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"]}'
 # END GAMES
 MAX_UPLOAD_BYTES = "262144"            # cap per upload: 256 KB
 DAILY_UPLOADS_PER_INSTALL = "20"       # uploads kept per install_id and day
 MAX_TOTAL_BYTES = "1073741824"         # total bucket cap (1 GB): 507 until it is imported and cleared
+# Failure reports (src/reports.ts). They expire after 30 days with the lifecycle rule in README.md.
+MAX_REPORT_BYTES = "131072"            # cap per report: 128 KB
+DAILY_REPORTS_PER_INSTALL = "10"       # reports kept per Mac and day
+MAX_REPORTS_TOTAL_BYTES = "104857600"  # all the reports together: 100 MB
 
 [[r2_buckets]]
 binding = "BUCKET"

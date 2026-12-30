@@ -72,7 +72,7 @@ Loose pieces for anyone who builds their own step:
 - `prep::Manifest`: sorted TSV `hash, name, stage, profile, size, status, reason`. Cleans absolute paths (`<path>`) and keeps only the file name.
 - `prep::NegativeCache`: what already failed, with its reason. It clears itself if the identity of the translator or the tool changes. Crashes, timeouts and pipelines that Metal refused are valid only for the same macOS build.
 - `prep::CompileGuard`: crash memory. See the D3D12 section for a complete example.
-- `prep::IdentifyTool(path)`: identity of an external tool (real path + size + mtime). An update of the converter invalidates its cache by itself.
+- `prep::IdentifyTool(path)`: which build of an external tool this is (the Mach-O `LC_UUID`, or the SHA-256 of any other file). Never its path or date: moving, signing or restoring the converter keeps the cache, a new version redoes it.
 - `prep::PruneVersionDirs`: keeps the 3 most recent version folders (always the current one).
 
 ### D3D12 (wired)
@@ -89,6 +89,28 @@ The preparation step (`PrepareD3D12Pipelines`) counts separately what it skipped
 **D3D9.** `metal_backend.mm` likewise stores the pipelines Metal refuses (at draw time, in asynchronous mode and during preparation) in `pso_guard/negative.tsv`, with the reason `metal pipeline: <Metal>` and the macOS build; the file header carries the D3D9 translator identity, so a new translator retries them. The next launch neither prepares nor compiles them, and the reference rasterizer draws them.
 
 **Measuring.** `macky_prep_bench [--rounds N]` (in `tools/`) builds a list of 34 PSOs (32 render and 2 compute) from the test fixtures and measures `PrepareD3D12Pipelines` cold and warm, the way the bridge runs it.
+
+## One bar for the whole start (`macky::progress`)
+
+`include/macky/progress_plan.hpp`, test `ctest -R progress_plan`. A game shows **one** bar split into the stages of its launch, and supplies only its look.
+
+- **Length = real cost.** Each segment is as long as the median of that stage's last 5 runs on this Mac (a TSV next to the caches). The first run uses the game's defaults, which are measured, never guessed. Lengths are fixed when the plan is created: nothing moves under the player's eyes.
+- **A stage already done can stay on the bar, full** (`Plan::Skip` before it begins): The Sims 2 keeps its three stages on every launch, with a single history. The alternative is to leave it out, as Age of Mythology does.
+- **A game can keep its second line for itself** (`ScreenParams::brief`): the count joins the status line (`State::count`, `StatusLine`), and the build offers no way to skip it.
+- **One history per kind of launch.** A launch that compiles everything and one that finds it done have nothing in common: each keeps its own file (`loading.tsv`, `loading_first.tsv`, `loading_build.tsv`…).
+- **Honest numbers.** `Count(done, total)` when there is a real count. `CountLikeLastRun(done)` when the work announces no total (files the guest opens while it starts, `Win32Vfs::FilesOpened()`): the total is what the same stage reached before, and the segment stops at 97 % until the stage really ends. No history and no count: the segment shows activity, never an invented percentage.
+- **Never backwards, 100 % only after `Finish()`**, no remaining time until there is evidence. `Cancel()` keeps what is finished; `Fail()` closes the segment and the game goes on. In AoM one pipeline that cannot be prepared (`X64D3d12BridgeConfig::on_prepared`) is enough: the second line says that some graphics are missing and that the player can still play. A verdict remembered from an earlier launch is not announced again.
+- **VoiceOver:** `DescribeLoading(window, state)` (`loading_overlay.hpp`) exposes the drawn screen as a progress indicator and reads out a stage when it changes, not every percentage.
+- **Reduce Motion** (`ReduceMotionEnabled()`, `MACKY_REDUCE_MOTION=0|1` for tests): no travelling light and no falling pieces; a slow fade shows that a stage without a count is alive.
+
+Two looks use it today:
+
+| Game | Look | Stages |
+|---|---|---|
+| The Sims 2 | `Style::render` on the CPU over the host's D3D9 device (`sims2-mac`, `src/boot_screen_original.mm`), with the art of the player's own copy | `shaders`, `native` (only when a module is built), `engine` |
+| Age of Mythology: Retold | `LoadingOverlay`: a stone wall drawn with Metal over the game's window; it cracks with the progress and opens on the game's first `Present` | `start` (C++ initializers), `graphics` (pipelines), `first_picture` (files) |
+
+`LoadingOverlay` rules: our window opens before the guest starts and becomes the game's first window; sizes the game asks for meanwhile wait until the wall opens (AoMRT starts at 853x480 and grows); `FindWindowMetalLayer` never returns the overlay's layer. Previews without a game: `macky_aom_loading_preview <game folder>` and `sims2_loading_preview <game folder>` (`--png <dir>` for captures; they contain the player's art, so they stay out of git).
 
 ## Files on disk
 
@@ -119,7 +141,7 @@ Everything lives outside the `.app`, in the game's cache folder.
 | Translator identity = hash of its sources at build time, without bumping a version by hand | `cmake/translator_identity.cmake`, `D3D9TranslatorIdentity()` | `macky-core:vivid/shader-translation#translation-cache-keys-and-refusals` |
 | The identity goes into the MSL on disk and into the stamp of the pipeline archives | `shader_cache` (format 2), `ArchiveStamp` | same |
 | Negative cache: a refusal is stored with its reason and is not retranslated | `prep::NegativeCache`, `negative_msl.tsv` | `macky-core:vivid/shader-translation#translation-cache-keys-and-refusals` |
-| External tool identity (path + size + mtime) in the key | `prep::IdentifyTool`, `MscCliConverter::Identity` | `macky-core:vivid/gpu-pipelines-and-memory#pipeline-shader-and-library-caches-on-disk` |
+| External tool identity (its build, not its path or date) in the key | `prep::IdentifyTool`, `MscCliConverter::Identity` | `macky-core:vivid/gpu-pipelines-and-memory#pipeline-shader-and-library-caches-on-disk` |
 | Crash memory per pipeline + macOS build; 60 s cap | `prep::CompileGuard`, `pso_guard/`, AOT `guard/` | `macky-core:vivid/gpu-pipelines-and-memory#pipelines-off-the-render-thread-prewarm-and-warm-up` |
 | Pipelines off the render thread, draws put off and counted (optional) | `MACKY_PSO_ASYNC`, counters `put_off`, `timeouts` | same |
 | Write-once archives with a `.keys` index; stamp that does not match → discarded | `shader_aot.mm`, `metal_backend.mm` | `macky-core:nx2apple/pipelines-and-prewarm#pipeline-archive-files` |

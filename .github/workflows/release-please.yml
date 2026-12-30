@@ -1,0 +1,37 @@
+# Versions and releases of macky-core (AGENTS.md, "Versions and releases").
+# On each push to main it opens or updates ONE release PR with the next version and CHANGELOG.md.
+# Nothing is published until that PR is merged, and only Esteban asks for that merge: then this same
+# workflow creates the tag vX.Y.Z and the GitHub Release. Source code only, no binaries attached.
+# It uses the org's bot and not GITHUB_TOKEN, whose pull requests do not start the other checks.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: macky-core
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

@@ -154,7 +154,7 @@ class ExeList(unittest.TestCase):
         return d
 
     def test_old_and_new_lines(self):
-        d = self.write("# comment\n%s  # rld-s2mg\n%s retail-cd-1.0 Sims2EP9.exe  # CD\n%s dup\n" % (SHA_A, SHA_B.upper(), SHA_A))
+        d = self.write("# comment\n%s  # dev-copy\n%s retail-cd-1.0 Sims2EP9.exe  # CD\n%s dup\n" % (SHA_A, SHA_B.upper(), SHA_A))
         exes = importer.load_exes(os.path.join(d, "data"))
         self.assertEqual(exes, [{"sha": SHA_A, "edition": "", "exe": ""},
                                 {"sha": SHA_B, "edition": "retail-cd-1.0", "exe": "Sims2EP9.exe"}])

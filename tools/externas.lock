@@ -22,3 +22,9 @@ obligatorias_brew=cmake ninja sdl2 pkg-config
 
 # Optional: helper disassembler (brew install radare2).
 opcionales_brew=radare2
+
+# SDL inside the apps that players download (tools/build_sdl.sh). zlib license.
+SDL3=3.4.22
+SDL3_sha256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+sdl2-compat=2.32.76
+sdl2-compat_sha256=36494b2094f0db24abdc8881c00ac584dc2e2b610d32cb2ffcd6aeac61eea936

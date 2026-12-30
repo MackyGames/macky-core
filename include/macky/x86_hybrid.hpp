@@ -1,5 +1,6 @@
 #pragma once
 
+#include "macky/clock_policy.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/win32_keyboard.hpp"
 #include "macky/win32_window.hpp"
@@ -14,8 +15,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace macky_lifted {
@@ -318,15 +321,11 @@ public:
     // back, past kMaxBusyLeadUs (1 ms): a faster host is a faster CPU, not a faster clock. Without
     // it the guest ran at 1.3-1.9x while loading and the never-waiting audio pump dropped the lead
     // (docs/sintomas.md, row on music that crackles). What is left at idle is paid back, at most kMaxLeadUs.
-    enum class ClockPolicy { kDeterministic, kWallSync };
+    // Shared with the x64 executor (macky/clock_policy.hpp); the nested names stay for callers.
+    using ClockPolicy = ::macky::ClockPolicy;
     void SetClockPolicy(ClockPolicy policy) { clock_policy_ = policy; }
     ClockPolicy GetClockPolicy() const { return clock_policy_; }
-    struct ClockSyncStats {
-        uint64_t catchups = 0, catchup_us = 0;       // rule (1): count and virtual time added
-        uint64_t forgiven_us = 0;                    // hitches / leads beyond the caps
-        uint64_t held_us = 0;                        // rule (3): busy lead taken back (host faster than the guest CPU)
-        uint64_t idle_waits = 0, idle_wait_us = 0;   // rule (2): host sleeps and their length
-    };
+    using ClockSyncStats = ::macky::ClockSyncStats;
     const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
     // Current virtual time without the strictly-increasing bump VirtualMicros() applies.
     uint64_t PeekVirtualMicros() const;
@@ -486,8 +485,19 @@ public:
     // as the snapshot it was lifted from. LoadLiftedModule defers a module whose image hash matches the exe
     // only with the snapshot laid over it: before that point, the lifted code does not exist in memory.
     void SetDecryptedImageSnapshot(const std::string& path) { decrypted_snapshot_path_ = path; }
-    bool DecryptedCodeReached() const { return decrypted_reached_; }
+    bool DecryptedCodeReached() const { return __atomic_load_n(&decrypted_reached_, __ATOMIC_ACQUIRE); } // any thread
     size_t DeferredLiftedModules() const { return deferred_lifted_.size(); }
+    // A PE32 module the guest maps by hand (VirtualAlloc, copy, own relocations and imports) and runs, such as
+    // SteamStub's steamdrmp.dll: interpreting it takes minutes and its own time limit (10 s) refuses the game.
+    // The first time such a module calls an import, `translate` gets it as a PE file rebuilt from memory (same
+    // base, raw data = memory) and its ImageCodeHash, and returns the macky_recomp module to run it with, or ""
+    // to stay in the interpreter. The same instructions run, natively; nothing in the guest's memory changes.
+    // Registered only if the module's hash matches the live code, and dropped when the guest releases that memory
+    // or the exe's own decrypted code starts. Only while no other lifted function is registered (one entry
+    // bitmap spans them all), so before the exe's deferred module.
+    using MemoryModuleTranslator = std::function<std::string(const std::vector<uint8_t>& pe_file, uint32_t code_hash)>;
+    void SetMemoryModuleTranslator(MemoryModuleTranslator translate) { memory_module_translator_ = std::move(translate); }
+    size_t MemoryModulesTranslated() const { return memory_modules_translated_; } // in this run
     void ClearLiftedFunctions() { lifted_fns_.clear(); lifted_bits_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
     struct LiftedStats {
@@ -638,6 +648,17 @@ private:
     };
     std::vector<DeferredLifted> deferred_lifted_;
     void OnDecryptedCodeReached();
+    MemoryModuleTranslator memory_module_translator_;
+    std::set<uint32_t> memory_module_pages_; // 64 KB blocks whose imports were already looked at
+    struct MemoryModule {
+        uint32_t base = 0, size = 0;
+        std::vector<uint32_t> entries;
+    };
+    std::vector<MemoryModule> memory_modules_;
+    size_t memory_modules_translated_ = 0;
+    void MaybeTranslateMemoryModule(uint32_t caller_va);
+    void DropMemoryModules(uint32_t base); // 0 = all
+    void RebuildLiftedBitmap();
     // Guest modules (see GuestModule). Keyed by normalized name.
     std::map<std::string, GuestModule> guest_modules_;
     std::vector<uint32_t> pending_dll_inits_; // bases whose initializers have not run, in run order
@@ -664,8 +685,11 @@ private:
         uint32_t record = 0;       // EXCEPTION_RECORD (guest VA)
         uint32_t context = 0;      // CONTEXT captured at the call: NtContinue restores it
         uint32_t dispatcher = 0;   // DispatcherContext dword
+        uint32_t sentinel = 0;     // ntdll-style guard EXCEPTION_REGISTRATION_RECORD on the stack
+        uint32_t nested_frame = 0; // NestedRegistration from ExceptionNestedException
         uint32_t target_frame = 0; // RtlUnwind's TargetFrame (0: exit unwind)
         uint32_t ret_va = 0;       // the import's return address (== CONTEXT.Eip as captured)
+        std::shared_ptr<std::unordered_set<uint32_t>> visited; // cycle guard for fs:[0] walk
     };
     void RegisterSehShims();
     // RemoveDirectory{A,W} over the VFS. Registered after RegisterKernelMiscShims, which still
@@ -673,10 +697,12 @@ private:
     void RegisterFileMutationShims();
     void RegisterChangeNotificationShims(); // after RegisterSyncShims: replaces the misc stubs
     void SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node);
-    void SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition);
+    void SehAfterHandler(HybridCpuState& cpu, SehWalk w, uint32_t node, uint32_t disposition);
     void SehResume(HybridCpuState& cpu, const SehWalk& w); // NtContinue(CONTEXT)
     void SehFail(const std::string& why);                  // ends the run with `why`
     uint32_t seh_fail_tramp_ = 0;
+    uint32_t seh_nested_tramp_ = 0;
+    uint32_t seh_collided_tramp_ = 0;
     std::string seh_fail_msg_;
     // Set when an SEH resume or unwind ran under lifted frames: the nested interpreter then
     // checks whether the guest left the innermost native frame (catch block above it) and, if
@@ -694,10 +720,17 @@ private:
     // [main_lo_, main_hi_): the main window above the NULL guard, always committed (the first test
     // of IsGuestRangeMapped); empty until LoadPe commits it.
     bool InMainWindow(uint32_t va, size_t size) const {
-        return va >= main_lo_ && static_cast<uint64_t>(va) + size <= main_hi_;
+        const uint64_t end = static_cast<uint64_t>(va) + size;
+        return (va >= main_lo_ && end <= main_hi_) || (va >= low_heap_lo_ && end <= low_heap_hi_);
     }
     uint32_t main_lo_ = 0xFFFFFFFFu;
     uint64_t main_hi_ = 0;
+    // An image based above 2 GB (EA's re-releases: 0xA0000000) keeps its bump heap down here, always
+    // committed too: Windows hands out low addresses first, and D3DX9 tells a handle from a string by
+    // the sign of the pointer, so a heap above 0x80000000 breaks it. Empty for a low image.
+    static constexpr uint32_t kLowHeapBase = 0x40000000u; // at most 0x38000000 long: ends below kLowArenaEnd
+    uint32_t low_heap_lo_ = 0xFFFFFFFFu;
+    uint64_t low_heap_hi_ = 0;
 
     const PeImage* pe_ = nullptr;
     uint32_t guest_base_ = 0;   // start of the main window (image, heap, main stack)
@@ -740,6 +773,7 @@ private:
     // but committed (host PROT_READ|PROT_WRITE) only while a reservation holds it, and PROT_NONE
     // again on MEM_RELEASE. IsGuestRangeMapped finds those reservations in valloc_live_.
     //  - low:   [main window end, 0x7D000000): the rest of the 2 GB Windows user space, always.
+    //           For an image above 2 GB, everything around its low heap.
     //           Stops below PEB.ProcessHeap (0x7D000000), the synthetic HMODULEs (0x7E000000)
     //           and the trampolines (0x7F000000).
     //  - upper: [0x81000000, 0xD0000000), 1.25 GB, only for a Large Address Aware process

@@ -199,13 +199,16 @@ struct D3D12_RENDER_TARGET_VIEW_DESC {
 enum D3D12_DSV_DIMENSION : uint32_t {
     D3D12_DSV_DIMENSION_UNKNOWN = 0,
     D3D12_DSV_DIMENSION_TEXTURE2D = 3,
+    D3D12_DSV_DIMENSION_TEXTURE2DARRAY = 4,
 };
 
-struct D3D12_DEPTH_STENCIL_VIEW_DESC {
+struct D3D12_DEPTH_STENCIL_VIEW_DESC {   // 24 bytes
     DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
     D3D12_DSV_DIMENSION ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
     uint32_t Flags = 0;
     uint32_t MipSlice = 0;
+    uint32_t FirstArraySlice = 0;   // Texture2DArray only
+    uint32_t ArraySize = 1;
 };
 
 // ---- Shader-visible views (CBV / SRV / UAV / sampler), Windows x64 layouts -------------------
@@ -355,6 +358,12 @@ enum D3D_PRIMITIVE_TOPOLOGY : uint32_t {
     D3D_PRIMITIVE_TOPOLOGY_LINESTRIP = 3,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5,
+    D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ = 10,
+    D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ = 11,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ = 12,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ = 13,
+    D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST = 33,   // N control points: 32 + N, up to 64
+    D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST = 64,
 };
 
 enum D3D12_PRIMITIVE_TOPOLOGY_TYPE : uint32_t {
@@ -428,7 +437,7 @@ struct D3D12_RENDER_TARGET_BLEND_DESC {
     uint8_t RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 };
 
-constexpr uint32_t kMaxRenderTargets = 4;   // gpu::GpuPipelineDesc::color[4]
+constexpr uint32_t kMaxRenderTargets = 8;   // gpu::GpuPipelineDesc::color[8]
 
 struct D3D12_BLEND_DESC {
     int32_t AlphaToCoverageEnable = 0;   // unsupported: PSO creation fails

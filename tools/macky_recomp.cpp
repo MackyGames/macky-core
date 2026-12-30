@@ -4,6 +4,9 @@
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
 //                [--lift-section NAME]... [--explain 0xVA]... [--progress] [--image-snapshot FILE]
 //
+// A PE32+ (x86-64) takes the x64 path (docs/x64-aot.md): .pdata, entry, exports, TLS callbacks, call rel32
+// targets, RIP-relative lea targets and DIR64 relocation targets as roots; --image-snapshot and --explain (64-bit VAs) work there too.
+//
 // --image-snapshot FILE: code the protection decrypted in memory (X86HybridExecutor::SetDecryptedImageSnapshot,
 // a file under the user's Application Support), laid over the exe's bytes before lifting. The module's image
 // hash is then the decrypted one, and the executor switches it on only once this run's live code matches.
@@ -34,13 +37,22 @@
 
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/job_gate.hpp"
+#include "macky/prepare.hpp"
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_guest_dll_cache.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/event.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -68,7 +80,8 @@ namespace {
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --out <output.dylib> [--coverage <coverage_dir>] [--static]\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
-                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n";
+                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n"
+                 "       macky_recomp <game's pe32+.dll> --dll-cache <dir> [--image-base 0xVA] [--jobs J]\n";
 }
 
 std::string Quote(const std::string& s) { // POSIX shell single quotes
@@ -86,11 +99,13 @@ bool ReadFile(const fs::path& p, std::string& out) {
     return true;
 }
 
-// Writes only when the content changed, so make-like reuse of the .o keeps working.
-bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed) {
+// Writes only when the content changed, so make-like reuse of the .o keeps working. The objects made from the old
+// content go first: killed between the two, the next run must not take them for objects of the new one.
+bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed, const std::function<void()>& drop_objects) {
     std::string old;
     changed = !ReadFile(p, old) || old != content;
     if (!changed) return true;
+    drop_objects();
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     f << content;
     return static_cast<bool>(f);
@@ -100,15 +115,55 @@ extern "C" char** environ;
 
 // `sh -c cmd`, waited for. Not std::system: Apple's libc serializes it behind a global mutex, so
 // the --jobs workers compiled one chunk at a time (Sims2EP9 --static: 28 min at 99 % CPU).
-int RunShell(const std::string& cmd) {
+int RunShell(const std::string& cmd, uint64_t* peak_memory = nullptr) {
     const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
     pid_t pid = 0;
     if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) return -1;
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
+    struct rusage used {};
+    while (wait4(pid, &status, 0, &used) < 0) {
         if (errno != EINTR) return -1;
     }
+    if (peak_memory) *peak_memory = static_cast<uint64_t>(used.ru_maxrss);  // the biggest of the shell and its compiler
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// A file is whole on disk before it gets its final name: after a power cut the name alone must be enough to trust it.
+void FlushFile(const fs::path& p) {
+    const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    fsync(fd);
+    close(fd);
+}
+
+// With --progress somebody waits for this build. If they die (killed, crash) it ends too, compilers included: left
+// alone, it would work next to the one that continues it. RecompJob gives it a process group of its own.
+bool g_somebody_waits = false;
+void EndWithParent() {
+    g_somebody_waits = true;
+    const pid_t parent = getppid();
+    std::thread([parent] {
+        const int kq = kqueue();
+        struct kevent watch, event;
+        EV_SET(&watch, static_cast<uintptr_t>(parent), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
+        const bool gone = parent == 1 || kq < 0 || kevent(kq, &watch, 1, nullptr, 0, nullptr) != 0;
+        while (!gone && kevent(kq, nullptr, 0, &event, 1, nullptr) < 0 && errno == EINTR) {}
+        if (getpgrp() == getpid()) killpg(getpid(), SIGTERM);
+        else raise(SIGTERM);
+    }).detach();
+}
+
+// One build per work folder. A build that is ending (its parent was killed) is given a moment to let go. With --progress
+// it waits for the other one: the game opened from Steam while its launcher or MackyStore prepares it.
+bool LockWorkDir(const fs::path& dir) {
+    const int fd = open((dir / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    for (int i = 0; i < 100 || g_somebody_waits; ++i) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;  // held until this process ends
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    close(fd);
+    return false;
 }
 
 double Seconds(std::chrono::steady_clock::time_point since) {
@@ -125,9 +180,16 @@ std::string Hex(uint32_t v) {
 
 // Writes the sources to work_dir, compiles the chunks that changed in parallel and links out.
 // Shared by the PE32 and PE32+ paths. 0 on success.
+//
+// no_unwind_table (the PE32+ path): link without the compact unwind table (__unwind_info). ld (ld-prime,
+// Xcode 26) asserts "compact unwind compressed function offset doesn't fit in 24 bits" once a module is big
+// enough that 1021 coalesced entries of one page span more than 16 MiB of __text (AoMRT with a decrypted
+// snapshot: 261,184 functions, 1.6 GB of objects). x64 modules need no unwind info: no C++ exception crosses
+// their frames (X64HybridExecutor's hooks catch it and EnterNative rethrows it after the native frames return),
+// and host backtraces walk the frame pointers.
 int BuildModule(const std::string& work_dir, const std::string& out, const std::string& common_header,
                 const std::vector<std::string>& chunks, const std::string& dispatch_source, size_t chunk_funcs, unsigned jobs,
-                const std::function<void(const char*, size_t, size_t)>& report) {
+                const std::function<void(const char*, size_t, size_t)>& report, bool no_unwind_table = false) {
     struct ModSrc {
         const std::string& common_header;
         const std::vector<std::string>& chunks;
@@ -141,9 +203,25 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
         return 1;
     }
     const fs::path wd(work_dir);
+    if (!LockWorkDir(wd)) {
+        std::cerr << "[macky_recomp] another build is using " << work_dir << "\n";
+        return 75;
+    }
+    // -mno-outline: at -O2 clang moves repeated sequences to OUTLINED_FUNCTION_n (its size saving for arm64). Translated code
+    // is nothing but repeated sequences, and in a module past the 128 MB reach of a branch each of those calls goes through a
+    // chain of linker islands: 75 % of the time of AoM Retold's render thread (docs/hilos-invitados-estudio.md 12.2e).
+    const std::string flags = "-std=c++17 -O2 -mno-outline -fPIC -fvisibility=hidden -arch arm64";
+    const auto drop_all = [&] {
+        std::error_code e;
+        for (const auto& entry : fs::directory_iterator(wd, e))
+            if (entry.path().extension() == ".o") fs::remove(entry.path(), e);
+    };
     bool header_changed = false, changed = false;
-    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed)) {
-        std::cerr << "[macky_recomp] cannot write module_common.hpp\n";
+    // Objects from before flags.txt existed were made with these flags: only a different file throws them away.
+    const bool had_flags = fs::exists(wd / "flags.txt", ec);
+    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed, drop_all) ||
+        !WriteIfChanged(wd / "flags.txt", flags, changed, [&] { if (had_flags) drop_all(); })) {
+        std::cerr << "[macky_recomp] cannot write to " << work_dir << "\n";
         return 1;
     }
     struct Unit {
@@ -155,8 +233,8 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     auto add_unit = [&](const std::string& name, const std::string& content) {
         Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
         u.bytes = content.size();
-        if (!WriteIfChanged(u.src, content, changed)) return false;
-        u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
+        if (!WriteIfChanged(u.src, content, changed, [&] { std::error_code e; fs::remove(u.obj, e); })) return false;
+        u.dirty = !fs::exists(u.obj, ec);
         units.push_back(u);
         return true;
     };
@@ -177,7 +255,7 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 
     const char* cxx_env = std::getenv("CXX");
     const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
-    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+    const std::string cflags = flags + " -I" + Quote(work_dir);
 
     size_t dirty = 0;
     for (const auto& u : units) dirty += u.dirty;
@@ -195,6 +273,11 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     std::atomic<size_t> next{0}, done{0};
     std::atomic<bool> failed{false};
     std::mutex log_mu;
+    const size_t reused = units.size() - dirty;
+    report("compile", reused, units.size());  // what an earlier run finished counts: the bar goes on from there
+    macky::JobGate::Options gate_options;
+    gate_options.max_jobs = workers;
+    macky::JobGate gate(gate_options);
     std::vector<std::thread> pool;
     for (unsigned w = 0; w < workers; ++w) {
         pool.emplace_back([&]() {
@@ -205,8 +288,12 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
                 const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
                 const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
                                         Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
-                if (RunShell(cmd) != 0) {
-                    failed = true;
+                uint64_t peak = 0;
+                const uint64_t reserved = gate.Enter(u.bytes);
+                const int code = failed.load() ? -1 : RunShell(cmd, &peak);
+                gate.Leave(reserved, u.bytes, peak);
+                if (code != 0) {
+                    if (failed.exchange(true)) continue;
                     std::string text;
                     ReadFile(log, text);
                     std::lock_guard<std::mutex> lock(log_mu);
@@ -214,18 +301,20 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
                     continue;
                 }
                 std::error_code e;
+                FlushFile(tmp_obj);
                 fs::rename(tmp_obj, u.obj, e);
                 fs::remove(log, e);
                 const size_t n = done.fetch_add(1) + 1;
                 std::lock_guard<std::mutex> lock(log_mu);
                 std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
-                report("compile", n, dirty);
+                report("compile", reused + n, units.size());
             }
         });
     }
     for (auto& t : pool) t.join();
     if (dirty) std::cout << "\n";
     if (failed) return 1;
+    if (gate.Waits()) std::cout << "  " << gate.Waits() << " jobs waited for memory, " << gate.Peak() << " at once at most\n";
     const double cc_s = Seconds(t_cc);
 
     // Link to a temporary name and rename: a half-written module is never loadable.
@@ -234,12 +323,14 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     fs::path out_path(out);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
     const std::string tmp_out = out + ".tmp";
-    std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
+    std::string link = cxx + " -shared -fPIC -arch arm64" + std::string(no_unwind_table ? " -Wl,-no_compact_unwind" : "") + " -o " +
+                       Quote(tmp_out);
     for (const auto& u : units) link += " " + Quote(u.obj.string());
     if (RunShell(link) != 0) {
         std::cerr << "[macky_recomp] link failed\n";
         return 1;
     }
+    FlushFile(tmp_out);
     fs::rename(tmp_out, out, ec);
     if (ec) {
         std::cerr << "[macky_recomp] cannot move module to " << out << ": " << ec.message() << "\n";
@@ -252,12 +343,38 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 }
 
 // PE32+ (x86-64): every .pdata function plus call targets, translated in one run (docs/x64-aot.md).
+// --image-snapshot: the decrypted code is lifted (per-function hashes of those bytes) while the module keeps
+// the file's image hash, so it loads for this exe and each function goes native once live memory matches.
+// --explain: root and translation info for each VA, then exit without compiling.
 int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string& work_dir, const std::string& out, size_t max_funcs,
            size_t chunk_funcs, unsigned jobs, const std::function<void(const char*, size_t, size_t)>& report,
-           std::chrono::steady_clock::time_point t_start) {
+           std::chrono::steady_clock::time_point t_start, const std::string& image_snapshot, const std::vector<uint64_t>& explain_vas) {
     macky::X64LiftOptions opt;
     opt.max_functions = max_funcs;
     opt.functions_per_chunk = chunk_funcs;
+    macky::Pe64Image decrypted;
+    if (!image_snapshot.empty()) {
+        macky::ImageSnapshot snap;
+        std::string snap_err;
+        decrypted = pe;
+        if (!macky::ReadImageSnapshot(image_snapshot, &snap, &snap_err) || !macky::ApplyImageSnapshot(decrypted, snap, &snap_err)) {
+            std::cerr << "[macky_recomp] --image-snapshot: " << snap_err << "\n";
+            return 1;
+        }
+        size_t bytes = 0;
+        for (const auto& r : snap.ranges) bytes += r.bytes.size();
+        std::cout << "  --image-snapshot: " << snap.ranges.size() << " range(s), " << bytes
+                  << " bytes of decrypted code laid over the file (module identity stays the file's)\n";
+        opt.code_image = &decrypted;
+    }
+    if (!explain_vas.empty()) {
+        std::cout << macky::X64Lifter::Explain(pe, opt, explain_vas) << std::flush;
+        return 0;
+    }
+    if (out.empty()) {
+        std::cerr << "[macky_recomp] --out is required (or --explain 0xVA)\n";
+        return 1;
+    }
     const auto t_lift = std::chrono::steady_clock::now();
     const macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe, opt);
     if (!mod.success) {
@@ -272,9 +389,12 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
     };
     std::cout << "[macky_recomp] " << exe << " (PE32+, x86-64)\n"
               << "  .pdata: " << st.pdata_entries << " RUNTIME_FUNCTION | roots " << st.roots << " (" << st.roots_from_calls
-              << " call targets without .pdata)\n"
+              << " call targets without .pdata, " << st.roots_from_lea << " lea targets, " << st.roots_from_relocs
+              << " DIR64 relocation targets)\n"
+              << "  relocations: " << st.reloc_targets << " DIR64 targets in code, " << st.roots_from_relocs << " new roots, "
+              << st.relocs_inside_pdata << " inside .pdata functions, " << st.relocs_not_code << " not code\n"
               << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
-              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
+              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.inner_entries << " jumped into by other chunks, " << st.too_big << " too big, " << st.empty
               << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
               << "  instructions " << st.instructions << ": native " << st.native << " (" << pct(st.native, st.instructions)
               << "), step hook " << st.stepped << " (" << pct(st.stepped, st.instructions) << "), exits " << st.exits << "\n"
@@ -287,7 +407,9 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
     for (size_t i = 0; i < std::min<size_t>(14, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
     std::cout << "\n" << std::flush;
     report("analyze", 1, 1);
-    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report,
+                                   /*no_unwind_table=*/true))
+        return rc;
     std::error_code ec;
     const auto size = fs::file_size(out, ec);
     char h[40];
@@ -298,9 +420,10 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
 }
 
 int main(int argc, char** argv) {
-    std::string exe, coverage_dir, out, work_dir, image_snapshot;
+    std::string exe, coverage_dir, out, work_dir, image_snapshot, dll_cache;
+    uint64_t image_base = 0; // --image-base: a PE32+ relocated there first
     std::vector<std::string> extra_sections;
-    std::vector<uint32_t> explain_vas;
+    std::vector<uint64_t> explain_vas; // 64-bit: PE32+ code lives at 0x14xxxxxxx
     bool static_mode = false; // --static, or no --coverage: discover every function of .text
     bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
     size_t max_funcs = 0, chunk_funcs = 250;
@@ -317,34 +440,54 @@ int main(int argc, char** argv) {
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
         else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
+        else if (a == "--dll-cache") { if (!value(dll_cache)) return Usage(), 1; }
+        else if (a == "--image-base") { if (!value(v)) return Usage(), 1; image_base = std::strtoull(v.c_str(), nullptr, 0); }
         else if (a == "--progress") progress = true;
         else if (a == "--static") static_mode = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
-        else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
+        else if (a == "--explain") { if (!value(v)) return Usage(), 1; {
+            char* end = nullptr;
+            const uint64_t va = std::strtoull(v.c_str(), &end, 0);
+            if (!end || *end || v.empty()) { std::cerr << "[macky_recomp] --explain: not an address: " << v << "\n"; return 1; }
+            explain_vas.push_back(va);
+        } }
         else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
         else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
         else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
         else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
         else { Usage(); return 1; }
     }
+    if (!dll_cache.empty() && !exe.empty()) { // a game DLL: its place in the cache and its base come from its hash
+        const std::string sha = macky::prepare::Sha256FileHex(exe);
+        if (out.empty()) out = macky::X64GuestDllModulePath(dll_cache, exe, sha);
+        if (!image_base) image_base = macky::X64GuestDllModuleBase(sha);
+    }
     if (exe.empty() || (out.empty() && explain_vas.empty())) {
         Usage();
         return 1;
     }
     if (coverage_dir.empty()) static_mode = true;
-    if (work_dir.empty()) work_dir = out + ".work";
+    const bool out_given = !out.empty();
+    if (work_dir.empty() && out_given) work_dir = out + ".work";
+    if (work_dir.empty()) work_dir = "macky_recomp.work"; // explaining only: nothing is written
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
     auto report = [&](const char* stage, size_t done, size_t total) {
-        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
+        // On a line of its own: the "\r  compiled n/N" counter leaves its line open, and the reader matches from the start.
+        if (progress) std::cout << "\nMACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
     };
+    if (progress) EndWithParent();
     report("analyze", 0, 1);
 
     {
         macky::Pe64Image pe64;
         if (pe64.LoadFromFile(exe)) {
+            if (image_base && !pe64.Rebase(image_base)) {
+                std::cerr << "[macky_recomp] --image-base: " << pe64.Error() << "\n";
+                return 1;
+            }
             if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
-            return RunX64(pe64, exe, work_dir, out, max_funcs, chunk_funcs, jobs, report, t_start);
+            return RunX64(pe64, exe, work_dir, out_given ? out : std::string(), max_funcs, chunk_funcs, jobs, report, t_start, image_snapshot, explain_vas);
         }
     }
     macky::PeImage pe;
@@ -557,7 +700,12 @@ int main(int argc, char** argv) {
     if (!explain_vas.empty()) {
         static const char* kEnd[] = {"fallthrough", "jmp", "jcc", "indirect-jmp", "ret", "import-jmp", "tail-call", "STUB"};
         static const char* kWhy[] = {"", "uncovered", "unsupported", "outside", "interpreter-only"};
-        for (uint32_t va : explain_vas) {
+        for (uint64_t va64 : explain_vas) {
+            if (va64 > 0xFFFFFFFFull) {
+                std::cout << "[explain] 0x" << std::hex << va64 << std::dec << ": not a 32-bit address\n";
+                continue;
+            }
+            const uint32_t va = static_cast<uint32_t>(va64);
             std::cout << "[explain] " << Hex(va) << " covered=" << coverage.IsExecuted(va) << "\n";
             bool found = false;
             for (const auto& [fva, fn] : mod.cfg.functions) {

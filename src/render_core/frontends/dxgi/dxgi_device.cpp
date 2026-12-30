@@ -2,6 +2,7 @@
 
 #include "macky/dev_console.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
+#include "../d3d12/d3d12_frame_trace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -364,9 +365,20 @@ void WaitForVBlank(const DxgiOutputInfo& o) {
 // DxgiAdapter
 // ================================================================================================
 
+uint32_t AppleGpuDeviceId(const std::string& name) {
+    uint32_t h = 2166136261u;   // FNV-1a 32
+    for (unsigned char ch : name) {
+        h ^= ch;
+        h *= 16777619u;
+    }
+    const uint32_t id = h & 0xFFFFu;
+    return id ? id : 1u;
+}
+
 DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
     Utf8ToUtf16(name_, desc_.Description, sizeof(desc_.Description) / sizeof(desc_.Description[0]));
     desc_.VendorId = kApplePciVendor;
+    desc_.DeviceId = AppleGpuDeviceId(name_);
     // Unified memory reported as an integrated GPU (SplitAdapterMemory): dedicated + shared =
     // recommendedMaxWorkingSetSize, never the RAM twice.
     working_set_ = device.RecommendedWorkingSet();
@@ -415,7 +427,15 @@ HRESULT DxgiAdapter::GetDesc1(DXGI_ADAPTER_DESC1* out) const {
 DxgiSwapChain::DxgiSwapChain(gpu::GpuDevice& device, const DXGI_SWAP_CHAIN_DESC1& desc)
     : device_(device), desc_(desc) {}
 
-DxgiSwapChain::~DxgiSwapChain() { DestroyBuffers(); }
+DxgiSwapChain::~DxgiSwapChain() {
+    dumper_.reset();   // flushes: captures in flight still reference the device, not the buffers
+    DestroyBuffers();
+}
+
+void DxgiSwapChain::EnableDump(PresentDumpConfig config) {
+    dumper_.reset();
+    if (config.Enabled()) dumper_ = std::make_unique<PresentDumper>(device_, std::move(config));
+}
 
 bool DxgiSwapChain::CreateBuffers() {
     gpu::GpuTextureDesc td;
@@ -456,9 +476,16 @@ namespace {
 
 // Dev console counters, at most once per second from the presenting thread (never per draw). Same
 // numbers DXGI gives the game: DedicatedVideoMemory and QueryVideoMemoryInfo's LOCAL Budget/Usage.
-void PublishGpuCounters(gpu::GpuDevice& device) {
+void PublishGpuCounters(gpu::GpuDevice& device, uint64_t presents) {
     static std::chrono::steady_clock::time_point last;
     if (!devconsole::CountersDue(last)) return;
+    // GPU time of a frame, averaged since the last sample: against the frame time it says whether the GPU or the CPU is the limit.
+    static double gpu_ms = 0.0;
+    static uint64_t counted = 0;
+    const double total = device.GetFeedback().gpu_ms_total;
+    if (counted && presents > counted) devconsole::PublishCounter("gpu.frame.ms", (total - gpu_ms) / double(presents - counted));
+    gpu_ms = total;
+    counted = presents;
     const uint64_t ws = device.RecommendedWorkingSet();
     const uint64_t physical = std::max(PhysicalMemory(), ws);
     const uint64_t dedicated = SplitAdapterMemory(ws, physical).dedicated_video;
@@ -476,29 +503,31 @@ void PublishGpuCounters(gpu::GpuDevice& device) {
 }  // namespace
 
 HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuCommandList* list) {
+    if (device_.Lost()) return DXGI_ERROR_DEVICE_REMOVED;
     if (sync_interval > 4) return DXGI_ERROR_INVALID_CALL;
     if ((flags & DXGI_PRESENT_ALLOW_TEARING) &&
         (sync_interval != 0 || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))
         return DXGI_ERROR_INVALID_CALL;
     if (flags & DXGI_PRESENT_TEST) return S_OK;   // occlusion probe: nothing is presented
 
-    if (presenter_) {
-        presenter_->SetInterval(sync_interval);
+    // Back buffer dump (off: one pointer test). The copy goes into the list that carries the frame.
+    const bool dump = dumper_ && (dumper_->Poll(), dumper_->Wants(present_count_ + 1));
+    if (presenter_ || dump) {
+        if (presenter_) presenter_->SetInterval(sync_interval);
         gpu::GpuTexture* src = buffers_[index_];
-        if (list) {
-            if (!presenter_->Present(list, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
-        } else {
-            gpu::GpuCommandList* own = device_.BeginCommandList();
-            if (!own) return E_FAIL;
-            if (!presenter_->Present(own, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
-            last_present_timeline_ = device_.Submit(own);
-        }
+        gpu::GpuCommandList* own = list ? nullptr : device_.BeginCommandList();
+        gpu::GpuCommandList* target = list ? list : own;
+        if (!target) return E_FAIL;
+        if (dump) dumper_->Capture(target, src, present_count_ + 1);
+        if (presenter_ && !presenter_->Present(target, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;
+        if (own) last_present_timeline_ = device_.Submit(own);
     }
     // Flip model: the next back buffer is current even when the frame was dropped.
     index_ = (index_ + 1) % desc_.BufferCount;
     ++present_count_;
     devconsole::PublishFrame();   // no per-frame draw count at this level
-    PublishGpuCounters(device_);
+    PublishGpuCounters(device_, present_count_);
+    d3d12::trace::OnPresent(device_);   // off: one test (MACKY_D3D12_TRACE)
     device_.BeginFrame();
     return S_OK;
 }
@@ -558,6 +587,8 @@ HRESULT DxgiFactory::CreateSwapChainForLayer(gpu::GpuDevice& device, void* ca_me
         if (!sc->presenter_->Attach(ca_metal_layer)) return E_INVALIDARG;
     }
     if (!sc->CreateBuffers()) return E_OUTOFMEMORY;
+    static const PresentDumpConfig dump_env = PresentDumpConfig::FromEnv();
+    if (dump_env.Enabled()) sc->EnableDump(dump_env);
     *out = std::move(sc);
     return S_OK;
 }

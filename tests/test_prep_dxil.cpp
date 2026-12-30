@@ -25,6 +25,7 @@
 #include "macky/d3d12/d3d12_device.hpp"
 #include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/dxil_prep_converter.hpp"
+#include "macky/d3d12/graphics_step.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/dxgi/dxgi_types.hpp"
 #include "macky/shader_prep.hpp"
@@ -312,7 +313,7 @@ void TestComputePrepare() {
         assert(comp.OpenArchiveStore(cache + "/pso_archive_d3d12", "d3d12 1 | " + tr->Identity()));
         const D3D12PrepareStats st = PrepareD3D12Pipelines(*dev, *tr, list, sources, 1);
         assert(st.listed == 1 && st.translated == 1 && st.not_buildable == 0 && st.built == 1);
-        assert(st.from_archive == static_cast<uint32_t>(pass));
+        assert(st.from_archive == static_cast<uint32_t>(pass) && st.Failed() == 0);
         assert(comp.ArchiveSegmentCount() == 1);
         // The game's own CreateComputePipelineState then finds it ready (same library hash and size).
         RootSignatureDesc rs = ComputeRoot();
@@ -324,14 +325,88 @@ void TestComputePrepare() {
         md.root_signature = &rs;
         assert(dev->CreatePipelineStateFromMetallib(md)->Usable());
     }
+    // A pipeline whose shader is gone counts as failed; the others are still prepared.
+    if (auto dev = D3D12Device::Create()) {
+        D3D12PsoKey gone = k;
+        gone.shaders[0] ^= 1;
+        assert(list.Add(gone));
+        auto tr = CreateMetalShaderConverterTranslator(cache);
+        const D3D12PrepareStats st = PrepareD3D12Pipelines(*dev, *tr, list, sources, 1);
+        assert(st.listed == 2 && st.built == 1 && st.missing_source == 1 && st.Failed() == 1);
+        D3D12PrepareStats known;
+        known.listed = 3, known.built = 2, known.remembered = 1;
+        assert(known.Failed() == 0);
+    }
     std::filesystem::remove_all(cache);
     std::printf("[test_prep_dxil] compute PSO: prepared, archived with its .keys, served from the archive\n");
+}
+
+// Stopped half way it keeps what it built; as a step it runs once per copy and says what it could not build.
+void TestGraphicsStep() {
+    if (!MetalShaderConverterLinked() || !D3D12Device::Create()) return;
+    const std::vector<uint8_t> cs = ReadFile(std::string(MACKY_PREP_FIXTURES) + "/d3d12_compute/compute_rmw.dxil");
+    const std::vector<uint8_t> crs = Blob(ComputeRoot());
+    const std::string cache = TempDir("prep_step");
+    D3D12PsoKey good, gone;
+    good.shaders[0] = DxilContentHash(cs.data(), cs.size());
+    good.root_signature = DxilContentHash(crs.data(), crs.size());
+    good.state.compute = 1;
+    gone = good;
+    gone.shaders[0] ^= 1;
+    D3D12PsoList list;
+    list.Open(cache + "/seed.tsv");
+    assert(list.Add(good) && list.Add(gone));
+    const auto fill = [&](const DxilSourceStore& to) {
+        return to.PutShader(good.shaders[0], cs.data(), cs.size()) && to.PutRootSignature(good.root_signature, crs);
+    };
+    {
+        const std::string half = cache + "/half";
+        const DxilSourceStore store(half + "/dxil_src");
+        assert(fill(store));
+        for (int pass = 0; pass < 2; ++pass) {
+            auto dev = D3D12Device::Create();
+            auto tr = CreateMetalShaderConverterTranslator(half);
+            assert(dev->Gpu().Compiler().OpenArchiveStore(half + "/pso_archive_d3d12", "d3d12 1 | " + tr->Identity()));
+            int asked = 0;
+            const D3D12PrepareStats st = PrepareD3D12Pipelines(*dev, *tr, list, store, 1, {}, [&] { return pass == 0 && asked++ == 1; });
+            assert(st.built == 1 && st.stopped == (pass == 0) && st.from_archive == static_cast<uint32_t>(pass));
+        }
+    }
+    GraphicsStepOptions o;
+    std::string copy = "archive one";
+    int filled = 0;
+    bool there = false;
+    o.cache_dir = cache + "/game";
+    o.seed_list = cache + "/seed.tsv";
+    o.sources_key = [&] { return copy; };
+    o.sources = [&](const DxilSourceStore& to, std::string* error) { return ++filled, there ? fill(to) : (*error = "shaders.bar", false); };
+    std::FILE* lines = std::tmpfile();
+    steps::Writer out(lines);
+    const auto run = [&] {
+        steps::StepList steps(cache + "/prepare");
+        steps.Add(GraphicsStep(o));
+        return steps.Run(out);
+    };
+    assert(run() == steps::RunEnd::Failed && filled == 1);
+    there = true;
+    assert(run() == steps::RunEnd::Ready && filled == 2);
+    assert(run() == steps::RunEnd::Ready && filled == 2);
+    copy = "archive two";   // the store updated the game
+    assert(run() == steps::RunEnd::Ready && filled == 3);
+    std::string text(static_cast<size_t>(std::ftell(lines)), 0);
+    std::rewind(lines);
+    assert(std::fread(text.data(), 1, text.size(), lines) == text.size());
+    std::fclose(lines);
+    assert(text.find("source_missing") != std::string::npos && text.find("failed=1") != std::string::npos);
+    std::filesystem::remove_all(cache);
+    std::printf("[test_prep_dxil] graphics step: stopped and continued, once per copy, failures counted\n");
 }
 
 } // namespace
 
 int main() {
     TestStageNames();
+    TestGraphicsStep();
     TestPrepareDxilInProcess();
     TestPipelineRefusals();
     TestComputePrepare();

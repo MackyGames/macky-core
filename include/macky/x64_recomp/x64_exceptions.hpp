@@ -113,6 +113,20 @@ X64ExceptionStats X64ExceptionCounters(const X64HybridExecutor& ex);
 bool X64WriteContext(X64HybridExecutor& ex, uint64_t ctx_va, const X64CpuState& cpu, uint32_t flags = x64exc::kDispatchContextFlags);
 bool X64ReadContext(const X64HybridExecutor& ex, uint64_t ctx_va, X64CpuState& cpu);
 
+// Debug registers a thread keeps for GetThreadContext / SetThreadContext (CONTEXT_DEBUG_REGISTERS): Dr0..Dr3, Dr6, Dr7.
+// The executor never arms them (no hardware breakpoints); they only round-trip what the guest stored.
+struct X64DebugRegisters { uint64_t dr[6]{}; };
+
+// NtGetContextThread / NtSetContextThread over a guest thread, honouring the CONTEXT's ContextFlags (+0x30; a section is
+// served when its whole flag mask is set: CONTROL 0x100001, INTEGER 0x100002, SEGMENTS 0x100004, FLOATING_POINT 0x100008,
+// DEBUG_REGISTERS 0x100010). The 0x4D0-byte CONTEXT must be readable and writable (else STATUS_ACCESS_VIOLATION); a
+// finished thread is STATUS_UNSUCCESSFUL. For the calling thread the state is the caller's (Rip = return address at
+// [Rsp], Rsp past it), as RtlCaptureContext sees it; another thread's is its saved CPU. `ret_value` is the RAX a
+// self-set with CONTEXT_CONTROL resumes with (the shim's own result: 0 for the syscall, 1 for SetThreadContext).
+// Returns an NTSTATUS.
+uint32_t X64GetThreadContext(X64HybridExecutor& ex, X64Thread& t, uint64_t ctx_va, const X64DebugRegisters& dr);
+uint32_t X64SetThreadContext(X64HybridExecutor& ex, X64Thread& t, uint64_t ctx_va, X64DebugRegisters& dr, uint64_t ret_value);
+
 // RtlLookupFunctionEntry over the main image's .pdata and RtlAddFunctionTable tables: guest VA of the
 // RUNTIME_FUNCTION covering pc (0 if none, a leaf frame) and the image base it is relative to.
 uint64_t X64LookupFunctionEntry(const X64HybridExecutor& ex, uint64_t pc, uint64_t* image_base);

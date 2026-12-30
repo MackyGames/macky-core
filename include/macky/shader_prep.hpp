@@ -17,7 +17,7 @@
 //   RunJobs        parallel runner: hw.activecpu workers at user-initiated QoS, cancel, progress.
 //   Manifest       the metadata TSV that may be committed (hashes, names, status; never bytes).
 //   NegativeCache  inputs that failed, keyed by (input hash, translator version, tool identity).
-//   ToolIdentity   path + size + mtime of an external converter, as a cache-key digest.
+//   ToolIdentity   which build of an external converter this is, as a cache-key digest.
 //   CompileGuard   crash memory around risky compiles + the 60 s cap for async compiles.
 //
 // Files on disk (all under the game's cache dir in ~/Library/Application Support/MackyGames/<Game>/,
@@ -195,16 +195,15 @@ private:
 
 // ---- External tool identity -----------------------------------------------------------------
 //
-// Path, size and mtime of the tool that produced a cached output (Metal Shader Converter's CLI or
-// dylib), digested into the cache key: updating the tool in place without rebuilding misses the
-// old entries instead of serving them (VIvid msc.rs; kb macky-core:vivid/gpu-pipelines-and-memory
-// #pipeline-shader-and-library-caches-on-disk). The path never reaches a file: only Key() does.
+// Which build of a tool produced a cached output (Metal Shader Converter's CLI or dylib), for the cache key. A
+// Mach-O file says it itself (LC_UUID, one per build: it stays the same when the file is copied into an app, signed
+// again or restored with another date, and changes with every release); any other file goes by its contents.
+// Apple leaves the dylib's own version at 0.0.0, so that cannot be used.
 struct ToolIdentity {
-    std::string path;   // resolved (symlinks followed)
-    uint64_t size = 0;
-    int64_t mtime_ns = 0;
+    std::string path;   // resolved (symlinks followed); never part of the key
+    std::string build;  // the UUIDs of its slices, or the SHA-256 of the file
     bool found = false;
-    std::string Key() const; // 16 hex digest of path, size and mtime; "none" when not found
+    std::string Key() const; // 16 hex digest of `build`; "none" when not found
 };
 ToolIdentity IdentifyTool(const std::string& path);
 

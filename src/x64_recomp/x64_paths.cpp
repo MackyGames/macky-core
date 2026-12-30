@@ -1,7 +1,9 @@
 #include "macky/x64_recomp/x64_paths.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <strings.h>
 
 namespace macky {
 
@@ -27,6 +29,42 @@ bool StartsWithComponent(const std::string& s, const std::string& prefix, std::s
     if (!StartsWithNoCase(s, prefix) || (s.size() > prefix.size() && s[prefix.size()] != '\\')) return false;
     rest = s.substr(prefix.size());
     return true;
+}
+
+// Device/link names a real bare-metal Windows does not have: hypervisor, VM-guest-tools and sandbox
+// drivers. Games and anti-tamper probe them (\\.\VBoxMiniRdrDN, \??\GLOBALROOT\device\vmsmb ...) to
+// detect a VM; on the machine we present they are simply absent. Exact names plus the driver families
+// that publish several devices (vbox*, vmware*, qemu*). Anything else stays "not modelled".
+bool IsAbsentVirtualizationDevice(const std::string& name) {
+    static const char* const kExact[] = {"vmsmb", "vmbus", "vmci", "vmmouse", "vmhgfs", "vmx86", "hgfs", "sbiedrv",
+                                         "sbiedll", "hvsocket", "vmgenerationcounter", "prl_tg", "prl_pv"};
+    static const char* const kPrefix[] = {"vbox", "vmware", "qemu"};
+    // Filter / debugger / cheat drivers a clean Windows does not have (Interception input filter, SoftICE and
+    // its relatives, Syser, Regmon/Filemon, Cheat Engine's DBK driver, ...): anti-tamper probes them as DOS devices.
+    static const char* const kDebuggerExact[] = {"sice", "ntice", "siwvid", "trw", "iceext", "syser", "syserdbgmsg",
+                                                 "syserboot", "regmonex", "filemon", "procmondebuglogger", "dbgv",
+                                                 "extremeinjector", "driver"};
+    static const char* const kDebuggerPrefix[] = {"dbk", "cedriver"};
+    const std::string n = LowerAscii(name);
+    for (const char* e : kExact) if (n == e) return true;
+    for (const char* p : kPrefix) if (n.rfind(p, 0) == 0) return true;
+    for (const char* e : kDebuggerExact) if (n == e) return true;
+    for (const char* p : kDebuggerPrefix) if (n.rfind(p, 0) == 0) return true;
+    // "interception" + digits (the guest enumerates interception00, 01 ... past 99, "%02d" widening to interception100); "interception_foo" stays unmodelled.
+    static const char kIcp[] = "interception";
+    if (n.rfind(kIcp, 0) == 0) {
+        const std::string d = n.substr(sizeof(kIcp) - 1);
+        if (!d.empty() && std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; })) return true;
+    }
+    return false;
+}
+
+// First component of "\name[\more]" ("" when it is not of that shape); *deeper = there is a "\more".
+std::string FirstComponent(const std::string& s, bool* deeper) {
+    if (s.size() < 2 || s[0] != '\\') return std::string();
+    const size_t j = s.find('\\', 1);
+    if (deeper) *deeper = j != std::string::npos && j + 1 < s.size();
+    return s.substr(1, j == std::string::npos ? std::string::npos : j - 1);
 }
 
 bool IsDriveLetter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
@@ -237,7 +275,17 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
             if (rest.empty()) return not_modelled("opening the object directory " + s);
             rest = rest.substr(1);
             if (rest.size() >= 2 && IsDriveLetter(rest[0]) && rest[1] == ':') {
-                if (rest.size() == 2) return not_modelled("opening the volume device " + rest);
+                if (rest.size() == 2) {
+                    const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(rest[0])));
+                    bool exists = drive == 'C';
+                    for (const auto& kv : prefixes) {
+                        if (!kv.first.empty() && std::toupper(static_cast<unsigned char>(kv.first[0])) == drive) exists = true;
+                    }
+                    if (!exists) { r.status = GuestFileLookup::NameNotFound; return r; }
+                    r.status = GuestFileLookup::VolumeDevice;
+                    r.dos = std::string(1, drive) + ":";
+                    return r;
+                }
                 if (rest[2] != '\\') { // "C:x" is not a name in \??
                     r.status = GuestFileLookup::NameNotFound;
                     return r;
@@ -252,12 +300,37 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
                 continue;
             }
             if (StartsWithComponent(rest, "UNC", after)) return not_modelled("UNC path " + nt_name);
+            {
+                bool deeper = false;
+                if (IsAbsentVirtualizationDevice(FirstComponent("\\" + rest, &deeper))) {
+                    r.status = deeper ? GuestFileLookup::PathNotFound : GuestFileLookup::NameNotFound;
+                    r.absent_device = true;
+                    return r;
+                }
+            }
             return not_modelled("DOS device " + rest.substr(0, rest.find('\\')));
         }
         if (StartsWithComponent(s, kNtDeviceForDriveC, rest)) {
-            if (rest.empty()) return not_modelled("opening the volume device " + s);
+            if (rest.empty()) {
+                r.status = GuestFileLookup::VolumeDevice;
+                r.dos = "C:";
+                return r;
+            }
             dos = "C:" + rest;
             break;
+        }
+        {
+            // \Device\<name>: an absent VM/hypervisor/sandbox device. \Device exists, so the last
+            // component missing is NAME_NOT_FOUND; a path through the missing device is PATH_NOT_FOUND.
+            std::string dev_rest;
+            if (StartsWithComponent(s, "\\Device", dev_rest) && !dev_rest.empty()) {
+                bool deeper = false;
+                if (IsAbsentVirtualizationDevice(FirstComponent(dev_rest, &deeper))) {
+                    r.status = deeper ? GuestFileLookup::PathNotFound : GuestFileLookup::NameNotFound;
+                    r.absent_device = true;
+                    return r;
+                }
+            }
         }
         return not_modelled("NT namespace of " + s);
     }
@@ -278,6 +351,10 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
         dos.pop_back();
     }
     const std::string tail = dos.substr(3);
+    // NTFS alternate data streams: "file::$DATA" (the unnamed default stream, the file itself) and
+    // "file:<name>[:$DATA]" (a named stream). Only the last component may carry one; the host view has
+    // no streams, so a named stream never exists.
+    std::string stream_name;
     size_t i = 0;
     while (!tail.empty() && i <= tail.size()) {
         size_t j = tail.find('\\', i);
@@ -287,13 +364,39 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
         for (char c : part) {
             const unsigned char u = static_cast<unsigned char>(c);
             if (u < 0x20 || std::strchr("/<>\"|?*", c) != nullptr) { r.status = GuestFileLookup::NameInvalid; return r; }
-            if (c == ':') return not_modelled("alternate data stream in " + nt_name);
+        }
+        const size_t colon = part.find(':');
+        if (colon != std::string::npos) {
+            // NTFS forbids ':' in any non-final directory component (e.g. a double-prefixed "C:\a\C:\b").
+            // Windows returns STATUS_OBJECT_NAME_INVALID / ERROR_INVALID_NAME (123).
+            if (j != tail.size()) { r.status = GuestFileLookup::NameInvalid; return r; }
+            if (colon == 0) { r.status = GuestFileLookup::NameInvalid; return r; } // ":stream" with no file name
+            const std::string spec = part.substr(colon + 1);
+            const size_t colon2 = spec.find(':');
+            if (colon2 != std::string::npos) {
+                const std::string type = spec.substr(colon2 + 1);
+                if (type.find(':') != std::string::npos) { r.status = GuestFileLookup::NameInvalid; return r; }
+                if (type.size() != 5 || ::strncasecmp(type.c_str(), "$DATA", 5) != 0)
+                    return not_modelled("alternate data stream type in " + nt_name);
+                stream_name = spec.substr(0, colon2);
+            } else {
+                if (spec.empty()) return not_modelled("empty alternate data stream name in " + nt_name);
+                stream_name = spec;
+            }
+            r.ads = true;
+            r.ads_stream = stream_name;
+            dos.resize(dos.size() - (part.size() - colon)); // the base file name only
         }
         i = j + 1;
     }
     r.dos = dos;
     r.host = HostForDrivePath(dos);
     if (!r.host.empty() && ::stat(r.host.c_str(), &r.st) == 0) {
+        if (!stream_name.empty()) { // the base file exists, the named stream does not (the host has none)
+            r.status = GuestFileLookup::NameNotFound;
+            return r;
+        }
+        if (r.ads && S_ISDIR(r.st.st_mode)) return not_modelled("default data stream of a directory in " + nt_name);
         r.status = GuestFileLookup::Found;
         return r;
     }

@@ -7,6 +7,8 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -82,6 +84,59 @@ int main() {
     // ---- monitors: same list, handles and names as IDXGIOutput ------------------------------------
     const auto outs = macky::dxgi::EnumerateOutputs();
     assert(!outs.empty());
+    // True if the synthetic `dll` lists `name` in its PE export directory (what a name-hash walk over the loader reads).
+    auto exports = [&](const char* dll, const char* name) {
+        const uint64_t base = ex.LoaderModuleBase(dll);
+        assert(base != 0);
+        uint32_t e_lfanew = 0, dir_rva = 0, count = 0, names_rva = 0;
+        assert(ex.ReadU32(base + 0x3C, e_lfanew) && ex.ReadU32(base + e_lfanew + 0x88, dir_rva));
+        assert(ex.ReadU32(base + dir_rva + 0x18, count) && ex.ReadU32(base + dir_rva + 0x20, names_rva));
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t name_rva = 0;
+            assert(ex.ReadU32(base + names_rva + 4ull * i, name_rva));
+            if (ex.ReadCString(base + name_rva, 64) == name) return true;
+        }
+        return false;
+    };
+    // SetConsoleCtrlHandler is published at the first EnumDisplayMonitors (the anti-tamper resolves it by name hash from
+    // inside the monitor callback), not at registration.
+    // The OpenEvent / OpenMutex / OpenSemaphore and file-mapping families (the anti-tamper's DBWIN_* monitor thread resolves
+    // them by hash a little later) are published at the same moment.
+    const char* const kLazy[] = {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
+                                 "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
+                                 "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile",
+                                 "BaseGetNamedObjectDirectory", "ReadProcessMemory", "WriteProcessMemory",
+                                 "PowerCreateRequest", "PowerSetRequest", "PowerClearRequest", "SetThreadExecutionState",
+                                 // console family: the main thread resolves GetConsoleWindow (FNV-1a 0xb7e62d30110fc1b0, wrapper 0x1438c4ed0)
+                                 "GetConsoleWindow", "GetConsoleMode", "SetConsoleMode", "GetConsoleCP", "GetConsoleOutputCP",
+                                 "SetConsoleCP", "SetConsoleOutputCP", "GetConsoleScreenBufferInfo", "GetConsoleTitleA",
+                                 "GetConsoleTitleW", "SetConsoleTitleA", "SetConsoleTitleW", "GetConsoleProcessList", "AttachConsole"};
+    for (const char* fn : kLazy) assert(!exports("kernel32.dll", fn) && !exports("kernelbase.dll", fn));
+    // The user32 window queries (GetShellWindow, hash 0x5baf20486d6dc273, ...) the anti-tamper's window-scanning thread resolves
+    // are published at that same moment, not before (the user32 module may not even exist yet).
+    const char* const kLazyUser32[] = {"GetShellWindow", "GetWindowThreadProcessId", "IsWindowVisible", "GetParent", "GetAncestor",
+                                       "GetWindow", "CallWindowProcA", "CallWindowProcW", "GetWindowTextA", "GetDesktopWindow",
+                                       "GetForegroundWindow", "ShowWindow",
+                                       // wrapper 0x1438c4058 resolves EnumDisplayDevicesW (FNV-1a 0x27ec59b77a77ed0a)
+                                       "EnumDisplayDevicesA", "EnumDisplayDevicesW", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
+                                       "EnumDisplaySettingsExA", "EnumDisplaySettingsExW",
+                                       // the EnumWindows callback (thread 0x1028, FNV-1a 0xd2be6263b1398dbd) and its siblings
+                                       "EnumWindows", "EnumChildWindows", "EnumThreadWindows", "GetClassNameA", "GetClassNameW",
+                                       "GetWindowLongA", "GetWindowLongW", "GetWindowLongPtrA", "GetWindowLongPtrW",
+                                       "GetLayeredWindowAttributes", "IsWindow", "IsChild", "GetWindowPlacement"};
+    auto user32_has = [&](const char* fn) { return ex.LoaderModuleBase("user32.dll") != 0 && exports("user32.dll", fn); };
+    for (const char* fn : kLazyUser32) assert(!user32_has(fn));
+    // ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification: lazy too (Ldr*, so no effect on Nt*/Zw* numbering).
+    const char* const kLazyNtdll[] = {"LdrRegisterDllNotification", "LdrUnregisterDllNotification"};
+    for (const char* fn : kLazyNtdll) assert(!exports("ntdll.dll", fn));
+    // dbghelp / imagehlp ImageNtHeader family (the anti-tamper resolves ImageNtHeader, FNV-1a 0xa943136a665deafd, from the same
+    // callback) and ntdll's Rtl twins: lazy too; the dbghelp / imagehlp modules do not exist before the first enumeration.
+    const char* const kLazyImage[] = {"ImageNtHeader", "ImageDirectoryEntryToData", "ImageDirectoryEntryToDataEx",
+                                      "ImageRvaToSection", "ImageRvaToVa"};
+    const char* const kLazyImageNtdll[] = {"RtlImageNtHeader", "RtlImageNtHeaderEx", "RtlImageDirectoryEntryToData",
+                                           "RtlImageRvaToSection", "RtlImageRvaToVa"};
+    assert(ex.LoaderModuleBase("dbghelp.dll") == 0 && ex.LoaderModuleBase("imagehlp.dll") == 0);
+    for (const char* fn : kLazyImageNtdll) assert(!exports("ntdll.dll", fn));
     const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
     const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
     {
@@ -100,6 +155,14 @@ int main() {
         ex.WriteU64(cb_log, 0);
         assert(g.U32("EnumDisplayMonitors", {0, 0, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) == outs.size());
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
+        for (const char* fn : kLazy) assert(exports("kernel32.dll", fn) && exports("kernelbase.dll", fn));
+        for (const char* fn : kLazyNtdll) assert(exports("ntdll.dll", fn));
+        for (const char* fn : kLazyImage) assert(exports("dbghelp.dll", fn) && exports("imagehlp.dll", fn));
+        for (const char* fn : kLazyImageNtdll) assert(exports("ntdll.dll", fn));
+        assert(exports("ntdll.dll", "NtClose") && exports("ntdll.dll", "ZwClose")); // syscall exports still there
+        for (const char* fn : kLazyUser32) assert(user32_has(fn));
+        assert(!exports("kernel32.dll", "NoSuchExport"));
         for (size_t i = 0; i < outs.size(); ++i) assert(g.R64(cb_log + 8 + 8 * i) == outs[i].monitor);
         assert(outs[0].monitor == 0x00010001ull);
         // The api-set name resolves to the same shim.
@@ -117,6 +180,161 @@ int main() {
         assert(g.U32("EnumDisplayMonitors", {0, rc_va, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) >= 1 && g.R64(cb_log + 8) == outs[0].monitor);
         assert(g.U32("EnumDisplayMonitors", {0, 0, 0, 0}) == 0); // no callback
+    }
+
+    // ---- EnumDisplayDevices / EnumDisplaySettings (the anti-tamper's wrapper 0x1438c4058 -> EnumDisplayDevicesW) ----
+    {
+        const uint64_t dd = kData + 0x5000, dm = kData + 0x5400, nm = kData + 0x5C00;
+        auto wstr = [&](uint64_t at, const std::string& v) {
+            for (size_t i = 0; i <= v.size(); ++i) { const uint16_t c = i < v.size() ? uint16_t(v[i]) : uint16_t(0); ex.WriteMem(at + 2 * i, &c, 2); }
+        };
+        auto rw = [&](uint64_t at, size_t chars) {
+            std::string r;
+            for (size_t i = 0; i < chars; ++i) { uint16_t c = 0; ex.ReadMem(at + 2 * i, &c, 2); if (!c) break; r.push_back(char(c)); }
+            return r;
+        };
+        auto setcb = [&](uint32_t cb) { ex.WriteU32(dd, cb); };
+        // Adapters: one per DXGI output, primary flagged. DISPLAY_DEVICEW is 840 bytes.
+        for (size_t i = 0; i < outs.size(); ++i) {
+            for (uint64_t k = 0; k < 840; k += 8) ex.WriteU64(dd + k, ~0ull);
+            setcb(840);
+            assert(g.U32("EnumDisplayDevicesW", {0, i, dd, 0}) == 1);
+            assert(g.R32(dd) == 840 && rw(dd + 4, 32) == outs[i].device_name && rw(dd + 68, 128) == "Apple GPU");
+            assert(g.R32(dd + 324) == (i == 0 ? 5u : 1u));
+            assert(rw(dd + 328, 128).rfind("PCI\\VEN_106B", 0) == 0 && rw(dd + 584, 128).find("\\Control\\Video\\") != std::string::npos);
+        }
+        // End of the list: FALSE, last error untouched.
+        ex.WriteU32(ex.Teb() + 0x68, 0x1234);
+        assert(g.U32("EnumDisplayDevicesW", {0, outs.size(), dd, 0}) == 0 && g.LastError() == 0x1234);
+        // Monitor of an adapter, by wide and by ANSI name; EDD_GET_DEVICE_INTERFACE_NAME changes DeviceID.
+        wstr(nm, outs[0].device_name);
+        setcb(840);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 0, dd, 0}) == 1);
+        assert(rw(dd + 4, 32) == outs[0].device_name + "\\Monitor0" && rw(dd + 68, 128) == "Generic PnP Monitor" && g.R32(dd + 324) == 3);
+        assert(rw(dd + 328, 128).rfind("MONITOR\\DEFAULT_MONITOR\\", 0) == 0);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 0, dd, 1}) == 1 && rw(dd + 328, 128).rfind("\\\\?\\DISPLAY#Default_Monitor#", 0) == 0);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 1, dd, 0}) == 0);   // only one monitor per adapter
+        std::string lower = outs[0].device_name;
+        for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+        const uint64_t an = kData + 0x5D00;
+        ex.WriteMem(an, lower.c_str(), lower.size() + 1);
+        setcb(424);                                                    // DISPLAY_DEVICEA is 424 bytes
+        assert(g.U32("EnumDisplayDevicesA", {an, 0, dd, 0}) == 1);
+        assert(ex.ReadCString(dd + 4, 32) == outs[0].device_name + "\\Monitor0" && g.R32(dd + 164) == 3);
+        assert(ex.ReadCString(dd + 36, 128) == "Generic PnP Monitor");
+        assert(ex.ReadCString(dd + 296, 128).find("\\Control\\Class\\") != std::string::npos);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, dd, 0}) == 1 && ex.ReadCString(dd + 4, 32) == outs[0].device_name);
+        // Errors: bad cb / NULL structure / unknown device -> FALSE with ERROR_INVALID_PARAMETER.
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        setcb(16);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, dd, 0}) == 0 && g.LastError() == 87);
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, 0, 0}) == 0 && g.LastError() == 87);
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        setcb(424);
+        ex.WriteMem(an, "\\\\.\\NOPE9", 10);
+        assert(g.U32("EnumDisplayDevicesA", {an, 0, dd, 0}) == 0 && g.LastError() == 87);
+        // The api-set name resolves to the same shim.
+        setcb(424);
+        assert(static_cast<uint32_t>(g.Call("api-ms-win-ntuser-sysparams-l1-1-0.dll", "EnumDisplayDevicesA", {0, 0, dd, 0})) == 1);
+
+        // EnumDisplaySettingsW (DEVMODEW, 220 bytes): current mode, then the mode list.
+        const auto& o0 = outs[0];
+        auto hz = [](const macky::dxgi::DXGI_RATIONAL& r) { return r.Denominator ? (r.Numerator + r.Denominator / 2) / r.Denominator : 60u; };
+        for (uint64_t k = 0; k < 224; k += 8) ex.WriteU64(dm + k, ~0ull);
+        assert(g.U32("EnumDisplaySettingsW", {0, uint64_t(uint32_t(-1)), dm, 0}) == 1);
+        assert(rw(dm, 32) == o0.device_name);
+        uint16_t spec = 0; ex.ReadMem(dm + 64, &spec, 2);
+        assert(spec == 0x0401);
+        uint16_t sz = 0; ex.ReadMem(dm + 68, &sz, 2);
+        assert(sz == 220);
+        const uint32_t fields = g.R32(dm + 72);
+        assert((fields & 0x5C0000) == 0x5C0000 && (fields & 0x20) && (fields & 0x80));
+        assert(int32_t(g.R32(dm + 76)) == o0.left && int32_t(g.R32(dm + 80)) == o0.top && g.R32(dm + 84) == 0);
+        assert(g.R32(dm + 168) == 32 && g.R32(dm + 172) == o0.width && g.R32(dm + 176) == o0.height && g.R32(dm + 184) == hz(o0.refresh));
+        assert(g.U32("EnumDisplaySettingsW", {0, uint64_t(uint32_t(-2)), dm, 0}) == 1 && g.R32(dm + 172) == o0.width);
+        // Mode list: unique (w, h, hz), ends with FALSE and the last error untouched, 32 bpp, no position.
+        uint32_t n = 0;
+        std::vector<std::array<uint32_t, 3>> seen;
+        ex.WriteU32(ex.Teb() + 0x68, 0x4321);
+        for (;; ++n) {
+            if (g.U32("EnumDisplaySettingsExW", {nm, n, dm, 0}) == 0) break;
+            std::array<uint32_t, 3> m{g.R32(dm + 172), g.R32(dm + 176), g.R32(dm + 184)};
+            assert(g.R32(dm + 168) == 32 && (g.R32(dm + 72) & 0x20) == 0 && m[0] && m[1] && m[2]);
+            assert(std::find(seen.begin(), seen.end(), m) == seen.end());
+            seen.push_back(m);
+            assert(n < 100000);
+        }
+        assert(n >= 1 && g.LastError() == 0x4321);
+        // ANSI form (DEVMODEA, 156 bytes) with the same first mode; a name of another case still matches.
+        assert(g.U32("EnumDisplaySettingsExW", {nm, 0, dm, 0}) == 1);
+        const uint64_t da = kData + 0x6000;
+        assert(g.U32("EnumDisplaySettingsA", {an, 0, da, 0}) == 0 && g.LastError() == 87); // "\\.\NOPE9"
+        ex.WriteMem(an, lower.c_str(), lower.size() + 1);
+        assert(g.U32("EnumDisplaySettingsA", {an, 0, da, 0}) == 1);
+        uint16_t sa = 0; ex.ReadMem(da + 36, &sa, 2);
+        assert(sa == 156 && ex.ReadCString(da, 32) == o0.device_name);
+        assert(g.R32(da + 104) == 32 && g.R32(da + 108) == g.R32(dm + 172) && g.R32(da + 112) == g.R32(dm + 176) && g.R32(da + 120) == g.R32(dm + 184));
+        assert(g.U32("EnumDisplaySettingsExA", {0, uint64_t(uint32_t(-1)), da, 4}) == 1);
+        assert(g.R32(da + 108) == o0.width && g.R32(da + 112) == o0.height && int32_t(g.R32(da + 44)) == o0.left);
+        assert(g.U32("EnumDisplaySettingsA", {0, 0, 0, 0}) == 0);        // NULL DEVMODE
+        assert(g.U32("EnumDisplaySettingsA", {0, uint64_t(uint32_t(-5)), da, 0}) == 0); // not a mode number
+    }
+
+    // ---- ImageNtHeader family over a minimal in-memory PE32+ (headers 0x200, one section) -----------------
+    {
+        const uint64_t B = kData + 0x4000, nt = B + 0x80, sec = nt + 0x108, out = kData + 0x3000;
+        std::vector<uint8_t> hdr(0x200, 0);
+        auto p16 = [&](size_t o, uint16_t v) { std::memcpy(&hdr[o], &v, 2); };
+        auto p32 = [&](size_t o, uint32_t v) { std::memcpy(&hdr[o], &v, 4); };
+        p16(0, 0x5A4D); p32(0x3C, 0x80);
+        p32(0x80, 0x4550); p16(0x80 + 4, 0x8664); p16(0x80 + 6, 1); p16(0x80 + 20, 0xF0);
+        p16(0x80 + 24, 0x20B); p32(0x80 + 24 + 60, 0x200); p32(0x80 + 24 + 108, 16);
+        p32(0x80 + 0x88 + 0, 0x100); p32(0x80 + 0x88 + 4, 0x10);      // export directory: inside the headers
+        p32(0x80 + 0x88 + 8, 0x1100); p32(0x80 + 0x88 + 12, 0x28);    // import directory: in the section
+        p32(0x188 + 12, 0x1000); p32(0x188 + 16, 0x400); p32(0x188 + 20, 0x600);
+        assert(ex.WriteMem(B, hdr.data(), hdr.size()));
+        auto img = [&](const char* fn, std::initializer_list<uint64_t> a) { return g.Call("dbghelp.dll", fn, a); };
+        auto rtl = [&](const char* fn, std::initializer_list<uint64_t> a) { return g.Call("ntdll.dll", fn, a); };
+        assert(img("ImageNtHeader", {B}) == nt && rtl("RtlImageNtHeader", {B}) == nt);
+        assert(img("ImageNtHeader", {0}) == 0 && img("ImageNtHeader", {kData + 0x8000}) == 0); // null / not an image
+        assert(img("ImageNtHeader", {B | 1}) == nt);                                          // data-file mapping bit
+        // Directory entries: mapped image -> base + rva; flat file -> through the section; inside the headers -> base + rva.
+        ex.WriteU32(out, 0xFFFF);
+        assert(img("ImageDirectoryEntryToData", {B, 1, 1, out}) == B + 0x1100 && g.R32(out) == 0x28);
+        assert(img("ImageDirectoryEntryToData", {B, 0, 1, out}) == B + 0x1100 - 0x1000 + 0x600);
+        assert(rtl("RtlImageDirectoryEntryToData", {B, 0, 0, out}) == B + 0x100 && g.R32(out) == 0x10);
+        ex.WriteU32(out, 0xFFFF);
+        assert(img("ImageDirectoryEntryToData", {B, 1, 2, out}) == 0 && g.R32(out) == 0xFFFF); // empty entry
+        assert(img("ImageDirectoryEntryToData", {B, 1, 16, out}) == 0);                           // beyond NumberOfRvaAndSizes
+        assert(img("ImageDirectoryEntryToData", {0, 1, 1, out}) == 0);
+        ex.WriteU64(out + 8, 0xDEAD);
+        assert(img("ImageDirectoryEntryToDataEx", {B, 0, 1, out, out + 8}) == B + 0x700 && g.R64(out + 8) == sec);
+        assert(img("ImageDirectoryEntryToDataEx", {B, 1, 1, out, out + 8}) == B + 0x1100 && g.R64(out + 8) == 0);
+        // Sections: the raw-data range [VA, VA + SizeOfRawData).
+        assert(img("ImageRvaToSection", {nt, B, 0x1100}) == sec && rtl("RtlImageRvaToSection", {nt, B, 0x1000}) == sec);
+        assert(img("ImageRvaToSection", {nt, B, 0x13FF}) == sec);
+        assert(img("ImageRvaToSection", {nt, B, 0x1400}) == 0 && img("ImageRvaToSection", {nt, B, 0x500}) == 0);
+        assert(img("ImageRvaToSection", {0, B, 0x1100}) == 0);
+        ex.WriteU64(out + 16, 0);
+        assert(img("ImageRvaToVa", {nt, B, 0x1234, out + 16}) == B + 0x834 && g.R64(out + 16) == sec); // caches the section
+        assert(rtl("RtlImageRvaToVa", {nt, B, 0x1300, out + 16}) == B + 0x900);
+        assert(img("ImageRvaToVa", {nt, B, 0x2000, out + 16}) == 0 && g.R64(out + 16) == sec);
+        assert(img("ImageRvaToVa", {nt, B, 0x1010, 0}) == B + 0x610);
+        // RtlImageNtHeaderEx(Flags, Base, Size, &Out).
+        const uint32_t kInvalidParam = 0xC000000D, kBadImage = 0xC000007B;
+        auto ex_call = [&](uint64_t flags, uint64_t base, uint64_t size) {
+            ex.WriteU64(out + 24, 0x1111);
+            return static_cast<uint32_t>(rtl("RtlImageNtHeaderEx", {flags, base, size, out + 24}));
+        };
+        assert(ex_call(0, B, 0x2000) == 0 && g.R64(out + 24) == nt);
+        assert(ex_call(1, B, 0) == 0 && g.R64(out + 24) == nt);                 // no range check
+        assert(ex_call(0, B, 0x40) == kBadImage && g.R64(out + 24) == 0);       // headers do not fit in Size
+        assert(ex_call(0, B, 0x20) == kBadImage);                               // smaller than a DOS header
+        assert(ex_call(2, B, 0x2000) == kInvalidParam && g.R64(out + 24) == 0); // unknown flag
+        assert(ex_call(0, 0, 0x2000) == kInvalidParam && ex_call(0, ~0ull, 0x2000) == kInvalidParam);
+        assert(ex_call(0, kData + 0x8000, 0x2000) == kBadImage);                // no MZ
+        assert(static_cast<uint32_t>(rtl("RtlImageNtHeaderEx", {0, B, 0x2000, 0})) == kInvalidParam);
     }
 
     for (size_t i = 0; i < outs.size(); ++i) {
@@ -356,6 +574,52 @@ int main() {
         uint64_t th2 = 0;
         assert(g.Dup(kPseudoProcess, th, kPseudoProcess, 2, &th2) == 1 && th2 != th);
         assert(g.K32("CloseHandle", {th}) == 1 && g.K32("CloseHandle", {th2}) == 1);
+    }
+
+    // SetHandleInformation / GetHandleInformation: per-handle INHERIT (1) and PROTECT_FROM_CLOSE (2).
+    {
+        const uint64_t mtx = g.K32("CreateMutexW", {0, 0, 0});
+        assert(mtx != 0);
+        const uint64_t fl = kData + 0x800;
+        auto get = [&](uint64_t h, uint32_t* out) {
+            ex.WriteU32(fl, 0xDEAD);
+            const uint32_t r = g.K32("GetHandleInformation", {h, fl});
+            *out = g.R32(fl);
+            return r;
+        };
+        uint32_t f = 99;
+        assert(get(mtx, &f) == 1 && f == 0);
+        assert(g.K32("SetHandleInformation", {mtx, 3, 1}) == 1 && get(mtx, &f) == 1 && f == 1);
+        assert(g.K32("SetHandleInformation", {mtx, 2, 2}) == 1 && get(mtx, &f) == 1 && f == 3); // partial mask keeps INHERIT
+        assert(g.K32("SetHandleInformation", {mtx, 1, 0xFF}) == 1 && get(mtx, &f) == 1 && f == 3); // dwFlags beyond the mask ignored
+        assert(g.K32("SetHandleInformation", {mtx, 0xFC, 0xFC}) == 1 && get(mtx, &f) == 1 && f == 3); // mask outside the 2 bits
+        // protected: CloseHandle fails with ERROR_INVALID_HANDLE and NtClose with STATUS_HANDLE_NOT_CLOSABLE; handle stays valid
+        assert(g.K32("CloseHandle", {mtx}) == 0 && g.LastError() == 6);
+        assert(static_cast<uint32_t>(g.Call("ntdll.dll", "NtClose", {mtx})) == 0xC0000235);
+        assert(get(mtx, &f) == 1 && f == 3);
+        // a duplicate does not inherit PROTECT_FROM_CLOSE / INHERIT
+        uint64_t d = 0;
+        assert(g.Dup(kPseudoProcess, mtx, kPseudoProcess, 2, &d) == 1 && get(d, &f) == 1 && f == 0);
+        assert(g.K32("CloseHandle", {d}) == 1);
+        assert(get(d, &f) == 0 && g.LastError() == 6);
+        // unprotect, then it closes
+        assert(g.K32("SetHandleInformation", {mtx, 2, 0}) == 1 && get(mtx, &f) == 1 && f == 1);
+        assert(g.K32("CloseHandle", {mtx}) == 1);
+        // closed / null / bogus handle
+        assert(get(mtx, &f) == 0 && g.LastError() == 6);
+        assert(g.K32("SetHandleInformation", {mtx, 1, 1}) == 0 && g.LastError() == 6);
+        assert(g.K32("SetHandleInformation", {0, 1, 1}) == 0 && g.LastError() == 6);
+        assert(g.K32("GetHandleInformation", {0, fl}) == 0 && g.LastError() == 6);
+        // NULL lpdwFlags on a valid handle
+        const uint64_t ev = g.K32("CreateEventW", {0, 1, 0, 0});
+        assert(ev != 0 && g.K32("GetHandleInformation", {ev, 0}) == 0 && g.LastError() == 87);
+        // a closed handle number is not recycled with stale flags
+        assert(g.K32("SetHandleInformation", {ev, 2, 2}) == 1 && g.K32("SetHandleInformation", {ev, 2, 0}) == 1);
+        assert(g.K32("CloseHandle", {ev}) == 1);
+        const uint64_t ev2 = g.K32("CreateEventW", {0, 1, 0, 0});
+        assert(get(ev2, &f) == 1 && f == 0 && g.K32("CloseHandle", {ev2}) == 1);
+        // protected file handle: DuplicateHandle CLOSE_SOURCE is not exercised; a protected one stays open through CloseHandle
+        assert(get(kPseudoProcess, &f) == 1 && f == 0);
     }
 
     std::error_code ec;

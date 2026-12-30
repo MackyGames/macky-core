@@ -351,9 +351,12 @@ void TestGuestSuccessCalls() {
     g.Bytes(kIn + 0x60, wtxt, sizeof(wtxt));
     g.Call("LCMapStringW", {kEnUS, 0x100, kIn + 0x60, 4, kBuf2 + 0xE0, 4}, kRes + 88);  // lower case: "aéz"
     g.Call("WideCharToMultiByte", {65001, 0, kIn + 0x60, 3, kBuf + 0x1C0, 16, 0, 0}, kRes + 92); // a, C3 A9, z -> 4 bytes
+    g.Call("EnumSystemLocalesW", {kCb, 1}, kRes + 96); // appends to the same list, in UTF-16
     auto run = Execute(g);
     Run& r = *run;
-    assert(r.Rd(kRes + 0) == 1u && r.Rd(kData) == 22u);
+    assert(r.Rd(kRes + 0) == 1u && r.Rd(kRes + 96) == 1u && r.Rd(kData) == 44u);
+    char16_t wide[4]{};
+    assert(r.exec.ReadGuestBytes(kData + 0x80 + 22 * 8, wide, sizeof(wide)) && std::u16string(wide, 4) == u"0000");
     // first and a middle entry of the enumeration, lower-case 8-digit hex
     auto entry = [&](uint32_t i) { char b[9]{}; r.exec.ReadGuestBytes(kData + 0x80 + i * 8, b, 8); return std::string(b); };
     assert(entry(0) == "00000404" && entry(5) == "0000040a" && entry(21) == "00000816");

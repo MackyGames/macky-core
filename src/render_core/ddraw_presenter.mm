@@ -6,6 +6,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "macky/ddraw_presenter.hpp"
+#include "metal_library.hpp"
 
 #include <unistd.h>
 
@@ -200,7 +201,7 @@ void MaskToShiftMax(uint32_t mask, uint32_t& shift, uint32_t& maxv) {
 id<MTLLibrary> LoadLibraryFromMetallib(id<MTLDevice> device, NSString* path) {
     if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
     NSError* error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    id<MTLLibrary> lib = OpenOwnMetalLibrary(device, path, &error);
     if (!lib) {
         std::cerr << "[macky-core] ddraw presenter: cannot load " << path.UTF8String << ": "
                   << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";

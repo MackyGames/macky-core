@@ -3,6 +3,7 @@
 #include "x86_shims_locale.hpp"
 #include "macky/host_dialog.hpp"
 #include "macky/dev_console.hpp"
+#include "macky/mac_metadata.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -497,6 +498,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         // MEM_RELEASE of a VirtualAlloc reservation in the main window goes back to the free list;
         // one committed at an explicit address outside it is gone. Either way its pages read as
         // zero if allocated again.
+        if ((type & 0x8000u) != 0) exec.DropMemoryModules(addr);
         if ((type & 0x8000u) != 0 && !exec.VirtualReleaseRegion(addr)) {
             bool found = false;
             for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {
@@ -2709,8 +2711,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         const size_t dots = st.entries.size();
         for (const auto& entry : std::filesystem::directory_iterator(resolved_dir, ec)) {
             const std::string fname = entry.path().filename().string();
-            if (fname.rfind("._", 0) == 0 || fname == ".DS_Store") continue;
-            if (!match_wildcard_ci(file_pat, fname)) continue;
+            if (!match_wildcard_ci(file_pat, fname) || IsMacMetadataFile(resolved_dir, fname)) continue;
             const bool is_dir = entry.is_directory(ec);
             const uint64_t fsz = is_dir ? 0ull : static_cast<uint64_t>(entry.file_size(ec));
             FindEntry fe{fname, is_dir, fsz};
@@ -3369,10 +3370,12 @@ constexpr uint32_t kCtxEdi = 0x9Cu, kCtxEsi = 0xA0u, kCtxEbx = 0xA4u, kCtxEdx = 
 constexpr uint32_t kCtxEbp = 0xB4u, kCtxEip = 0xB8u, kCtxSegCs = 0xBCu, kCtxEFlags = 0xC0u, kCtxEsp = 0xC4u, kCtxSegSs = 0xC8u;
 constexpr uint32_t kContextSize = 0x2CCu;
 constexpr uint32_t kExceptionRecordSize = 0x50u;
-// Dispatch block below the caller's ESP: CONTEXT, EXCEPTION_RECORD, DispatcherContext.
+// Dispatch block below the caller's ESP: CONTEXT, EXCEPTION_RECORD, DispatcherContext, sentinel.
 constexpr uint32_t kSehRecordOff = 0x2D0u;
 constexpr uint32_t kSehDispatcherOff = 0x320u;
+constexpr uint32_t kSehSentinelOff = 0x324u; // 12-byte EXCEPTION_REGISTRATION_RECORD + Establisher
 constexpr uint32_t kSehBlockSize = 0x340u;
+constexpr uint32_t kMaxSehDepth = 4096u;
 
 uint32_t PackEflags(const HybridCpuState& cpu) { // as PUSHFD
     return 0x00000202u | (cpu.cf ? 1u : 0u) | (cpu.pf ? 4u : 0u) | (cpu.af ? 0x10u : 0u) | (cpu.zf ? 0x40u : 0u) |
@@ -3437,6 +3440,21 @@ void LogCxxThrow(X86HybridExecutor& exec, uint32_t args_ptr, uint32_t ret_va) {
     std::fprintf(stderr, "  [throw] obj=0x%08x words=%08x %08x %08x ret=0x%08x\n", obj, w0, w1, w2, ret_va);
     if (w1) std::fprintf(stderr, "  [throw] str@w1='%s'\n", exec.ReadGuestCString(w1).substr(0, 120).c_str());
 }
+void UnlinkSehSentinel(X86HybridExecutor& exec, uint32_t sentinel) {
+    if (!sentinel) return;
+    uint32_t prev = 0, cur = kSehChainEnd;
+    if (!exec.ReadGuestU32(kSehTebBase, cur)) return;
+    for (uint32_t steps = 0; steps < kMaxSehDepth && cur != kSehChainEnd && cur != 0; ++steps) {
+        uint32_t next = kSehChainEnd;
+        if (!exec.ReadGuestU32(cur, next)) return;
+        if (cur == sentinel) {
+            exec.WriteGuestU32(prev ? prev : kSehTebBase, next);
+            return;
+        }
+        prev = cur;
+        cur = next;
+    }
+}
 } // namespace
 
 void X86HybridExecutor::SehFail(const std::string& why) {
@@ -3469,6 +3487,10 @@ void X86HybridExecutor::SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t 
     uint32_t code = 0;
     ReadGuestU32(w.record, code);
     if (w.unwind) {
+        if (node == 0) {
+            SehFail("SEH node 0x00000000 is invalid during RtlUnwind (code " + Hex32(code) + ")");
+            return;
+        }
         if (node == w.target_frame) { // reached (or 0xFFFFFFFF: everything unwound)
             SehResume(cpu, w);
             return;
@@ -3489,10 +3511,26 @@ void X86HybridExecutor::SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t 
                 Hex32(w.ret_va) + ": no SEH handler in the fs:[0] chain took it");
         return;
     }
+    if (w.visited && (!w.visited->insert(node).second || w.visited->size() > kMaxSehDepth)) {
+        SehFail("SEH chain cycle or overflow at node " + Hex32(node) + " (code " + Hex32(code) + ")");
+        return;
+    }
     uint32_t handler = 0;
     if ((node & 3u) != 0 || !ReadGuestU32(node + 4u, handler) || handler == 0) {
         SehFail("SEH node " + Hex32(node) + " is invalid (code " + Hex32(code) + ")");
         return;
+    }
+    // Install an ntdll-style sentinel frame around the guest handler (RtlpExecuteHandler2):
+    // MSVC's _UnwindNestedFrames saves fs:[0] before RtlUnwind and re-links it around TargetFrame
+    // while the catch block runs. Without this sentinel, fs:[0] is a game node that gets linked
+    // onto itself on nested C++ exceptions.
+    if (w.sentinel) {
+        uint32_t head = kSehChainEnd;
+        ReadGuestU32(kSehTebBase, head);
+        WriteGuestU32(w.sentinel + 0u, head);
+        WriteGuestU32(w.sentinel + 4u, w.unwind ? seh_collided_tramp_ : seh_nested_tramp_);
+        WriteGuestU32(w.sentinel + 8u, node);
+        WriteGuestU32(kSehTebBase, w.sentinel);
     }
     WriteGuestU32(w.dispatcher, 0u);
     CallGuest(handler, {w.record, node, w.context, w.dispatcher}, [w, node](HybridCpuState& c, X86HybridExecutor& e) {
@@ -3500,10 +3538,16 @@ void X86HybridExecutor::SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t 
     });
 }
 
-void X86HybridExecutor::SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition) {
+void X86HybridExecutor::SehAfterHandler(HybridCpuState& cpu, SehWalk w, uint32_t node, uint32_t disposition) {
+    UnlinkSehSentinel(*this, w.sentinel);
     uint32_t flags = 0, next = kSehChainEnd;
     ReadGuestU32(w.record + 4, flags);
     if (!w.unwind) {
+        if (w.nested_frame == node) {
+            flags &= ~kExceptionNestedCall;
+            WriteGuestU32(w.record + 4u, flags);
+            w.nested_frame = 0;
+        }
         switch (disposition) {
         case 0: // ExceptionContinueExecution
             if (flags & kExceptionNoncontinuable) {
@@ -3512,11 +3556,20 @@ void X86HybridExecutor::SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, u
             }
             SehResume(cpu, w);
             return;
-        case 2: // ExceptionNestedException: only ntdll's own frames return it; search on
-            WriteGuestU32(w.record + 4, flags | kExceptionNestedCall);
+        case 2: { // ExceptionNestedException: sentinel frame from an outer search pass
+            flags |= kExceptionNestedCall;
+            WriteGuestU32(w.record + 4u, flags);
+            uint32_t nested_est = 0;
+            ReadGuestU32(w.dispatcher, nested_est);
+            if (nested_est > w.nested_frame) w.nested_frame = nested_est;
             [[fallthrough]];
+        }
         case 1: // ExceptionContinueSearch
             ReadGuestU32(node, next);
+            if (next != kSehChainEnd && next != 0 && IsInGuestStack(node) && IsInGuestStack(next) && next <= node) {
+                SehFail("SEH chain out of order: node " + Hex32(node) + " -> " + Hex32(next) + " (STATUS_BAD_STACK)");
+                return;
+            }
             SehStep(cpu, w, next);
             return;
         default:
@@ -3533,6 +3586,10 @@ void X86HybridExecutor::SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, u
     }
     ReadGuestU32(frame, next);
     WriteGuestU32(kSehTebBase, next); // RtlpUnlinkHandler: fs:[0] = frame->Next
+    if (next != kSehChainEnd && next != 0 && IsInGuestStack(frame) && IsInGuestStack(next) && next <= frame) {
+        SehFail("SEH unwind chain out of order: node " + Hex32(frame) + " -> " + Hex32(next) + " (STATUS_BAD_STACK)");
+        return;
+    }
     SehStep(cpu, w, next);
 }
 
@@ -3540,6 +3597,42 @@ void X86HybridExecutor::RegisterSehShims() {
     seh_fail_tramp_ = RegisterSyntheticTrampoline("__macky_seh_unhandled", [](HybridCpuState&, X86HybridExecutor& exec) -> bool {
         std::fprintf(stderr, "[x86 SEH] %s\n", exec.seh_fail_msg_.c_str());
         return false;
+    });
+    // ntdll!RtlpExceptionHandler: nested search sentinel (ExceptionNestedException, *disp = establisher).
+    seh_nested_tramp_ = RegisterSyntheticTrampoline("__macky_seh_nested", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t rec = 0, frame = 0, disp = 0;
+        if (!exec.ReadGuestU32(cpu.regs[4] + 0u, rec) || !exec.ReadGuestU32(cpu.regs[4] + 4u, frame) ||
+            !exec.ReadGuestU32(cpu.regs[4] + 12u, disp))
+            return false;
+        uint32_t flags = 0;
+        exec.ReadGuestU32(rec + 4u, flags);
+        if (flags & (kExceptionUnwinding | kExceptionExitUnwind)) {
+            cpu.regs[0] = 1u; // ExceptionContinueSearch during RtlUnwind
+            return true;
+        }
+        uint32_t establisher = 0;
+        exec.ReadGuestU32(frame + 8u, establisher);
+        if (disp) exec.WriteGuestU32(disp, establisher);
+        cpu.regs[0] = 2u; // ExceptionNestedException
+        return true;
+    });
+    // ntdll!RtlpUnwindHandler: collided unwind sentinel (ExceptionCollidedUnwind, *disp = establisher).
+    seh_collided_tramp_ = RegisterSyntheticTrampoline("__macky_seh_collided", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t rec = 0, frame = 0, disp = 0;
+        if (!exec.ReadGuestU32(cpu.regs[4] + 0u, rec) || !exec.ReadGuestU32(cpu.regs[4] + 4u, frame) ||
+            !exec.ReadGuestU32(cpu.regs[4] + 12u, disp))
+            return false;
+        uint32_t flags = 0;
+        exec.ReadGuestU32(rec + 4u, flags);
+        if (!(flags & (kExceptionUnwinding | kExceptionExitUnwind))) {
+            cpu.regs[0] = 1u; // ExceptionContinueSearch during normal exception dispatch
+            return true;
+        }
+        uint32_t establisher = 0;
+        exec.ReadGuestU32(frame + 8u, establisher);
+        if (disp) exec.WriteGuestU32(disp, establisher);
+        cpu.regs[0] = 3u; // ExceptionCollidedUnwind
+        return true;
     });
 
     // RaiseException(code, flags, nargs, args): ExceptionRecord and CONTEXT below the caller's
@@ -3559,7 +3652,9 @@ void X86HybridExecutor::RegisterSehShims() {
         w.context = base;
         w.record = base + kSehRecordOff;
         w.dispatcher = base + kSehDispatcherOff;
+        w.sentinel = base + kSehSentinelOff;
         w.ret_va = ret_va;
+        w.visited = std::make_shared<std::unordered_set<uint32_t>>();
         WriteSehContext(exec, w.context, cpu, ret_va, caller_esp);
         std::vector<uint8_t> rec(kExceptionRecordSize, 0);
         const uint32_t n = args_ptr ? std::min(nargs, kExceptionMaximumParameters) : 0u;
@@ -3592,8 +3687,10 @@ void X86HybridExecutor::RegisterSehShims() {
         w.unwind = true;
         w.context = base;
         w.dispatcher = base + kSehDispatcherOff;
+        w.sentinel = base + kSehSentinelOff;
         w.target_frame = target;
         w.ret_va = ret_va;
+        w.visited = std::make_shared<std::unordered_set<uint32_t>>();
         HybridCpuState snap = cpu;
         snap.regs[0] = retval;
         WriteSehContext(exec, w.context, snap, ret_va, caller_esp);
@@ -3683,4 +3780,19 @@ void X86HybridExecutor::RegisterChangeNotificationShims() {
     });
 }
 
+void UnlinkSehSentinel(X86HybridExecutor& exec, uint32_t sentinel) {
+    if (!sentinel) return;
+    uint32_t prev = 0, cur = kSehChainEnd;
+    if (!exec.ReadGuestU32(kSehTebBase, cur)) return;
+    for (uint32_t steps = 0; steps < kMaxSehDepth && cur != kSehChainEnd && cur != 0; ++steps) {
+        uint32_t next = kSehChainEnd;
+        if (!exec.ReadGuestU32(cur, next)) return;
+        if (cur == sentinel) {
+            exec.WriteGuestU32(prev ? prev : kSehTebBase, next);
+            return;
+        }
+        prev = cur;
+        cur = next;
+    }
+}
 } // namespace macky

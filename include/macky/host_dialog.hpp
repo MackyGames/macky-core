@@ -10,6 +10,7 @@
 // The decoding / policy / text conversion are plain C++ (unit tested); only ShowNativeAlert needs AppKit.
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,6 +58,11 @@ std::string GuestUtf16ToUtf8(const std::u16string& s);
 // Safe to call from any thread. Returns the Win32 ID.
 int HostMessageBox(const std::string& text_utf8, const std::string& caption_utf8, uint32_t utype,
                    const char* policy_override = nullptr);
+
+// The game's own app may answer some messages itself and say them on its screen: `fn` returns the Win32 ID, or 0 to
+// show the dialog as usual. Called from the thread of the guest; set it before the guest runs, empty to remove it.
+using MessageBoxFilter = std::function<int(const std::string& text_utf8, const std::string& caption_utf8, uint32_t utype)>;
+void SetMessageBoxFilter(MessageBoxFilter fn);
 
 // Native modal alert (host_dialog.mm). Blocks the caller until the user answers; runs the alert on
 // the main thread. Returns the chosen button ID.

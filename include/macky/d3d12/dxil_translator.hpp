@@ -42,6 +42,53 @@ struct DxilVertexInput {
     uint32_t attribute = 0;
 };
 
+// One element of the PSO's input layout, as the stage-in function of an emulated pipeline needs it
+// (D3D12_INPUT_ELEMENT_DESC with the semantic name as SemanticHash, d3d12_pso_list.hpp).
+struct DxilInputElement {
+    uint32_t semantic_hash = 0;
+    uint32_t semantic_index = 0;
+    uint32_t format = 0;          // DXGI_FORMAT (IRFormat has the same values)
+    uint32_t slot = 0;
+    uint32_t offset = 0;          // resolved (no D3D12_APPEND_ALIGNED_ELEMENT)
+    uint32_t per_instance = 0;
+    uint32_t step_rate = 0;
+};
+
+// Geometry and tessellation emulation (Metal Shader Converter): a PSO with HS/DS/GS runs as a
+// Metal mesh pipeline, VS in the object stage (plus the hull stage), DS or GS in the mesh stage
+// (metal_irconverter.h IRCompilerEnableGeometryAndTessellationEmulation; manual 4.0, "Emulating
+// geometry and tessellation pipelines"). Every stage of such a PSO is converted in this mode; it is
+// part of the cache key, so the plain and the emulated conversion of one DXIL never mix.
+struct DxilEmulation {
+    uint32_t input_topology = 0;                 // IRInputTopology: 1 point, 2 line, 3 triangle, 4 patch
+    std::vector<DxilInputElement> input_layout;  // vertex stage: the PSO input layout (stage-in function)
+};
+
+// What the emulated pipeline and its draws need from the converter's reflection (all stages share
+// the struct; only the fields of the translated stage are set). Fixed layout: written to the cache.
+struct DxilEmulationInfo {
+    uint32_t vs_output_size = 0;                // IRVSInfo vertex_output_size_in_bytes
+    uint32_t gs_input_primitive = 0;            // IRInputPrimitive
+    uint32_t gs_max_input_prims_per_mesh_tg = 0;
+    uint32_t gs_instance_count = 0;
+    uint32_t hs_input_control_points = 0;
+    uint32_t hs_output_control_points = 0;
+    uint32_t hs_output_control_point_size = 0;
+    uint32_t hs_patches_per_object_tg = 0;
+    uint32_t hs_object_threads_per_patch = 0;
+    uint32_t hs_domain = 0;                     // IRTessellatorDomain
+    uint32_t hs_partitioning = 0;               // IRTessellatorPartitioning
+    uint32_t hs_output_primitive = 0;           // IRTessellatorOutputPrimitive
+    uint32_t hs_patch_constants_size = 0;
+    float hs_max_tessellation_factor = 0.0f;
+    uint32_t ds_domain = 0;
+    uint32_t ds_max_input_prims_per_mesh_tg = 0;
+    uint32_t ds_input_control_points = 0;
+    uint32_t ds_input_control_point_size = 0;
+    uint32_t ds_patch_constants_size = 0;
+};
+static_assert(sizeof(DxilEmulationInfo) == 19 * 4, "DxilEmulationInfo is cached as raw words");
+
 struct DxilTranslation {
     bool ok = false;
     std::string error;              // why it failed (translator unavailable, converter diagnostic)
@@ -54,6 +101,13 @@ struct DxilTranslation {
     uint64_t dxil_hash = 0;         // FNV-1a of the DXIL bytes alone (content hash, list files)
     std::vector<DxilVertexInput> vertex_inputs;   // vertex stage only
     uint32_t threadgroup_size[3] = {0, 0, 0};     // compute stage only: [numthreads] (reflection)
+    // Emulated conversions (TranslateEmulated) only. `entry` is then the function the pipeline
+    // takes: "<VS entry>.dxil_irconverter_object_shader", "irconverter_hull_shader" (its library
+    // also holds "irconverter_tessellator"), "irconverter_dxil_domain_shader" (also holds the
+    // passthrough mesh functions) or the GS entry.
+    bool emulated = false;
+    DxilEmulationInfo emulation;
+    std::vector<uint8_t> stage_in_metallib;       // vertex stage: "irconverter_stage_in_shader"
 };
 
 class DxilTranslator {
@@ -70,6 +124,15 @@ public:
     // Thread-safe: the pipeline prepare step translates from several threads at once.
     virtual DxilTranslation Translate(const uint8_t* dxil, size_t size, DxilShaderStage stage,
                                       const RootSignatureDesc* root_signature) = 0;
+    // The same conversion for a stage of a PSO with HS/DS/GS (DxilEmulation). Thread-safe.
+    // Default: fails (a translator without geometry/tessellation emulation).
+    virtual DxilTranslation TranslateEmulated(const uint8_t* dxil, size_t size, DxilShaderStage stage,
+                                              const RootSignatureDesc* root_signature, const DxilEmulation& emu) {
+        (void)dxil, (void)size, (void)stage, (void)root_signature, (void)emu;
+        DxilTranslation t;
+        t.error = t.reason = "geometry/tessellation emulation not available in this translator";
+        return t;
+    }
     // The cache key Translate gives the same arguments (DxilTranslation::hash) without translating:
     // the prepare step names its work and its verdicts with it, so what it prepares is exactly what
     // the game asks for later. 0 when the translator has no cache (or the root signature does not

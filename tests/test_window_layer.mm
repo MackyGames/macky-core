@@ -11,6 +11,7 @@
 #include "macky/x86_hybrid.hpp"
 
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <SDL2/SDL.h>
@@ -22,6 +23,13 @@
 #include <iostream>
 #include <string>
 #include <unistd.h>
+
+static void TestLauncherFrame() {
+    macky::LauncherFrame f;
+    assert(macky::ParseLauncherFrame("-120.5 80 860 600", f) && f.x == -120.5 && f.y == 80 && f.w == 860 && f.h == 600);
+    for (const char* bad : {"", "1 2 3", "1 2 860 600 5", "1 2 860 nan", "1 2 0 600", "1 2 860 -600", "a b c d"}) assert(!macky::ParseLauncherFrame(bad, f));
+    assert(!macky::ParseLauncherFrame(nullptr, f) && f.w == 860); // a bad value changes nothing
+}
 
 static void TestMapping() {
     using macky::present::MapWindowPointToGame;
@@ -203,6 +211,7 @@ static void TestDecision() {
 }
 
 int main() {
+    TestLauncherFrame();
     TestMapping();
     TestAspectFit();
     TestSameShapeFills();
@@ -229,6 +238,16 @@ int main() {
     assert(layer);
     assert(macky::FindWindowMetalLayer(w) == layer);
     assert(macky::FindWindowMetalLayer(w) == layer); // idempotent
+    // A loading screen over the game's view (loading_overlay.mm) is never taken for it, even when it is found first.
+    Class cover = NSClassFromString(@"MackyLoadingView");
+    if (!cover) objc_registerClassPair(cover = objc_allocateClassPair([NSView class], "MackyLoadingView", 0));
+    NSView* wall = [[cover alloc] initWithFrame:NSMakeRect(0, 0, 64, 48)];
+    wall.wantsLayer = YES;
+    wall.layer = [CAMetalLayer layer];
+    NSView* content = ((NSView*)((__bridge CAMetalLayer*)layer).delegate).window.contentView;
+    [content addSubview:wall positioned:NSWindowBelow relativeTo:nil];
+    assert(macky::FindWindowMetalLayer(w) == layer);
+    [wall removeFromSuperview];
     // The SDL view is the layer's delegate and reaches the window: the hidden-window detection needs both.
     CAMetalLayer* cl = (__bridge CAMetalLayer*)layer;
     assert([cl.delegate isKindOfClass:[NSView class]]);
@@ -274,6 +293,28 @@ int main() {
         rmdir(dir);
         unsetenv("MACKY_PANTALLA_COMPLETA");
         assert(!macky::StartInNativeFullscreenIfWanted(w, "", -1)); // nothing asked: stays a window
+    }
+    // The game asks for another size: applied in a window, refused in native full screen (the style bit is faked, so
+    // the test never takes over the screen). Applied there, the picture stays in a corner of the screen.
+    {
+        int ww = 0, wh = 0;
+        assert(macky::ResizeWindowForGame(w, 128, 96));
+        SDL_GetWindowSize(w, &ww, &wh);
+        assert(ww == 128 && wh == 96);
+        assert(!macky::ResizeWindowForGame(w, 0, 96) && !macky::ResizeWindowForGame(nullptr, 128, 96));
+        Class real = object_getClass(nsw);
+        Class full = objc_allocateClassPair(real, "MackyTestFullscreenWindow", 0);
+        const SEL sel = @selector(styleMask);
+        const NSUInteger mask = nsw.styleMask | NSWindowStyleMaskFullScreen;
+        class_addMethod(full, sel, imp_implementationWithBlock(^NSUInteger(id) { return mask; }),
+                        method_getTypeEncoding(class_getInstanceMethod(real, sel)));
+        objc_registerClassPair(full);
+        object_setClass(nsw, full);
+        assert(macky::WindowInNativeFullscreen(w));
+        assert(!macky::ResizeWindowForGame(w, 64, 48));
+        object_setClass(nsw, real);
+        SDL_GetWindowSize(w, &ww, &wh);
+        assert(ww == 128 && wh == 96);
     }
     SDL_Metal_DestroyView(view);
     assert(macky::FindWindowMetalLayer(w) == nullptr);

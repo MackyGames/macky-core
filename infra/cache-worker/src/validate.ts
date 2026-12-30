@@ -4,6 +4,7 @@
 export const FORMAT_VERSION = 1;
 export const MAX_PSO_LINES = 800;
 export const MAX_PSO_LINE_BYTES = 600;
+export const MAX_D3D12_LINE_BYTES = 2400; // 236 state words of up to 8 digits, 7 hashes
 export const MAX_ADDRS = 100_000;
 export const MAX_EDGES = 20_000;
 export const MAX_DECOMPRESSED = 1 << 20; // per compressed stream
@@ -88,6 +89,81 @@ export function validatePsoLine(line: string): void {
   if (flat > 1n || samples === 0n || samples > 8n || streamMask >> BigInt(GPU_MAX_STREAMS) !== 0n) throw new Invalid("campos fuera de rango");
 }
 
+// ---- D1: Direct3D 12 lines (macky-core/include/macky/d3d12/d3d12_pso_key.hpp) ----
+const D3D12_ELEMENTS = 16;
+const ANY = 0xffffffff; // bit masks, signed numbers and floats
+const times = (n: number, v: number[]): number[] => Array.from({ length: n }, () => v).flat();
+// The largest value of each state word, in the order of D3D12PsoState (StateLimits in d3d12_pso_key.cpp).
+const D3D12_LIMITS = [
+  1, 4, 8, // compute, topology type, render targets
+  ...times(9, [0xff]), // formats of the targets and of the depth buffer
+  32, ANY, ANY, 1, 1, // samples, quality, mask, flags
+  ...times(8, [1, 0xff, 0xff, 5, 0xff, 0xff, 5, 0xf, 1, 15]), // blend of each target
+  3, 3, 1, ANY, ANY, ANY, 1, 1, 1, 16, 1, // rasterizer
+  1, 1, 8, 1, 0xff, 0xff, // depth, stencil
+  ...times(8, [8]), // stencil operations and functions
+  2, D3D12_ELEMENTS, // strip cut, input elements
+  ...times(D3D12_ELEMENTS, [ANY, 0xff, 0xff, 31, 0xffff, 1, 0xffff]),
+];
+const TARGETS = 2, FORMATS = 3, INDEPENDENT_BLEND = 16, BLEND = 17, BLEND_WORDS = 10, DEPTH = 108, STENCIL = 111, ELEMENT_COUNT = 123, ELEMENTS = 124, ELEMENT_WORDS = 7;
+const CANONICAL_HEX_RE = /^(0|[1-9a-f][0-9a-f]{0,15})$/;
+
+// 64-bit FNV-1a in 16-bit limbs: BigInt would take most of the free plan's CPU time on a full upload.
+function fnv64(s: string): string {
+  let a = 0x2325, b = 0x8422, c = 0x9ce4, d = 0xcbf2; // low to high
+  for (let i = 0; i < s.length; i++) {
+    a ^= s.charCodeAt(i);
+    // times 0x100000001b3 = 2^40 + 0x1b3
+    const p = a * 0x1b3, q = b * 0x1b3 + (p >>> 16), r = c * 0x1b3 + ((a << 8) & 0xffff) + (q >>> 16);
+    const t = d * 0x1b3 + ((b << 8) & 0xffff) + (a >>> 8) + (r >>> 16);
+    a = p & 0xffff; b = q & 0xffff; c = r & 0xffff; d = t & 0xffff;
+  }
+  return ((BigInt(d) << 48n) | (BigInt(c) << 32n) | (BigInt(b) << 16n) | BigInt(a)).toString(16);
+}
+
+function canonical(s: string): string {
+  if (!CANONICAL_HEX_RE.test(s)) throw new Invalid("hex D1 invalido");
+  return s;
+}
+
+// Same validation as macky::d3d12::ParseShareablePsoLine: the exact text FormatPsoKey writes for a normalized key, with every
+// field in range.
+export function validateD3D12Line(line: string): void {
+  if (line.length > MAX_D3D12_LINE_BYTES || /[^\x20-\x7e\t]/.test(line)) throw new Invalid("linea D1 con caracteres no validos");
+  const at = line.lastIndexOf("\t") + 1;
+  if (at === 0 || fnv64(line.slice(0, at)) !== line.slice(at)) throw new Invalid("checksum D1 incorrecto");
+  const f = line.slice(0, at - 1).split("\t");
+  if (f.length !== 5 || f[0] !== "D1" || (f[1] !== "g" && f[1] !== "c")) throw new Invalid("formato D1 incorrecto");
+  const shaders = f[2].split(",").map(canonical);
+  canonical(f[3]);
+  if (shaders.length !== 5 || shaders[0] === "0") throw new Invalid("shaders D1");
+  const words = f[4] === "-" ? [] : f[4].split(".");
+  if (words.length > D3D12_LIMITS.length || words[words.length - 1] === "0") throw new Invalid("estado D1");
+  const w = new Array<number>(D3D12_LIMITS.length).fill(0);
+  words.forEach((s, i) => {
+    w[i] = parseInt(canonical(s), 16);
+    if (w[i] > D3D12_LIMITS[i]) throw new Invalid("campos D1 fuera de rango");
+  });
+  const zero = (from: number, n: number): boolean => w.slice(from, from + n).every((v) => v === 0);
+  let normal: boolean;
+  if (f[1] === "c") {
+    normal = f[4] === "1" && shaders.slice(1).every((s) => s === "0");
+  } else {
+    // NormalizePsoState: what no pipeline reads is zero, and every target blends as the first one.
+    normal = w[0] === 0 && w[INDEPENDENT_BLEND] === 0 && (w[DEPTH] === 1 || zero(DEPTH + 1, 2)) && (w[STENCIL] === 1 || zero(STENCIL + 1, 10));
+    for (let i = 0; i < 8; i++) {
+      const b = BLEND + i * BLEND_WORDS;
+      if (i >= w[TARGETS]) normal &&= zero(b, BLEND_WORDS) && w[FORMATS + i] === 0;
+      else normal &&= (w[b] === 1 || zero(b + 1, 6)) && (w[b + 8] === 1 || w[b + 9] === 0) && w.slice(b, b + BLEND_WORDS).every((v, j) => v === w[BLEND + j]);
+    }
+    for (let i = 0; i < D3D12_ELEMENTS; i++) {
+      const e = ELEMENTS + i * ELEMENT_WORDS;
+      normal &&= i >= w[ELEMENT_COUNT] ? zero(e, ELEMENT_WORDS) : w[e + 5] === 1 || w[e + 6] === 0;
+    }
+  }
+  if (!normal) throw new Invalid("estado D1 sin normalizar");
+}
+
 function exactKeys(o: Record<string, unknown>, allowed: string[], required: string[]): void {
   for (const k of Object.keys(o)) if (!allowed.includes(k)) throw new Invalid("campo desconocido: " + k.slice(0, 32));
   for (const k of required) if (!(k in o)) throw new Invalid("falta " + k);
@@ -110,8 +186,9 @@ export function validateShape(raw: unknown): Upload {
     if (!Array.isArray(raw.pso) || raw.pso.length > MAX_PSO_LINES) throw new Invalid("pso invalido");
     const seen = new Set<string>();
     for (const l of raw.pso) {
-      if (typeof l !== "string") throw new Invalid("linea P2 no es texto");
-      validatePsoLine(l);
+      if (typeof l !== "string") throw new Invalid("linea de pipeline no es texto");
+      if (l.startsWith("D1\t")) validateD3D12Line(l);
+      else validatePsoLine(l);
       seen.add(l);
     }
     pso = [...seen];

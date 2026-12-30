@@ -2,7 +2,7 @@
 
 // The boot screen (boot_screen.hpp) shown through the host's own D3D9 device, taken from sims2-mac (2026-12-09).
 // The screen is drawn on the CPU (tens of MB at Retina size): Draw() redraws only when the text or the progress
-// changes, and the pulse animates at most ~20 times per second; it presents every call.
+// changes, and the pulse animates at most ~20 times per second (~30 when State::time_s runs); it presents every call.
 
 #include "macky/boot_screen.hpp"
 #include "macky/d3d9.hpp"

@@ -47,7 +47,9 @@ jobs:
       - name: Importer and repo-kit tests
         run: |
           python3 -I tests/test_import_friend_data.py "$RUNNER_TEMP/seedtools/macky_pso_seed"
+          python3 -I tests/test_import_reports.py
           python3 -I tests/test_repo_kit.py
+          python3 -I tests/test_release.py
       - name: GAMES in wrangler.toml parses
         run: python3 -I infra/cache-worker/scripts/sync_games.py --matrix
 
