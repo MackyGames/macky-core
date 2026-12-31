@@ -1361,6 +1361,107 @@ void TestLoadIconFromResources() {
     std::puts("[test_x64_user32_windows] LoadIconW from module resources (RT_GROUP_ICON / RT_ICON, PNG and DIB, shared) OK");
 }
 
+void TestLoadCursorFromResources() {
+    Guest g;
+    constexpr uint64_t kBase = 0x400000, kRsrc = 0x1000;
+    assert(g.ex.MapRegion(kBase, 0x8000, "cursor_module"));
+    auto w16 = [&](uint64_t rva, uint16_t v) { g.ex.WriteMem(kBase + rva, &v, 2); };
+    auto w32 = [&](uint64_t rva, uint32_t v) { g.ex.WriteU32(kBase + rva, v); };
+    // PE32+ headers with resource directory at kRsrc.
+    w16(0, 0x5A4D);
+    w32(0x3C, 0x80);
+    w32(0x80, 0x00004550);
+    const uint64_t opt = 0x80 + 24;
+    w16(opt, 0x20B);
+    w32(opt + 108, 16);
+    w32(opt + 112 + 16, kRsrc);   // IMAGE_DIRECTORY_ENTRY_RESOURCE
+    w32(opt + 112 + 20, 0x1000);
+    auto dir = [&](uint32_t o, uint16_t named, std::vector<std::pair<uint32_t, uint32_t>> e) {
+        w16(kRsrc + o + 12, named);
+        w16(kRsrc + o + 14, static_cast<uint16_t>(e.size() - named));
+        for (size_t i = 0; i < e.size(); ++i) {
+            w32(kRsrc + o + 16 + 8 * i, e[i].first);
+            w32(kRsrc + o + 20 + 8 * i, e[i].second);
+        }
+    };
+    auto leaf = [&](uint32_t o, uint32_t rva, uint32_t size) { w32(kRsrc + o, rva); w32(kRsrc + o + 4, size); };
+    constexpr uint32_t D = 0x80000000u, S = 0x80000000u;
+    dir(0x000, 0, {{1, D | 0x100}, {12, D | 0x200}});                                  // RT_CURSOR, RT_GROUP_CURSOR
+    dir(0x100, 0, {{1, D | 0x300}, {2, D | 0x320}});                                   // cursor ids 1, 2
+    dir(0x300, 0, {{0x409, 0x400}});
+    dir(0x320, 0, {{0x409, 0x410}});
+    dir(0x200, 1, {{S | 0x600, D | 0x340}, {201, D | 0x360}, {202, D | 0x380}});       // "CROSSHAIR", 201, 202
+    dir(0x340, 0, {{0x409, 0x420}});
+    dir(0x360, 0, {{0x409, 0x420}});
+    dir(0x380, 0, {{0x409, 0x430}});
+    const std::u16string cname = u"CROSSHAIR";
+    w16(kRsrc + 0x600, static_cast<uint16_t>(cname.size()));
+    g.ex.WriteMem(kBase + kRsrc + 0x602, cname.data(), 2 * cname.size());
+    // Cursor 1: LOCALHEADER (hotspot 3, 5) + 16 x 16 32-bit DIB, color 0x11223344.
+    std::vector<uint8_t> dib(4 + 40 + 16 * 16 * 4 + 16 * 4, 0);
+    const uint16_t hot1[2] = {3, 5};
+    std::memcpy(dib.data(), hot1, 4);
+    const uint32_t hdr[4] = {40, 16, 32, 0x00200001};   // biSize, biWidth, biHeight, planes 1 | bitcount 32
+    std::memcpy(dib.data() + 4, hdr, 16);
+    for (int i = 0; i < 256; ++i) { const uint32_t c = 0x11223344; std::memcpy(dib.data() + 4 + 40 + 4 * i, &c, 4); }
+    g.ex.WriteMem(kBase + 0x2100, dib.data(), dib.size());
+    leaf(0x400, 0x2100, static_cast<uint32_t>(dib.size()));
+    // Cursor 2: LOCALHEADER (hotspot 7, 11) + 32 x 32 PNG.
+    const std::vector<uint8_t> png_body = MakePng32(32, 32, 0xC0D00000u);
+    std::vector<uint8_t> png(4 + png_body.size());
+    const uint16_t hot2[2] = {7, 11};
+    std::memcpy(png.data(), hot2, 4);
+    std::memcpy(png.data() + 4, png_body.data(), png_body.size());
+    g.ex.WriteMem(kBase + 0x3000, png.data(), png.size());
+    leaf(0x410, 0x3000, static_cast<uint32_t>(png.size()));
+    // RT_GROUP_CURSOR (type 2): 16-bit wWidth, 16-bit wHeight (2 * pixel height), planes, bitCount, bytes, id.
+    struct CurEntry { uint16_t w, h, id; };
+    auto group = [&](uint32_t rva, std::vector<CurEntry> e) {
+        w16(rva, 0); w16(rva + 2, 2); w16(rva + 4, static_cast<uint16_t>(e.size()));
+        for (size_t i = 0; i < e.size(); ++i) {
+            const uint32_t p = rva + 6 + 14 * static_cast<uint32_t>(i);
+            w16(p, e[i].w);
+            w16(p + 2, e[i].h);
+            w16(p + 4, 1);
+            w16(p + 6, 32);
+            w32(p + 8, 1000);
+            w16(p + 12, e[i].id);
+        }
+        return 6 + 14 * static_cast<uint32_t>(e.size());
+    };
+    leaf(0x420, 0x2000, group(0x2000, {{16, 32, 1}, {32, 64, 2}}));
+    leaf(0x430, 0x2080, group(0x2080, {{16, 32, 1}}));
+
+    const uint64_t h = g.U("LoadCursorW", {kBase, 201});
+    assert(h != 0);
+    assert(g.U("LoadCursorW", {kBase, 201}) == h);                  // LR_SHARED
+    assert(g.U("LoadCursorW", {kBase, g.W(u"#201")}) == h);
+    const uint64_t h_named = g.U("LoadCursorW", {kBase, g.W(u"CROSSHAIR")});
+    assert(h_named != 0);
+    assert(g.U("LoadCursorW", {kBase, g.W(u"crossHair")}) == h_named);
+    auto img = g.win->cursor.Image(h);
+    assert(img && !img->is_icon && img->image.width == 32 && img->image.height == 32);
+    assert(img->image.hot_x == 7 && img->image.hot_y == 11);
+    assert(img->image.rgba[0] == 0xC0 && img->image.rgba[1] == 0xD0);
+    const uint64_t h16 = g.U("LoadCursorW", {kBase, 202});
+    auto img16 = g.win->cursor.Image(h16);
+    assert(h16 && h16 != h && img16 && !img16->is_icon && img16->image.width == 16 && img16->image.height == 16);
+    assert(img16->image.hot_x == 3 && img16->image.hot_y == 5 && img16->xor_bgra[0] == 0x11223344u);
+    g.U("SetCursor", {h});
+    assert(g.win->cursor.Current() == h);
+    // Errors as FindResource sets them.
+    assert(g.U("LoadCursorW", {kBase, 999}) == 0 && g.LastError() == 1814);              // ERROR_RESOURCE_NAME_NOT_FOUND
+    assert(g.U("LoadCursorW", {kBase, g.W(u"NOPE")}) == 0 && g.LastError() == 1814);
+    assert(g.U("LoadCursorW", {0, 999}) == 0 && g.LastError() == 1814);                   // not a system cursor
+    assert(g.U("LoadCursorW", {0, 0x7F00}) != 0);                                         // IDC_ARROW
+    dir(0x000, 0, {{1, D | 0x100}});   // drop RT_GROUP_CURSOR
+    assert(g.U("LoadCursorW", {kBase, 203}) == 0 && g.LastError() == 1813);              // ERROR_RESOURCE_TYPE_NOT_FOUND
+    w32(opt + 112 + 16, 0);   // no resource section
+    assert(g.U("LoadCursorW", {kBase, 204}) == 0 && g.LastError() == 1812);              // ERROR_RESOURCE_DATA_NOT_FOUND
+    assert(g.U("LoadCursorW", {kBase, 201}) == h);   // already loaded: still the shared handle
+    std::puts("[test_x64_user32_windows] LoadCursorW from module resources (RT_GROUP_CURSOR / RT_CURSOR, PNG and DIB, hotspot, shared) OK");
+}
+
 } // namespace
 
 int main() {
@@ -1370,6 +1471,7 @@ int main() {
     TestDoubleClick();
     TestCursor();
     TestLoadIconFromResources();
+    TestLoadCursorFromResources();
     TestClipboard();
     TestClipboardViewerChain();
     TestMessageBoxAndSecurity();

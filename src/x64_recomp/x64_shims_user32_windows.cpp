@@ -199,8 +199,9 @@ struct State {
     struct LayeredAttrs { uint32_t key = 0, alpha = 0, flags = 0; };
     std::map<uint64_t, LayeredAttrs> layered;      // SetLayeredWindowAttributes
     std::unique_ptr<PrimaryRect> primary;
-    // LoadIconW is LR_SHARED: the same module + name hands back the same HICON.
+    // LoadIconW and LoadCursorW are LR_SHARED: the same module + name hands back the same handle.
     std::map<std::pair<uint64_t, std::string>, uint64_t> shared_icons;
+    std::map<std::pair<uint64_t, std::string>, uint64_t> shared_cursors;
 
     void LogOnce(const std::string& what) {
         std::lock_guard<std::mutex> lock(mu);
@@ -681,23 +682,31 @@ uint32_t FindModuleResource(const X64HybridExecutor& e, uint64_t base, uint32_t 
     return 0;
 }
 
-// LookupIconIdFromDirectoryEx(GRPICONDIR, fIcon TRUE, cx, cy, LR_DEFAULTCOLOR): the entry whose size
-// is closest to cx x cy (|dw| + |dh|; width / height 0 mean 256), then the one whose color depth is
-// closest to the screen's (32 bits). Wine user32/cursoricon.c CURSORICON_FindBestIcon (LoadIcon goes
-// through LR_DEFAULTSIZE: SM_CXICON x SM_CYICON) and CURSORICON_GetResIconEntry (0 = 256). 0: none.
-uint16_t BestIconId(const std::vector<uint8_t>& dir, uint32_t cx, uint32_t cy) {
+// LookupIconIdFromDirectoryEx(GRPICONDIR, fIcon, cx, cy, LR_DEFAULTCOLOR): the entry whose size
+// is closest to cx x cy (|dw| + |dh|; for icons type 1 width/height 0 mean 256; for cursors type 2
+// wWidth/wHeight are 16-bit and wHeight is doubled for XOR + AND masks), then the one whose color
+// depth is closest to the screen's (32 bits). Wine user32/cursoricon.c CURSORICON_FindBestIcon
+// (LR_DEFAULTSIZE: SM_CXICON x SM_CYICON / SM_CXCURSOR x SM_CYCURSOR) and CURSORICON_GetResIconEntry.
+// 0: none.
+uint16_t BestIconId(const std::vector<uint8_t>& dir, bool is_icon, uint32_t cx, uint32_t cy) {
     if (dir.size() < 6) return 0;
     const uint16_t type = static_cast<uint16_t>(dir[2] | (dir[3] << 8));
     const uint16_t count = static_cast<uint16_t>(dir[4] | (dir[5] << 8));
-    if (type != 1 || count == 0 || dir.size() < 6u + 14u * count) return 0;
+    const uint16_t expected_type = is_icon ? 1u : 2u;
+    if (type != expected_type || count == 0 || dir.size() < 6u + 14u * count) return 0;
     auto entry = [&](uint32_t i, uint32_t* w, uint32_t* h, uint32_t* bits, uint16_t* id) {
         const uint8_t* p = dir.data() + 6 + 14 * i;
-        *w = p[0] ? p[0] : 256u;
-        *h = p[1] ? p[1] : 256u;
         *bits = static_cast<uint32_t>(p[6] | (p[7] << 8));
-        if (*bits == 0 && p[2]) {   // wBitCount 0: from bColorCount
-            *bits = 1;
-            while ((1u << *bits) < p[2]) ++*bits;
+        if (is_icon) {
+            *w = p[0] ? p[0] : 256u;
+            *h = p[1] ? p[1] : 256u;
+            if (*bits == 0 && p[2]) {   // wBitCount 0: from bColorCount
+                *bits = 1;
+                while ((1u << *bits) < p[2]) ++*bits;
+            }
+        } else {
+            *w = static_cast<uint32_t>(p[0] | (p[1] << 8));
+            *h = static_cast<uint32_t>(p[2] | (p[3] << 8)) / 2u;
         }
         *id = static_cast<uint16_t>(p[12] | (p[13] << 8));
     };
@@ -1835,17 +1844,54 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, static_cast<uint64_t>(static_cast<int64_t>(c.s.w->cursor.Show(static_cast<uint32_t>(A(c, 0)) != 0))));
         return true;
     });
-    // HCURSOR LoadCursorW(hInstance, lpCursorName): system cursors (hInstance NULL, IDC_*).
+    // HCURSOR LoadCursorW(hInstance, lpCursorName): system cursors (hInstance NULL, IDC_*);
+    // otherwise the module's own cursor, as Windows does it: FindResource(RT_GROUP_CURSOR = 12,
+    // name), LookupIconIdFromDirectoryEx at SM_CXCURSOR x SM_CYCURSOR (32 x 32),
+    // FindResource(RT_CURSOR = 1, that id) and CreateIconFromResourceEx (LOCALHEADER hotspot + DIB
+    // or PNG image), shared (LR_SHARED: the same HCURSOR for the same module and name).
     reg("LoadCursorW", [A](Ctx& c) {
-        if (A(c, 0) == 0 && A(c, 1) <= 0xFFFF) {
-            const uint64_t h = c.s.w->cursor.LoadSystem(static_cast<uint32_t>(A(c, 1)));
+        if (A(c, 0) == 0) {
+            const uint64_t h = A(c, 1) <= 0xFFFF ? c.s.w->cursor.LoadSystem(static_cast<uint32_t>(A(c, 1))) : 0;
             if (!h) SetLastError(c.cpu, c.e, kErrorResourceNameNotFound);
             Ret(c.cpu, h);
             return true;
         }
-        c.s.LogOnce("pending: LoadCursorW from module resources");
-        SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
-        Ret(c.cpu, 0);
+        const ResName name = ResNameArg(c.e, A(c, 1));
+        const auto key = std::make_pair(A(c, 0), ResNameKey(name));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            auto it = c.s.shared_cursors.find(key);
+            if (it != c.s.shared_cursors.end()) { Ret(c.cpu, it->second); return true; }
+        }
+        auto fail = [&c](uint32_t err) {
+            SetLastError(c.cpu, c.e, err);
+            Ret(c.cpu, 0);
+            return true;
+        };
+        uint64_t va = 0;
+        uint32_t size = 0;
+        uint32_t err = FindModuleResource(c.e, A(c, 0), 12, name, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> dir(std::min<uint32_t>(size, 6u + 14u * 0xFFFFu));
+        if (dir.empty() || !c.e.ReadMem(va, dir.data(), dir.size())) return fail(kErrorResourceDataNotFound);
+        ResName cursor_res;
+        cursor_res.id = BestIconId(dir, /*is_icon=*/false, 32, 32);
+        if (!cursor_res.id) return fail(kErrorResourceNameNotFound);
+        err = FindModuleResource(c.e, A(c, 0), 1, cursor_res, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> bits(std::min<uint32_t>(size, 4u << 20));
+        auto cur = std::make_shared<DecodedWinCursor>();
+        if (bits.empty() || !c.e.ReadMem(va, bits.data(), bits.size()) ||
+            !DecodeIconResource(bits.data(), bits.size(), /*is_icon=*/false, *cur)) {
+            c.s.LogOnce("pending: LoadCursorW cursor image format not decoded (interlaced PNG?)");
+            return fail(kErrorInvalidData);
+        }
+        const uint64_t h = c.s.w->cursor.AddImage(std::move(cur));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            c.s.shared_cursors.emplace(key, h);
+        }
+        Ret(c.cpu, h);
         return true;
     });
     // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518)
@@ -1881,7 +1927,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         std::vector<uint8_t> dir(std::min<uint32_t>(size, 6u + 14u * 0xFFFFu));
         if (dir.empty() || !c.e.ReadMem(va, dir.data(), dir.size())) return fail(kErrorResourceDataNotFound);
         ResName icon;
-        icon.id = BestIconId(dir, 32, 32);
+        icon.id = BestIconId(dir, /*is_icon=*/true, 32, 32);
         if (!icon.id) return fail(kErrorResourceNameNotFound);
         err = FindModuleResource(c.e, A(c, 0), 3, icon, &va, &size);
         if (err) return fail(err);
