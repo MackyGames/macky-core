@@ -115,7 +115,7 @@ struct HelperProgress {
         run = PrepareRun(helper: helper)
         update = AppUpdate(helper: helper)
         run.say = { [weak self] run in self?.prepared(run) }
-        steamFolder = NSHomeDirectory() + "/Library/Application Support/MackyGames/\(game.folder)/GameFiles"
+        steamFolder = SteamLibraryLocator().defaultGameDirectory(installDir: game.resolvedSteamInstallDir)
         steamDownload.onFinished = { [weak self] folder in self?.adoptDownload(folder) }
     }
 
@@ -357,7 +357,7 @@ struct HelperProgress {
             var copy: GameCopy?
             await ask(["check", folder]) { line in if line.text("result") == "copy" { copy = GameCopy(line) } }
             guard let copy else { steamDownload.reset(); step = .notTheGame; return }
-            unpacked = folder  // it is moved to its place and the rest is deleted, like a .zip that was unpacked
+            // `folder` is the player's own Steam game directory: it is never `unpacked`, so it is never deleted.
             choose(copy)
             if step == .found { if art.isEmpty { await loadArt() } } else { forgetUnpacked() }
         }

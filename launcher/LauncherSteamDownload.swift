@@ -59,6 +59,61 @@ struct SteamDownloadTool {
     }
 }
 
+// MARK: Where Steam keeps its games
+
+/// Finds the player's Steam library, so a download lands in `steamapps/common/<installDir>` and Steam sees it as its own.
+struct SteamLibraryLocator {
+    var home: String = NSHomeDirectory()
+
+    var steamRoot: String { home + "/Library/Application Support/Steam" }
+    var libraryFoldersFile: String { steamRoot + "/steamapps/libraryfolders.vdf" }
+
+    /// The `"path"` entries of a `libraryfolders.vdf`, in order. VDF escapes `\` as `\\` and `"` as `\"`.
+    static func parseLibraryPaths(_ vdf: String) -> [String] {
+        var paths: [String] = []
+        for raw in vdf.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("\"path\"") else { continue }
+            let rest = line.dropFirst(6).drop { $0 == " " || $0 == "\t" }
+            guard rest.first == "\"" else { continue }
+            var value = "", escaped = false, closed = false
+            for c in rest.dropFirst() {
+                if escaped {
+                    value.append(c == "n" ? "\n" : c == "t" ? "\t" : c); escaped = false
+                } else if c == "\\" { escaped = true } else if c == "\"" { closed = true; break } else { value.append(c) }
+            }
+            if closed, !value.isEmpty { paths.append(value) }
+        }
+        return paths
+    }
+
+    /// Libraries listed by Steam, in order (empty when the file is missing or unreadable).
+    func libraries() -> [String] {
+        guard let text = try? String(contentsOfFile: libraryFoldersFile, encoding: .utf8) else { return [] }
+        return Self.parseLibraryPaths(text)
+    }
+
+    /// The library a new game goes to: the default one if listed and present, else the first listed that exists and is
+    /// writable (an unplugged SSD is skipped), else the default one.
+    func preferredLibrary() -> String {
+        let files = FileManager.default
+        let usable = libraries().filter { files.fileExists(atPath: $0) && files.isWritableFile(atPath: $0) }
+        if let own = usable.first(where: { URL(filePath: $0).standardizedFileURL.path == URL(filePath: steamRoot).standardizedFileURL.path }) { return own }
+        return usable.first ?? steamRoot
+    }
+
+    /// `<library>/steamapps/common/<installDir>`
+    func defaultGameDirectory(installDir: String) -> String {
+        preferredLibrary() + "/steamapps/common/" + installDir
+    }
+
+    /// Steam's folder name for a product: no `:` or `/` (the store's title "Age of Mythology: Retold" is installed in "Age of Mythology Retold").
+    static func installDirectory(named name: String) -> String {
+        let cleaned = name.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "/", with: " ")
+        return cleaned.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+    }
+}
+
 // MARK: The command
 
 struct SteamDownloadCommand {

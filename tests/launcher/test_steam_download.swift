@@ -101,6 +101,48 @@ echo "Total downloaded: 100 bytes"
         check(third.phase == .idle && !third.isBusy, "cancelled")
         try await Task.sleep(for: .milliseconds(300))
         check(third.phase == .idle, "cancel is not turned into a failure")
+        // Steam's own library: libraryfolders.vdf parsed, the default one and an external SSD.
+        let vdf = """
+        "libraryfolders"
+        {
+        \t"0"
+        \t{
+        \t\t"path"\t\t"/Users/ana/Library/Application Support/Steam"
+        \t\t"label"\t\t""
+        \t}
+        \t"1"
+        \t{
+        \t\t"path"\t\t"/Volumes/My \\\\SSD/SteamLibrary"
+        \t}
+        }
+        """
+        check(SteamLibraryLocator.parseLibraryPaths(vdf) == ["/Users/ana/Library/Application Support/Steam", "/Volumes/My \\SSD/SteamLibrary"], "libraryfolders paths, escapes undone")
+        check(SteamLibraryLocator.parseLibraryPaths("").isEmpty, "empty vdf")
+
+        let home = scratch.appending(path: "home")
+        let steam = home.appending(path: "Library/Application Support/Steam")
+        let ssd = scratch.appending(path: "ssd/SteamLibrary")
+        try FileManager.default.createDirectory(at: steam.appending(path: "steamapps"), withIntermediateDirectories: true)
+        let locator = SteamLibraryLocator(home: home.path)
+        // Missing libraryfolders.vdf: Steam's own folder.
+        check(locator.defaultGameDirectory(installDir: "Age of Mythology Retold") == steam.path + "/steamapps/common/Age of Mythology Retold", "fallback without libraryfolders.vdf")
+        // Listed: the default one wins when present; an unplugged library is skipped; else the first that exists.
+        func list(_ paths: [String]) throws {
+            let body = paths.enumerated().map { "\t\"\($0.offset)\"\n\t{\n\t\t\"path\"\t\t\"\($0.element)\"\n\t}" }.joined(separator: "\n")
+            try "\"libraryfolders\"\n{\n\(body)\n}\n".write(to: steam.appending(path: "steamapps/libraryfolders.vdf"), atomically: true, encoding: .utf8)
+        }
+        try FileManager.default.createDirectory(at: ssd, withIntermediateDirectories: true)
+        try list([ssd.path, steam.path])
+        check(locator.libraries() == [ssd.path, steam.path], "reads the file")
+        check(locator.preferredLibrary() == steam.path, "prefers the default library when listed and present")
+        try list(["/Volumes/Unplugged/SteamLibrary", ssd.path])
+        check(locator.defaultGameDirectory(installDir: "X") == ssd.path + "/steamapps/common/X", "skips a missing library, takes the first that exists")
+        try list(["/Volumes/Unplugged/SteamLibrary"])
+        check(locator.preferredLibrary() == steam.path, "nothing usable falls back to the default library")
+
+        // The folder name each game installs into.
+        check(SteamLibraryLocator.installDirectory(named: "Age of Mythology: Retold") == "Age of Mythology Retold", "AoM install dir")
+        check(SteamLibraryLocator.installDirectory(named: "The Sims 2 Legacy Collection") == "The Sims 2 Legacy Collection", "Sims 2 install dir")
         print("steam download: ok")
     }
 }
