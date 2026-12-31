@@ -11,6 +11,7 @@
 //    arrived with 021); their later slots are not translated until a disassembly confirms them.
 //  - Argument types: the public Steamworks headers (method names and parameter types only).
 #include "macky/steam_bridge/steamclient_x86.hpp"
+#include "macky/steam_bridge/steamclient_fetch.hpp"
 
 #include "macky/game_sources.hpp"
 #include "macky/pe_loader.hpp"
@@ -720,12 +721,39 @@ uint32_t InstallGuestSteamClient(X86HybridExecutor& exec, const GuestSteamClient
     return st.hmodule;
 }
 
+namespace {
+bool EnvFlagEnabled(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+} // namespace
+
 std::string FindWindowsSteamClientDll(const std::vector<std::string>& extra_bottle_roots) {
-    const auto drives = sources::FindBottleDriveCs(extra_bottle_roots);
-    for (const std::string& dir : sources::FindInBottles(drives, {"Program Files (x86)/Steam", "Program Files/Steam"})) {
-        const std::string path = dir + "/steamclient.dll";
-        PeImage pe;
-        if (pe.LoadFromFile(path) && pe.IsDll() && pe.FindExport("CreateInterface") && pe.FindExport("Steam_BGetCallback")) return path;
+    if (!EnvFlagEnabled("MACKY_STEAM_NO_CACHE")) {
+        const std::string cached = CachedSteamClientDllPath(false);
+        if (IsValidWindowsSteamClientDll(cached, false)) return cached;
+    }
+    if (!EnvFlagEnabled("MACKY_STEAM_NO_BOTTLES")) {
+        const auto drives = sources::FindBottleDriveCs(extra_bottle_roots);
+        for (const std::string& dir : sources::FindInBottles(drives, {"Program Files (x86)/Steam", "Program Files/Steam"})) {
+            const std::string path = dir + "/steamclient.dll";
+            if (IsValidWindowsSteamClientDll(path, false)) return path;
+        }
+    }
+    return {};
+}
+
+std::string FindWindowsSteamClient64Dll(const std::vector<std::string>& extra_bottle_roots) {
+    if (!EnvFlagEnabled("MACKY_STEAM_NO_CACHE")) {
+        const std::string cached = CachedSteamClientDllPath(true);
+        if (IsValidWindowsSteamClientDll(cached, true)) return cached;
+    }
+    if (!EnvFlagEnabled("MACKY_STEAM_NO_BOTTLES")) {
+        const auto drives = sources::FindBottleDriveCs(extra_bottle_roots);
+        for (const std::string& dir : sources::FindInBottles(drives, {"Program Files (x86)/Steam", "Program Files/Steam"})) {
+            const std::string path = dir + "/steamclient64.dll";
+            if (IsValidWindowsSteamClientDll(path, true)) return path;
+        }
     }
     return {};
 }

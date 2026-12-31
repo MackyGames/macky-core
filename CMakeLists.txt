@@ -207,6 +207,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_memory_module.cpp
     src/steam_bridge/steam_bridge.cpp
     src/steam_bridge/steamclient_x86.cpp
+    src/steam_bridge/steamclient_fetch.mm
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
     src/guion/guion.cpp
@@ -257,6 +258,7 @@ set_source_files_properties(
     src/locale/locale.mm
     src/diag_export/diag_export.mm
     src/shared_cache/shared_cache.mm
+    src/steam_bridge/steamclient_fetch.mm
     src/win32_shims/host_dialog.mm
     src/win32_shims/win32_clipboard.mm
     PROPERTIES
@@ -983,6 +985,18 @@ if(MACKY_BUILD_TESTS)
     )
 
     add_test(NAME steam_bridge COMMAND test_steam_bridge)
+
+    add_executable(test_steamclient_fetch
+        tests/test_steamclient_fetch.cpp
+    )
+
+    target_link_libraries(test_steamclient_fetch
+        PRIVATE
+            macky_core
+    )
+    target_compile_options(test_steamclient_fetch PRIVATE -UNDEBUG)
+
+    add_test(NAME steamclient_fetch COMMAND test_steamclient_fetch)
 
     add_executable(test_pe64_loader
         tests/test_pe64_loader.cpp
