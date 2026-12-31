@@ -17,7 +17,9 @@ struct LauncherHome: View {
         case .offline, .gone: return (t("search_again"), .retry, { Task { await model.refresh() } })
         case .ready, .crashed, .steamClosed:
             if let next = model.run.button(model.text) { return next }
-            if model.stage == .steamClosed { return (t("open_steam"), .openStore, { PrepareRun.openSteam() }) }
+            if model.stage == .steamClosed, NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") == nil {
+                return (t("open_steam"), .openStore, { PrepareRun.openSteam() })
+            }
             return (t("play"), .play, { model.play() })
         }
     }

@@ -115,6 +115,7 @@ struct HelperProgress {
         run = PrepareRun(helper: helper)
         update = AppUpdate(helper: helper)
         run.say = { [weak self] run in self?.prepared(run) }
+        run.needsSteamBeforePrepare = { [weak self] in self?.usesSteam ?? false }
         steamFolder = SteamLibraryLocator().defaultGameDirectory(installDir: game.resolvedSteamInstallDir)
         steamDownload.onFinished = { [weak self] folder in self?.adoptDownload(folder) }
     }
@@ -290,6 +291,7 @@ struct HelperProgress {
         await refresh()
         await run.look()
     }
+    private var usesSteam: Bool { ours?.source == "steam" || (ours == nil && game.steamApp > 0) }
     private var needsSteam: Bool { ours?.source == "steam" && ours?.inPlace == true && NSRunningApplication.runningApplications(withBundleIdentifier: "com.valvesoftware.steam").isEmpty }
     var diskName: String { root.split(separator: "/").dropFirst().first.map(String.init) ?? "" }
 
@@ -587,11 +589,23 @@ struct HelperProgress {
 
     /// `slower`: without waiting for the preparation.
     func play(slower: Bool = false) {
-        guard process == nil, uninstalling != .running else { return }
+        guard process == nil, stage != .playing, uninstalling != .running else { return }
         page = .launcher; section = .home
         Task {
             stage = .ready
             await refresh()
+            if stage == .steamClosed, NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") != nil {
+                stage = .playing
+                PrepareRun.openSteam()
+                let deadline = ContinuousClock.now + .seconds(45)
+                while needsSteam, ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                guard !needsSteam else { stage = .steamClosed; return }
+                try? await Task.sleep(for: .seconds(2))
+                stage = .ready
+                await refresh()
+            }
             guard stage == .ready else { return }
             start(slower: slower || withoutTools)
         }

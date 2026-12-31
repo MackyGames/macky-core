@@ -128,6 +128,55 @@ echo '{"result":"ready"}'
         await until("shows the work of another") { third.phase == .running && third.fraction == 0.25 }
         third.quit()
         await until("left") { !third.isWorking }
+
+        // Proactive Steam open before prepare: launches Steam, waits, then prepares without ever hitting store_closed.
+        try? FileManager.default.removeItem(at: folder.appending(path: "run"))
+        FileManager.default.createFile(atPath: folder.appending(path: "translate").path, contents: nil)
+        try? FileManager.default.removeItem(at: folder.appending(path: "capture"))
+        let steamRun = PrepareRun(helper: helper)
+        last = steamRun
+        var steamUp = false
+        var steamLaunches = 0
+        var sawStoreClosed = false
+        var steamSaid: [String] = []
+        steamRun.needsSteamBeforePrepare = { true }
+        steamRun.steamInstalled = { true }
+        steamRun.steamRunning = { steamUp }
+        steamRun.launchSteam = { steamLaunches += 1 }
+        steamRun.steamWaitLimit = .seconds(5)
+        steamRun.steamPoll = .milliseconds(20)
+        steamRun.steamWarmup = .zero
+        steamRun.say = { r in
+            if case .failed("store_closed", _) = r.phase { sawStoreClosed = true }
+            steamSaid.append(r.failure(text) ?? r.explanation(text))
+        }
+        await steamRun.look()
+        check(steamRun.phase == .needed, "proactive steam: starts needed")
+        steamRun.start()
+        check(steamLaunches == 1, "proactive steam: launches Steam once")
+        check(steamRun.isOpeningSteam && steamRun.explanation(text) == "macky.launcher.steam_waiting_title", "proactive steam: shows waiting for Steam")
+        steamUp = true
+        await until("proactive steam: finishes prepare") { steamRun.isReady }
+        check(!sawStoreClosed && !steamRun.isOpeningSteam, "proactive steam: never failed with store_closed")
+        check(steamSaid.first == "macky.launcher.steam_waiting_title", "proactive steam: announced waiting")
+
+        // Timeout if Steam never opens: falls cleanly to store_closed.
+        try? FileManager.default.removeItem(at: folder.appending(path: "capture"))
+        let timeoutRun = PrepareRun(helper: helper)
+        last = timeoutRun
+        var timeoutLaunches = 0
+        timeoutRun.needsSteamBeforePrepare = { true }
+        timeoutRun.steamInstalled = { true }
+        timeoutRun.steamRunning = { false }
+        timeoutRun.launchSteam = { timeoutLaunches += 1 }
+        timeoutRun.steamWaitLimit = .milliseconds(80)
+        timeoutRun.steamPoll = .milliseconds(20)
+        timeoutRun.steamWarmup = .zero
+        await timeoutRun.look()
+        timeoutRun.start()
+        await until("steam timeout: store_closed") { timeoutRun.phase == .failed(code: "store_closed", detail: "") }
+        check(timeoutLaunches == 1 && !timeoutRun.isOpeningSteam, "steam timeout: launched once and cleared flag")
+
         print("launcher wizard: ok")
     }
 }

@@ -37,6 +37,8 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     private let arguments: (_ command: String) -> [String]
     private(set) var isInstallingTools = false // Apple's window is open
     private(set) var isGettingConverter = false // Apple's page was opened
+    private(set) var isOpeningSteam = false    // Steam was launched and we wait for it to come up
+    private var triedAutoSteam = false
     private var run: HelperRun?
     private var watching = false                // the work is another launcher's (or MackyStore's): this one shows it
     @ObservationIgnored private var looking: Task<Void, Never>?
@@ -80,9 +82,57 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     }
 
     func start() {
+        guard run == nil, !isOpeningSteam else { return }
+        triedAutoSteam = false
+        if needsSteamBeforePrepare(), !steamRunning(), steamInstalled() {
+            openSteamAndRun()
+            return
+        }
+        runPrepareHelper()
+    }
+    private func openSteamAndRun() {
         guard run == nil else { return }
         looking?.cancel()
         watching = false; isGettingConverter = false
+        phase = .running; isOpeningSteam = true; triedAutoSteam = true; fraction = nil; notice = ""
+        launchSteam()
+        say?(self)
+        looking = Task {
+            let clock = ContinuousClock()
+            let deadline = clock.now + steamWaitLimit
+            while !Task.isCancelled && !steamRunning() {
+                if clock.now >= deadline { break }
+                try? await Task.sleep(for: steamPoll)
+            }
+            if Task.isCancelled {
+                isOpeningSteam = false
+                if phase == .pausing { phase = .paused }
+                return
+            }
+            if steamRunning() {
+                if steamWarmup > .zero {
+                    try? await Task.sleep(for: steamWarmup)
+                    if Task.isCancelled {
+                        isOpeningSteam = false
+                        if phase == .pausing { phase = .paused }
+                        return
+                    }
+                }
+                isOpeningSteam = false
+                looking = nil
+                runPrepareHelper()
+                return
+            }
+            isOpeningSteam = false
+            looking = nil
+            phase = .failed(code: "store_closed", detail: "")
+            say?(self)
+        }
+    }
+    private func runPrepareHelper() {
+        guard run == nil else { return }
+        looking?.cancel()
+        watching = false; isGettingConverter = false; isOpeningSteam = false
         let now = HelperRun(helper: helper, arguments: arguments("prepare"))
         run = now
         phase = .running; fraction = nil; notice = ""
@@ -93,7 +143,12 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
             switch end {
             case .done: phase = .ready; current = ""
             case .cancelled: phase = .paused
-            case .failed(let code, let detail): phase = .failed(code: code, detail: detail)
+            case .failed(let code, let detail):
+                if code == "store_closed", !triedAutoSteam, !steamRunning(), steamInstalled() {
+                    openSteamAndRun()
+                    return
+                }
+                phase = .failed(code: code, detail: detail)
             }
             say?(self)
         }
@@ -101,6 +156,14 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     /// What is finished stays on disk; the helper ends the piece in hand and closes.
     func pause() {
         guard phase == .running else { return }
+        if isOpeningSteam {
+            isOpeningSteam = false
+            looking?.cancel()
+            looking = nil
+            phase = .paused
+            say?(self)
+            return
+        }
         phase = .pausing
         run?.cancel()
     }
@@ -147,6 +210,13 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
     }
     @ObservationIgnored var findConverter: () async -> URL? = { await AppleConverter.find() }
     @ObservationIgnored var openPage: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    @ObservationIgnored var needsSteamBeforePrepare: () -> Bool = { false }
+    @ObservationIgnored var steamInstalled: () -> Bool = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") != nil }
+    @ObservationIgnored var steamRunning: () -> Bool = { !NSRunningApplication.runningApplications(withBundleIdentifier: "com.valvesoftware.steam").isEmpty }
+    @ObservationIgnored var launchSteam: () -> Void = { PrepareRun.openSteam() }
+    @ObservationIgnored var steamWaitLimit: Duration = .seconds(45)
+    @ObservationIgnored var steamPoll: Duration = .seconds(1)
+    @ObservationIgnored var steamWarmup: Duration = .seconds(2)
 
     /// VoiceOver hears each step begin and end, never the count.
     @ObservationIgnored var say: ((PrepareRun) -> Void)?
@@ -198,7 +268,7 @@ extension PrepareRun {
         case .paused: (text("macky.launcher.continue", []), .prepare, { self.start() })
         case .failed("tools_missing", _): (text("macky.launcher.install_tools", []), .install, { self.installTools() })
         case .failed("converter_missing", _), .failed("converter_offline", _): (text("macky.launcher.get_converter", []), .install, { self.getConverter() })
-        case .failed("store_closed", _): (text("macky.launcher.open_steam", []), .openStore, { Self.openSteam() })
+        case .failed("store_closed", _): (text("macky.launcher.open_steam", []), .openStore, { self.openSteamAndRun() })
         case .failed: (text("macky.launcher.retry", []), .retry, { self.start() })
         }
     }
@@ -219,6 +289,7 @@ extension PrepareRun {
     }
     /// What the current step is doing, for a person.
     func explanation(_ text: LauncherText) -> String {
+        if isOpeningSteam { return text("macky.launcher.steam_waiting_title", []) }
         switch phase {
         case .ready: return text("macky.launcher.all_ready", [])
         case .paused: return text("macky.launcher.paused", [])
