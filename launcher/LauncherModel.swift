@@ -333,6 +333,11 @@ struct HelperProgress {
 
     /// Only a game with a Steam app can be downloaded this way.
     var canDownloadFromSteam: Bool { game.steamApp > 0 }
+    /// Updates over the copy already in Steam's folder: the tool downloads only the files that changed.
+    func updateSteamGame() {
+        if let root = original?.root, !root.isEmpty { steamFolder = root }
+        askSteamAccount()
+    }
     func askSteamAccount() { steamCode = ""; steamDownload.reset(); step = .steamAccount }
     func startSteamDownload() {
         let user = steamUser.trimmingCharacters(in: .whitespaces), password = steamPassword
@@ -341,7 +346,7 @@ struct HelperProgress {
         steamCode = ""
         try? FileManager.default.createDirectory(atPath: steamFolder, withIntermediateDirectories: true)
         step = .steamNative
-        steamDownload.start(SteamDownloadCommand(appId: game.steamApp, directory: steamFolder, username: user, password: password))
+        steamDownload.start(SteamDownloadCommand(appId: game.steamApp, directory: steamFolder, username: user, password: password, name: game.editions[.steam] ?? game.title))
     }
     func sendSteamCode() { steamDownload.send(code: steamCode); steamCode = "" }
     func cancelSteamDownload() { steamDownload.cancel(); steamPassword = ""; steamCode = ""; step = found.isEmpty ? .noneFound : .source }

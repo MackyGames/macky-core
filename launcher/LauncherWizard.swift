@@ -153,7 +153,7 @@ struct LauncherWizard: View {
         case .modifiedFile: say("modified", back: sources, next: pickOther, .missing, "wrench.and.screwdriver.fill")
         case .wrongVersion:
             Screen(title: t("modified_title"), subtitle: t("error_copy_" + (["too_old", "too_new", "ea_unsupported", "disc_unsupported"].contains(model.original?.state) ? model.original!.state : "unsupported")), back: sources,
-                   others: [act("search_again") { model.search() }], next: model.original?.state == "too_new" ? nil : openSteam, mood: .missing, symbol: "clock.arrow.circlepath")
+                   others: [act("search_again") { model.search() }], next: updateGame ?? (model.original?.state == "too_new" ? nil : openSteam), mood: .missing, symbol: "clock.arrow.circlepath")
         case .noAccess: say("no_access", back: sources, others: [act("open_privacy") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!) }],
                             next: pickOther, .asking, "lock.fill")
         // Where
@@ -174,6 +174,12 @@ struct LauncherWizard: View {
         case .share: say("share", others: [act("share_no") { model.setShare(false) }, act("share_yes") { model.setShare(true) }])
         case .done: Screen(title: t("done_title"), subtitle: t(model.withoutTools ? "done_slow_text" : "done_text"), next: act("play") { model.play() })
         }
+    }
+
+    /// One click to update an old Steam copy in place: only the changed files are downloaded.
+    private var updateGame: PanelAction? {
+        guard model.canDownloadFromSteam, model.original?.state == "too_old" || model.original?.source == "steam" else { return nil }
+        return act("steam_update") { model.updateSteamGame() }
     }
 
     /// The download without Steam's client, in whatever state it is.

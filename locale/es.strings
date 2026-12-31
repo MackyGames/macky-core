@@ -390,6 +390,7 @@ macky.launcher.steam_password = Contraseña
 macky.launcher.steam_folder_label = El juego va a {0}
 macky.launcher.steam_choose_folder = Cambiar carpeta
 macky.launcher.steam_download = Descargar
+macky.launcher.steam_update = Actualizar el juego
 macky.launcher.steam_native_title = Descargando el juego
 macky.launcher.steam_native_text = Viene directo de los servidores de Steam. Si cancelas, lo ya descargado se conserva para la próxima vez.
 macky.launcher.steam_stage_tool = Obteniendo la herramienta de descarga de Valve (solo una vez)

@@ -114,10 +114,102 @@ struct SteamLibraryLocator {
     }
 }
 
+// MARK: Steam's own record of an installed game
+
+/// What DepotDownloader says about the build it fetched: depots, their manifests and the build id (all optional).
+struct SteamBuildInfo: Equatable {
+    var buildId = "0"
+    private(set) var depots: [(id: String, manifest: String)] = []
+    private var current: String?
+
+    static func == (a: Self, b: Self) -> Bool { a.buildId == b.buildId && a.depots.elementsEqual(b.depots) { $0 == $1 } }
+
+    /// `Downloading depot 123 - name`, `Manifest 456 (date)` / `manifest 456`, `buildid 789`. Anything else is ignored.
+    mutating func ingest(_ line: String) {
+        let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == ":" || $0 == "," || $0 == "(" || $0 == ")" || $0 == "'" }).map(String.init)
+        let lower = words.map { $0.lowercased() }
+        func number(after index: Int) -> String? {
+            guard index + 1 < words.count, !words[index + 1].isEmpty, words[index + 1].allSatisfy(\.isNumber) else { return nil }
+            return words[index + 1]
+        }
+        for (i, word) in lower.enumerated() {
+            switch word {
+            case "depot":
+                if i > 0, lower[i - 1] == "downloading", let id = number(after: i) {
+                    current = id
+                    if !depots.contains(where: { $0.id == id }) { depots.append((id, "0")) }
+                }
+            case "manifest":
+                if let id = number(after: i), let now = current, let at = depots.firstIndex(where: { $0.id == now }) { depots[at].manifest = id }
+            case "buildid", "build_id":
+                if let id = number(after: i), id != "0" { buildId = id }
+            default: break
+            }
+        }
+    }
+
+    var mountedDepots: [(id: String, manifest: String)] { depots }
+}
+
+/// `<steamapps>/appmanifest_<appId>.acf`: what makes Steam's own client (and our scanner) see the game as installed.
+struct SteamAppManifest {
+    let appId: Int, name: String, installDir: String, steamApps: URL
+    var buildId = "0", sizeOnDisk: Int64 = 0, depots: [(id: String, manifest: String)] = []
+
+    /// Only a folder shaped `<steamapps>/common/<installDir>` is Steam's; anything else gets no manifest.
+    init?(appId: Int, name: String, targetDir: String, info: SteamBuildInfo = SteamBuildInfo(), sizeOnDisk: Int64 = 0) {
+        let target = URL(filePath: targetDir).standardizedFileURL
+        let common = target.deletingLastPathComponent(), apps = common.deletingLastPathComponent()
+        guard appId > 0, common.lastPathComponent == "common", apps.lastPathComponent == "steamapps", !target.lastPathComponent.isEmpty, target.lastPathComponent != "/" else { return nil }
+        self.appId = appId; self.name = name; installDir = target.lastPathComponent; steamApps = apps
+        buildId = info.buildId; depots = info.mountedDepots; self.sizeOnDisk = sizeOnDisk
+    }
+
+    var manifestPath: String { steamApps.appending(path: "appmanifest_\(appId).acf").path }
+
+    static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    func render() -> String {
+        func pair(_ key: String, _ value: String, indent: String = "\t") -> String { "\(indent)\"\(Self.escape(key))\"\t\t\"\(Self.escape(value))\"\n" }
+        var out = "\"AppState\"\n{\n"
+        out += pair("appid", "\(appId)") + pair("Universe", "1") + pair("name", name) + pair("StateFlags", "4") + pair("installdir", installDir)
+        out += pair("buildid", buildId) + pair("SizeOnDisk", "\(sizeOnDisk)")
+        out += "\t\"MountedDepots\"\n\t{\n"
+        for depot in depots { out += pair(depot.id, depot.manifest, indent: "\t\t") }
+        out += "\t}\n}\n"
+        return out
+    }
+
+    /// Writes to `.tmp` and swaps it in, so Steam never reads a half-written file.
+    func write() throws {
+        let files = FileManager.default
+        let final = URL(filePath: manifestPath), temp = URL(filePath: manifestPath + ".tmp")
+        try files.createDirectory(at: steamApps, withIntermediateDirectories: true)
+        try render().write(to: temp, atomically: false, encoding: .utf8)
+        if files.fileExists(atPath: final.path) { _ = try files.replaceItemAt(final, withItemAt: temp) } else { try files.moveItem(at: temp, to: final) }
+    }
+
+    /// Size of what is inside `directory`, in bytes.
+    static func size(of directory: String) -> Int64 {
+        guard let walk = FileManager.default.enumerator(at: URL(filePath: directory), includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in walk {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true { total += Int64(values?.fileSize ?? 0) }
+        }
+        return total
+    }
+}
+
 // MARK: The command
 
 struct SteamDownloadCommand {
     let appId: Int, directory: String, username: String, password: String
+    /// The game's name for Steam's `appmanifest` (nil: the folder's name).
+    var name: String? = nil
 
     /// `-remember-password` is never passed: nothing of the account stays on this Mac.
     var arguments: [String] { ["-app", "\(appId)", "-os", "windows", "-dir", directory, "-username", username, "-password", password] }
@@ -198,11 +290,13 @@ struct SteamLineBuffer {
     @ObservationIgnored private var outcome: SteamDownloadEvent?
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var build = SteamBuildInfo()
+    @ObservationIgnored private var command: SteamDownloadCommand?
 
     /// `executable` replaces the tool (tests). The password is used here and kept nowhere.
     func start(_ command: SteamDownloadCommand, executable: URL? = nil) {
         guard !isBusy else { return }
-        stopped = false; outcome = nil; buffers = (SteamLineBuffer(), SteamLineBuffer())
+        stopped = false; outcome = nil; build = SteamBuildInfo(); self.command = command; buffers = (SteamLineBuffer(), SteamLineBuffer())
         phase = .fetchingTool
         let tool = tool
         task = Task {
@@ -237,6 +331,7 @@ struct SteamLineBuffer {
         guard !data.isEmpty, process != nil else { return }
         var lines = error ? buffers.err.add(data) : buffers.out.add(data)
         lines.append(error ? buffers.err.pending : buffers.out.pending)  // a prompt waits without an end of line
+        for line in lines { build.ingest(line) }
         for line in lines { if let event = SteamDownloadParser.parse(line) { apply(event) } }
     }
 
@@ -264,11 +359,20 @@ struct SteamLineBuffer {
         process = nil; input = nil
         if stopped { return }
         switch outcome {
-        case .success?: phase = .done(directory); onFinished(directory)
+        case .success?: writeManifest(directory); phase = .done(directory); onFinished(directory)
         case .failure(let why)?: phase = .failed(why)
         default: phase = status == 0 ? .done(directory) : .failed(.other)
-            if status == 0 { onFinished(directory) }
+            if status == 0 { writeManifest(directory); onFinished(directory) }
         }
+    }
+
+    /// Inside a Steam library, leaves Steam's own record of the game. A failure here never fails the download.
+    private func writeManifest(_ directory: String) {
+        guard let command else { return }
+        let folder = URL(filePath: directory).lastPathComponent
+        guard let manifest = SteamAppManifest(appId: command.appId, name: command.name ?? folder, targetDir: directory, info: build,
+                                              sizeOnDisk: SteamAppManifest.size(of: directory)) else { return }
+        try? manifest.write()
     }
 
     /// Stops cleanly: what was written stays, and the tool goes on from there next time.
