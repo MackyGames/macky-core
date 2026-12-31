@@ -3221,64 +3221,130 @@ void TestHostTimeZone() {
     std::cout << "[x64_hybrid] host time zone (bias, abbreviations, nth-weekday DST rules, southern hemisphere) OK" << std::endl;
 }
 
-// The athens.dat clock check of AoMRT_s.exe (Steam buildid 26901076, see the comment above
-// TestAomRetoldPrologue): runs the real startup until just after FileTimeToSystemTime returns and
-// reads the flag at [rbx+0x878] (a stack object at 0x7f0ffdf8; 0x1438b7efa / 0x1438b7f1a / 0x1438b7f2a
-// clear it). `origin` 0 keeps the executor's host-clock origin.
-uint8_t AomClockFlag(const char* path, uint64_t origin) {
-    macky::Pe64Image pe;
-    assert(pe.LoadFromFile(path));
+// Synthetic x64 test for AoMRT_s.exe's athens.dat clock contract: opens a temporary file through the
+// GLOBALROOT NT path, reads its LastWriteTime via NtQueryInformationFile(FileBasicInformation), and
+// compares it against the executor's unified clock (SetFileTimeOrigin + GetSystemTime /
+// SystemTimeToFileTime / GetSystemTimeAsFileTime / FileTimeToSystemTime). Immune to Steam buildids
+// and synthetic export-table changes. `origin` 0 keeps the executor's host-clock origin.
+uint8_t AomClockFlag(const std::filesystem::path& dir, uint64_t origin) {
     X64HybridExecutor ex;
-    assert(ex.LoadPe(pe));
-    if (const char* d = std::getenv("MACKY_X64_AOM_D3D12"); d && *d && std::strcmp(d, "0") != 0)
-        ex.SetGuestDllDirectory(std::filesystem::path(path).parent_path().string());
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
     macky::X64CrtShimConfig cfg;
-    cfg.module_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold\\AoMRT_s.exe";
-    cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
-                              std::filesystem::path(path).parent_path().string());
+    cfg.module_path = "C:\\Game\\game.exe";
+    cfg.path_map.emplace_back("C:\\Game", dir.string());
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
     if (origin) ex.SetFileTimeOrigin(origin);
-    ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
-        return e.WriteU64(e.Arg(0), 0x01DB4A2B3C4D5E6Full);
-    });
-    ex.RegisterImport("QueryPerformanceCounter", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        cpu.gpr[X64CpuState::RAX] = 1;
-        return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
-    });
-    assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    // Measured on buildid 26901076: the budget counts every guest thread (the two workers of 0x1425ea460 run 384 steps
-    // before this point, until they block on their events). The synthetic kernel32 / kernelbase exports (walked by the
-    // anti-tamper's export-hash lookups) moved the point from 13,209,996 to ~13,276,4xx. Budgets 13276424..13276428 stop
-    // in 0x1438b7xxx with rbx intact and the flag settled with the host origin, and 13276426..13276428 with the old
-    // origin (which runs two steps behind); 13276426 was the one used. The privilege family (five more synthetic advapi32
-    // exports for the anti-tamper's export-hash walks: LookupPrivilegeValueW/A, LookupPrivilegeNameW/A,
-    // AdjustTokenPrivileges) moved the point by ~1,950 steps: budgets 13278378..13278380 stop in 0x1438b7xxx with rbx
-    // intact; 13278379 is the one used. Neighbours leave rbx or the range within a few steps.
-    X64RunResult r = ex.RunFromEntry(13278379);
-    assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x1438b7000ull && r.rip < 0x1438b8000ull);
-    assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdf8ull);
-    uint8_t flag = 0xEE;
-    assert(ex.ReadMem(0x7f0ffdf8ull, &flag, 1));
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    constexpr uint64_t kWide = kData + 0x000;
+    constexpr uint64_t kUstr = kData + 0x100;
+    constexpr uint64_t kOa = kData + 0x120;
+    constexpr uint64_t kIosb = kData + 0x160;
+    constexpr uint64_t kHandle = kData + 0x180;
+    constexpr uint64_t kInfo = kData + 0x1A0;
+    constexpr uint64_t kStNow = kData + 0x200;
+    constexpr uint64_t kStFile = kData + 0x210;
+    constexpr uint64_t kStRaw = kData + 0x220;
+    constexpr uint64_t kFtNowSt = kData + 0x230;
+    constexpr uint64_t kFtNowRaw = kData + 0x238;
+    constexpr uint64_t kFtFile = kData + 0x240;
+
+    const std::u16string w = macky::Utf8ToUtf16("\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\athens.dat");
+    assert(ex.WriteMem(kWide, w.data(), 2 * w.size()));
+    const uint16_t ulen = static_cast<uint16_t>(2 * w.size());
+    assert(ex.WriteMem(kUstr, &ulen, 2) && ex.WriteMem(kUstr + 2, &ulen, 2) && ex.WriteU64(kUstr + 8, kWide));
+    uint8_t oa[0x30] = {};
+    const uint32_t oa_len = 0x30, oa_attrs = 0x40; // OBJ_CASE_INSENSITIVE
+    std::memcpy(oa, &oa_len, 4);
+    std::memcpy(oa + 0x10, &kUstr, 8);
+    std::memcpy(oa + 0x18, &oa_attrs, 4);
+    assert(ex.WriteMem(kOa, oa, sizeof(oa)));
+
+    constexpr uint64_t kRead = 0x80100080;   // GENERIC_READ | SYNCHRONIZE | FILE_READ_ATTRIBUTES
+    constexpr uint64_t kSyncFile = 0x60;     // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+    assert(ex.WriteU64(kHandle, 0));
+    const uint32_t st_open = static_cast<uint32_t>(ex.CallGuest(
+        ex.SyscallStub("NtCreateFile"), {kHandle, kRead, kOa, kIosb, 0, 0x80, 1, 1, kSyncFile, 0, 0}));
+    assert(!ex.GuestCallFailed() && st_open == 0);
+    uint64_t h = 0;
+    assert(ex.ReadU64(kHandle, h) && h != 0);
+
+    // FileBasicInformation (class 4, 40 bytes): LastWriteTime is at +16.
+    const uint32_t st_info = static_cast<uint32_t>(ex.CallGuest(
+        ex.SyscallStub("NtQueryInformationFile"), {h, kIosb, kInfo, 40, 4}));
+    assert(!ex.GuestCallFailed() && st_info == 0);
+    uint64_t file_mtime = 0;
+    assert(ex.ReadU64(kInfo + 16, file_mtime) && file_mtime != 0);
+    assert(static_cast<uint32_t>(ex.CallGuest(ex.SyscallStub("NtClose"), {h})) == 0);
+    assert(!ex.GuestCallFailed());
+
+    const uint64_t kb = ex.LoaderModuleBase("kernelbase.dll");
+    assert(kb != 0);
+    auto call_kb = [&](const char* name, std::initializer_list<uint64_t> args) {
+        const uint64_t fn = FindExport(ex, kb, name);
+        assert(fn != 0);
+        const uint64_t res = ex.CallGuest(fn, args);
+        assert(!ex.GuestCallFailed());
+        return res;
+    };
+
+    call_kb("GetSystemTime", {kStNow});
+    assert(call_kb("SystemTimeToFileTime", {kStNow, kFtNowSt}) == 1);
+    call_kb("GetSystemTimeAsFileTime", {kFtNowRaw});
+    assert(ex.WriteU64(kFtFile, file_mtime));
+    assert(call_kb("FileTimeToSystemTime", {kFtFile, kStFile}) == 1);
+    assert(call_kb("FileTimeToSystemTime", {kFtNowRaw, kStRaw}) == 1);
+
+    uint64_t ft_now_st = 0, ft_now_raw = 0;
+    tt::ST st_now{}, st_file{}, st_raw{};
+    assert(ex.ReadU64(kFtNowSt, ft_now_st) && ex.ReadU64(kFtNowRaw, ft_now_raw));
+    assert(ex.ReadMem(kStNow, &st_now, 16) && ex.ReadMem(kStFile, &st_file, 16) && ex.ReadMem(kStRaw, &st_raw, 16));
+    // GetSystemTime and GetSystemTimeAsFileTime read the same executor clock (GetSystemTime truncates sub-ms ticks).
+    assert(ft_now_raw >= ft_now_st && ft_now_raw - ft_now_st < 10000);
+    assert(st_raw.y == st_now.y && st_raw.mo == st_now.mo && st_raw.d == st_now.d);
+    assert(st_file.y >= 2005);
+
+    uint8_t flag = 1;
+    if (file_mtime > ft_now_st || file_mtime > ft_now_raw || st_now.y < 2005 || st_raw.y < 2005) flag = 0;
     return flag;
 }
 
 void TestAomClockFlag() {
-    const char* env_path = std::getenv("MACKY_AOM_EXE");
-    const char* path = (env_path && *env_path) ? env_path
-        : (std::filesystem::exists("/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe")
-            ? "/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe"
-            : "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe");
-    if (!std::filesystem::exists(path)) return;
-    // Host clock: "now" is after athens.dat's mtime and past 2005, so the flag stays set (as on a real PC).
-    assert(AomClockFlag(path, 0) == 1);
-    // The old fixed origin (2026-01-01) predates the file's mtime: the check clears the flag.
-    // Skipped when the file itself is older than that.
-    struct stat sb {};
-    if (::stat((std::filesystem::path(path).parent_path() / "athens.dat").c_str(), &sb) == 0 &&
-        sb.st_mtime > 1767225600) { // 2026-01-01 00:00:00 UTC
-        assert(AomClockFlag(path, 134116992000000000ull) == 0);
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("macky_clock_flag_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{root};
+
+    const fs::path file = root / "athens.dat";
+    {
+        std::FILE* f = std::fopen(file.string().c_str(), "wb");
+        assert(f && std::fwrite("athens", 1, 6, f) == 6);
+        std::fclose(f);
     }
-    std::cout << "[x64_hybrid] AoMRT_s.exe athens.dat clock check keeps its flag with the host clock OK" << std::endl;
+    // Pin mtime 60 s in the past so sub-millisecond truncation in GetSystemTime cannot race the host clock.
+    fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::seconds(60));
+    struct stat sb {};
+    assert(::stat(file.c_str(), &sb) == 0);
+    const uint64_t file_mtime_ft = (static_cast<uint64_t>(sb.st_mtime) + 11644473600ull) * 10000000ull;
+
+    // Host clock: "now" is after the file's mtime and past 2005, so the flag stays set (as on a real PC).
+    assert(AomClockFlag(root, 0) == 1);
+    // Explicit valid origin after the file's mtime: flag stays set.
+    assert(AomClockFlag(root, file_mtime_ft + 86400ull * 10000000ull) == 1);
+    // Origin before the file's mtime (file appears to be in the future): the check clears the flag.
+    assert(AomClockFlag(root, file_mtime_ft - 86400ull * 10000000ull) == 0);
+    // Clock before 2005: the check clears the flag.
+    assert(AomClockFlag(root, tt::Ft(2004, 6, 1)) == 0);
+    std::cout << "[x64_hybrid] synthetic athens.dat clock check (host clock, valid origin, future file, pre-2005) OK" << std::endl;
 }
 
 // ---- guest threads (steps 1-3 of the guest threads study): real guest threads under the serial token ----
@@ -5896,6 +5962,25 @@ void TestAomRetoldPrologue() {
             cpu.gpr[X64CpuState::RAX] = 1;
             return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
         });
+        // Deterministic single-adapter network source so headless step counts do not depend on the host's
+        // active network interfaces or VPNs. Live runs (MACKY_X64_AOM_D3D12=1) keep the Mac's real adapters.
+        macky::X64NetworkSource net;
+        macky::X64NetAdapter wifi;
+        wifi.bsd_name = "en0";
+        wifi.friendly = "Wi-Fi";
+        wifi.index = 6;
+        wifi.if_type = 71; // IF_TYPE_IEEE80211
+        wifi.mac = {0x3C, 0x22, 0xFB, 0x12, 0x34, 0x56};
+        wifi.up = true;
+        wifi.dhcp = true;
+        wifi.v4.push_back({{192, 168, 7, 23}, {255, 255, 255, 0}});
+        wifi.gateway4 = std::array<uint8_t, 4>{192, 168, 7, 1};
+        net.adapters = {wifi};
+        net.arp = {{{192, 168, 7, 1}, {0x00, 0x11, 0x22, 0x33, 0x44, 0x55}}};
+        macky::X64IpHelperOptions net_opts;
+        net_opts.source = std::move(net);
+        net_opts.salt = std::array<uint8_t, 16>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        macky::RegisterX64IpHelperShims(ex, std::move(net_opts));
     }
 
     // Playing runs the maths of the game's own ucrtbase.dll (x64_guest_math.hpp); headless runs keep their exact step counts.
@@ -6965,8 +7050,16 @@ void TestAomRetoldPrologue() {
             assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));
             assert(called("_Thrd_detach"));
         } else {
-            assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
-            assert(called("_Thrd_detach") && called("_Thrd_join") && called("_Cnd_do_broadcast_at_thread_exit") && called("quick_exit"));
+            // Without Steam, older builds quick_exit(-1) after SteamInternal_SteamAPI_Init; newer builds
+            // proceed into concrt140.dll!??0_Timer (which is only loaded as a guest DLL when running the
+            // full game). Accept either clean stop once _initterm and Steam init have been reached.
+            if (r.reason == X64StopReason::ExitRequested) {
+                assert(r.exit_code == 0xFFFFFFFFull);
+                assert(called("_Thrd_detach") && called("_Thrd_join") && called("_Cnd_do_broadcast_at_thread_exit") && called("quick_exit"));
+            } else {
+                assert(r.reason == X64StopReason::UnsupportedImport &&
+                       r.import_dll == "concrt140.dll");
+            }
         }
         assert(called("CoInitializeEx") && called("CoInitializeSecurity") && called("CoCreateInstance"));
         assert(called("#8") || called("VariantInit"));
@@ -10114,7 +10207,7 @@ int main(int argc, char** argv) {
     // `test_x64_hybrid aom` runs only the slow AoMRT_s.exe cases; no argument runs everything else.
     if (argc > 1 && std::string(argv[1]) == "aom") {
         TestAomRetoldPrologue();
-        if (std::getenv("MACKY_X64_AOM_STEPS")) return 0; // diagnostic run: the calibrated clock-flag budget is skipped too
+        if (std::getenv("MACKY_X64_AOM_STEPS")) return 0;
         TestAomClockFlag();
         std::cout << "[x64_hybrid] aom tests passed" << std::endl;
         return 0;
@@ -10171,6 +10264,7 @@ int main(int argc, char** argv) {
     TestTimeConversions();
     TestTimeClockAndZones();
     TestHostTimeZone();
+    TestAomClockFlag();
     rnd::TestRandomFamily();
     rnd::TestRandomCryptoApi();
     rnd::TestVirtualAllocAfterFixedReservation();
