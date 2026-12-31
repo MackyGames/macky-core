@@ -1543,6 +1543,13 @@ if(MACKY_BUILD_TESTS)
             DEPENDS ${MACKY_LAUNCHER_SWIFT} "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher/test_prepare.swift" VERBATIM)
         add_custom_target(build_test_launcher_wizard ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard")
         add_test(NAME launcher_wizard COMMAND "${CMAKE_CURRENT_BINARY_DIR}/test_launcher_wizard")
+        # Download of a Steam game without Steam's client (launcher/LauncherSteamDownload.swift): parser, command, hash, a pretend tool.
+        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_steam_download"
+            COMMAND ${MACKY_SWIFTC} -swift-version 6 -parse-as-library -target arm64-apple-macosx26.0 ${MACKY_LAUNCHER_SWIFT}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher/test_steam_download.swift" -o "${CMAKE_CURRENT_BINARY_DIR}/test_steam_download"
+            DEPENDS ${MACKY_LAUNCHER_SWIFT} "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher/test_steam_download.swift" VERBATIM)
+        add_custom_target(build_test_steam_download ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_steam_download")
+        add_test(NAME steam_download COMMAND "${CMAKE_CURRENT_BINARY_DIR}/test_steam_download")
     endif()
     add_executable(test_app_update tests/test_app_update.cpp)
     target_link_libraries(test_app_update PRIVATE macky_core)

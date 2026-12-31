@@ -81,7 +81,14 @@ struct HelperProgress {
     private(set) var ours: GameCopy?           // the installed one
     private(set) var steamHasLibrary = false
     private(set) var steamHasGame = false
-    private var unpacked: String?              // what came out of a .zip, deleted after the copy
+    private var unpacked: String?              // what came out of a .zip, or of a download, deleted after the copy
+
+    // Steam without Steam's client (LauncherSteamDownload.swift). The password and the code live here until they are used.
+    let steamDownload = SteamDownloader()
+    var steamUser = ""
+    var steamPassword = ""
+    var steamCode = ""
+    var steamFolder = ""
 
     // Where
     var ownFolder: String?
@@ -108,6 +115,8 @@ struct HelperProgress {
         run = PrepareRun(helper: helper)
         update = AppUpdate(helper: helper)
         run.say = { [weak self] run in self?.prepared(run) }
+        steamFolder = SteamLibraryLocator().defaultGameDirectory(installDir: game.resolvedSteamInstallDir)
+        steamDownload.onFinished = { [weak self] folder in self?.adoptDownload(folder) }
     }
 
     // MARK: Texts
@@ -162,7 +171,7 @@ struct HelperProgress {
         return await now.finish { if $0.text("state") == "running" { progress.update($0) } }
     }
     func stopWork() { job?.cancel() }
-    func quit() { stopWork(); run.quit(); update.pause() }
+    func quit() { stopWork(); steamDownload.cancel(); run.quit(); update.pause() }
 
     private func read(_ line: HelperLine) {
         guard line.text("result") == "settings" else { return }
@@ -318,6 +327,40 @@ struct HelperProgress {
         NSWorkspace.shared.open(URL(string: "steam://install/\(game.steamApp)")!)
         step = .steamDownloading
         wait { [self] in await scan(); return steamHasGame } then: { [self] in chooseSteam() }
+    }
+
+    // MARK: Steam without Steam's client
+
+    /// Only a game with a Steam app can be downloaded this way.
+    var canDownloadFromSteam: Bool { game.steamApp > 0 }
+    func askSteamAccount() { steamCode = ""; steamDownload.reset(); step = .steamAccount }
+    func startSteamDownload() {
+        let user = steamUser.trimmingCharacters(in: .whitespaces), password = steamPassword
+        guard canDownloadFromSteam, !user.isEmpty, !password.isEmpty else { return }
+        steamPassword = ""  // the tool has it from here on; nothing keeps it
+        steamCode = ""
+        try? FileManager.default.createDirectory(atPath: steamFolder, withIntermediateDirectories: true)
+        step = .steamNative
+        steamDownload.start(SteamDownloadCommand(appId: game.steamApp, directory: steamFolder, username: user, password: password))
+    }
+    func sendSteamCode() { steamDownload.send(code: steamCode); steamCode = "" }
+    func cancelSteamDownload() { steamDownload.cancel(); steamPassword = ""; steamCode = ""; step = found.isEmpty ? .noneFound : .source }
+    func pickSteamFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, FileManager.default.isWritableFile(atPath: panel.url?.path ?? "") else { return }
+        steamFolder = panel.url!.appending(path: "\(game.folder) GameFiles").path
+    }
+    /// What was downloaded is checked like any copy; from there it is the normal road (found, copy, prepare).
+    private func adoptDownload(_ folder: String) {
+        Task {
+            var copy: GameCopy?
+            await ask(["check", folder]) { line in if line.text("result") == "copy" { copy = GameCopy(line) } }
+            guard let copy else { steamDownload.reset(); step = .notTheGame; return }
+            // `folder` is the player's own Steam game directory: it is never `unpacked`, so it is never deleted.
+            choose(copy)
+            if step == .found { if art.isEmpty { await loadArt() } } else { forgetUnpacked() }
+        }
     }
 
     /// Asks every three seconds until it is so, while the same step is on screen.

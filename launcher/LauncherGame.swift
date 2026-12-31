@@ -49,6 +49,7 @@ enum PictureMood { case looking, asking, waiting, missing }
     var editions: [GameSource: String] = [:]           // the product's name in each store
     var steamApp = 0
     var steamGigabytes = 0
+    var steamInstallDir: String? = nil                 // its folder in steamapps/common; nil: taken from the Steam edition's name
     var roomToPrepare: Int64 = 3_000_000_000           // over the size of a copy we install
     var packs: [GamePack] = []
     var packsAtHome = false                 // a few of them: home shows them, in place of a picture and of their own section
@@ -67,6 +68,11 @@ enum PictureMood { case looking, asking, waiting, missing }
         AnyView(SymbolPicture(skin: skin, picture: nil, symbol: symbol))
     }
     var packIcon: (_ art: GameArt, _ pack: GamePack, _ side: CGFloat) -> AnyView = { _, _, _ in AnyView(EmptyView()) }
+
+    /// Folder name inside `steamapps/common`: the explicit one, else the Steam edition's name, else the game's title.
+    var resolvedSteamInstallDir: String {
+        steamInstallDir ?? SteamLibraryLocator.installDirectory(named: editions[.steam] ?? title)
+    }
 
     var log: URL { URL(filePath: NSHomeDirectory()).appending(path: "Library/Logs/MackyGames/\(folder).log") }
     func offers(_ source: GameSource) -> Bool { sources.contains { $0.source == source && $0.ready } }
