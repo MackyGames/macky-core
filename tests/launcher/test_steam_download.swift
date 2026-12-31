@@ -19,6 +19,10 @@ echo "Total downloaded: 100 bytes"
     static func check(_ ok: Bool, _ what: String) {
         guard ok else { print("FAILED: \(what)"); exit(1) }
     }
+    static func require<T>(_ value: T?) throws -> T {
+        guard let value else { print("FAILED: unexpected nil"); exit(1) }
+        return value
+    }
     static func until(_ what: String, _ ok: () -> Bool) async {
         for _ in 0..<400 { if ok() { return }; try? await Task.sleep(for: .milliseconds(25)) }
         check(false, what)
@@ -143,6 +147,48 @@ echo "Total downloaded: 100 bytes"
         // The folder name each game installs into.
         check(SteamLibraryLocator.installDirectory(named: "Age of Mythology: Retold") == "Age of Mythology Retold", "AoM install dir")
         check(SteamLibraryLocator.installDirectory(named: "The Sims 2 Legacy Collection") == "The Sims 2 Legacy Collection", "Sims 2 install dir")
+
+        // Steam's appmanifest: only inside <steamapps>/common/<dir>.
+        let appsDir = scratch.appending(path: "lib/steamapps")
+        let gameDir = appsDir.appending(path: "common/My \"Game\"")
+        try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+        try "12345".write(to: gameDir.appending(path: "a.bin"), atomically: true, encoding: .utf8)
+        check(SteamAppManifest(appId: 99, name: "x", targetDir: "/tmp/x") == nil, "a non-Steam folder gets no manifest")
+        check(SteamAppManifest(appId: 99, name: "x", targetDir: "/Users/a/steamapps/other/Game") == nil, "needs common")
+        check(SteamAppManifest(appId: 99, name: "x", targetDir: "/Users/a/stuff/common/Game") == nil, "needs steamapps")
+        check(SteamAppManifest(appId: 0, name: "x", targetDir: gameDir.path) == nil, "needs an app id")
+        var info = SteamBuildInfo()
+        for line in ["Got depot key for 1001 result: OK", "Downloading depot 1001 - Content", "Manifest 777000111 (12/30/2026)", "Using app branch: 'public'.",
+                     "Downloading depot 1002", "Got manifest for depot: manifest 888", "buildid 4242", " 50.00% a.bin"] { info.ingest(line) }
+        check(info.buildId == "4242" && info.mountedDepots.map(\.id) == ["1001", "1002"] && info.mountedDepots.map(\.manifest) == ["777000111", "888"], "depots and manifests parsed")
+        var none = SteamBuildInfo(); none.ingest("nothing here"); check(none.buildId == "0" && none.mountedDepots.isEmpty, "defaults without data")
+        let size = SteamAppManifest.size(of: gameDir.path)
+        check(size == 5, "size on disk")
+        let manifest = try require(SteamAppManifest(appId: 1934680, name: "Age \"of\" Myth\\", targetDir: gameDir.path, info: info, sizeOnDisk: size))
+        check(manifest.manifestPath == appsDir.standardizedFileURL.path + "/appmanifest_1934680.acf", "manifest path")
+        try manifest.write(); try manifest.write()  // the second one replaces
+        let vdfText = try String(contentsOfFile: manifest.manifestPath, encoding: .utf8)
+        for piece in ["\"AppState\"", "\"appid\"\t\t\"1934680\"", "\"StateFlags\"\t\t\"4\"", "\"Universe\"\t\t\"1\"", "\"installdir\"\t\t\"My \\\"Game\\\"\"",
+                      "\"name\"\t\t\"Age \\\"of\\\" Myth\\\\\"", "\"buildid\"\t\t\"4242\"", "\"SizeOnDisk\"\t\t\"5\"", "\"MountedDepots\"", "\"1001\"\t\t\"777000111\"", "\"1002\"\t\t\"888\""] {
+            check(vdfText.contains(piece), "VDF has \(piece)")
+        }
+        check(!FileManager.default.fileExists(atPath: manifest.manifestPath + ".tmp"), "no temp file left")
+        let bare = try require(SteamAppManifest(appId: 5, name: "n", targetDir: gameDir.path))
+        check(bare.render().contains("\"buildid\"\t\t\"0\"") && bare.render().contains("\"MountedDepots\"\n\t{\n\t}"), "defaults render")
+
+        // End to end: a finished download inside a Steam library leaves its manifest.
+        let okTool = scratch.appending(path: "ok")
+        try "#!/bin/sh\necho 'Downloading depot 1001 - C'\necho 'Manifest 321 (x)'\necho 'Total downloaded: 5 bytes'\n".write(to: okTool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: okTool.path)
+        let target = scratch.appending(path: "lib2/steamapps/common/Cool Game")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let last = SteamDownloader()
+        var lastDone: String?
+        last.onFinished = { lastDone = $0 }
+        last.start(SteamDownloadCommand(appId: 4321, directory: target.path, username: "a", password: "b", name: "Cool: Game"), executable: okTool)
+        await until("manifest download done") { lastDone != nil }
+        let written = try String(contentsOfFile: scratch.appending(path: "lib2/steamapps/appmanifest_4321.acf").path, encoding: .utf8)
+        check(written.contains("\"installdir\"\t\t\"Cool Game\"") && written.contains("\"1001\"\t\t\"321\"") && written.contains("\"name\"\t\t\"Cool: Game\""), "downloader leaves the manifest")
         print("steam download: ok")
     }
 }
