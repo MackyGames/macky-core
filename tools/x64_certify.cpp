@@ -813,7 +813,7 @@ std::vector<Form> Forms() {
         // vcomiss / vucomiss / vcomisd / vucomisd: ModRM.reg against r/m (vvvv reserved), VEX.L ignored.
         for (int pp : {0, 1})
             for (uint8_t op : {uint8_t(0x2E), uint8_t(0x2F)})
-                for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {14, 0}, {1, MEM}})
+                for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {14, 0}, {1, MEM}, {9, MEM}})
                     add(std::string(op == 0x2E ? "vucomis" : "vcomis") + (pp ? "d " : "s ") + xn(r, false) + "," + xn(m, false),
                         venc(pp, 1, op, r, 15, m, false, false, -1), K::Keep, 128, m, r, false)->fp = pp ? 64 : 32;
         for (int pp : {2, 3})
