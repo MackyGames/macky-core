@@ -6,7 +6,7 @@ import SwiftUI
 enum WizardStep: String, CaseIterable {
     case welcome
     case searching, source, noneFound
-    case steamMissing, steamWaiting, steamSignIn, gameMissing, steamDownloading, eaGuide, pcGuide
+    case steamMissing, steamWaiting, steamSignIn, gameMissing, steamDownloading, steamAccount, steamNative, eaGuide, pcGuide
     case checking, found
     case notTheGame, incomplete, badZip, modifiedFile, wrongVersion, noAccess
     case place, noRoom, badFolder
@@ -19,6 +19,7 @@ enum WizardStep: String, CaseIterable {
     /// Whether a game can ever show it.
     @MainActor func isShown(in game: GameLauncher) -> Bool {
         switch self {
+        case .steamAccount, .steamNative: game.steamApp > 0
         case .eaGuide: game.offers(.ea)
         case .pcGuide: game.offers(.pc)
         case .badZip, .place, .noRoom, .badFolder, .copying, .stopped, .interrupted: !game.onlyInPlace
@@ -119,6 +120,8 @@ struct LauncherWizard: View {
         let pickFolder = act("pick_folder") { model.pickFolder() }
         let cancel = act("cancel") { model.asksToCancel = true }
         let offered = model.original ?? model.found.first
+        let withSteam = act("install_with_steam") { model.installWithSteam() }, pickFolderZip = act("pick_folder") { model.pick() }
+        let native = model.canDownloadFromSteam ? [act("download_without_steam") { model.askSteamAccount() }] : []
         return switch step {
         case .welcome: say("welcome", next: act("start") { model.search() })
         // Your copy
@@ -126,10 +129,16 @@ struct LauncherWizard: View {
             Screen(title: t("source_title"), subtitle: t(step == .noneFound ? "none_found_text" : game.onlyInPlace ? "source_text_in_place" : "source_text"), back: welcome,
                    others: step == .searching ? [] : [act("search_again") { model.search() }],
                    next: act("review", enabled: step == .source && offered != nil) { if let offered { model.choose(offered) } })
-        case .steamMissing: say("steam_missing", back: sources, next: act("get_steam") { model.getSteam() }, .waiting, "arrow.down.app.fill")
+        case .steamMissing: say("steam_missing", back: sources, others: native, next: act("get_steam") { model.getSteam() }, .waiting, "arrow.down.app.fill")
         case .steamWaiting: say("steam_waiting", back: sources, others: [act("open_page") { model.getSteam() }], .waiting, "arrow.down.app.fill")
-        case .steamSignIn: say("steam_sign_in", back: sources, next: openSteam, .waiting, "person.crop.circle.badge.questionmark")
-        case .gameMissing: say("game_missing", "\(game.steamGigabytes)", back: sources, others: [act("pick_folder") { model.pick() }], next: act("install_with_steam") { model.installWithSteam() }, .waiting, "arrow.down.circle.fill")
+        case .steamSignIn: say("steam_sign_in", back: sources, others: native, next: openSteam, .waiting, "person.crop.circle.badge.questionmark")
+        // Where the game can be downloaded here, that is the main road; Steam's own client stays as the other one.
+        case .gameMissing: say("game_missing", "\(game.steamGigabytes)", back: sources, others: model.canDownloadFromSteam ? [withSteam, pickFolderZip] : [pickFolderZip],
+                               next: native.first ?? withSteam, .waiting, "arrow.down.circle.fill")
+        case .steamAccount:
+            say("steam_account", back: act("back") { model.step = .gameMissing }, others: [act("steam_choose_folder") { model.pickSteamFolder() }],
+                next: act("steam_download", enabled: !model.steamUser.isEmpty && !model.steamPassword.isEmpty) { model.startSteamDownload() }, .asking, "person.crop.circle.fill")
+        case .steamNative: nativeDownload
         case .steamDownloading: say("steam_downloading", back: sources, others: [openSteam], .looking, "arrow.down.circle.fill")
         case .eaGuide: say("ea", back: sources, next: act("pick_zip") { model.pick() }, .asking, "doc.zipper")
         case .pcGuide: say("pc", back: sources, next: act("pick_zip") { model.pick() }, .asking, "folder.fill")
@@ -164,6 +173,26 @@ struct LauncherWizard: View {
         // Its own moment, once everything is ready. Nothing is chosen beforehand and both answers look the same.
         case .share: say("share", others: [act("share_no") { model.setShare(false) }, act("share_yes") { model.setShare(true) }])
         case .done: Screen(title: t("done_title"), subtitle: t(model.withoutTools ? "done_slow_text" : "done_text"), next: act("play") { model.play() })
+        }
+    }
+
+    /// The download without Steam's client, in whatever state it is.
+    private var nativeDownload: Screen {
+        let cancel = act("cancel") { model.cancelSteamDownload() }
+        switch model.steamDownload.phase {
+        case .needsCode(.authenticator): return say("steam_code_app", back: cancel, next: act("steam_send_code", enabled: !model.steamCode.isEmpty) { model.sendSteamCode() }, .asking, "lock.shield.fill")
+        case .needsCode(.email): return say("steam_code_email", back: cancel, next: act("steam_send_code", enabled: !model.steamCode.isEmpty) { model.sendSteamCode() }, .asking, "envelope.fill")
+        case .needsMobile: return say("steam_mobile", back: cancel, .waiting, "iphone")
+        case .failed(let why):
+            let text = switch why {
+            case .credentials: t("steam_failed_credentials")
+            case .code: t("steam_failed_code")
+            case .noLicense: t("steam_failed_license")
+            case .tool: t("steam_failed_tool")
+            case .other: t("steam_failed_other")
+            }
+            return Screen(title: t("steam_failed_title"), subtitle: text, back: cancel, next: act("retry") { model.askSteamAccount() }, mood: .missing, symbol: "exclamationmark.triangle.fill")
+        default: return say("steam_native", back: cancel, .looking, "arrow.down.circle.fill")
         }
     }
 
@@ -216,6 +245,8 @@ struct LauncherWizard: View {
             if game.packsAtHome { PackTablets(model: model, skin: skin, copy: model.original) } else if let packs = model.original?.packs, !packs.isEmpty { PackGrid(model: model, skin: skin, packs: game.packs.filter { packs.contains($0.id) }) } else { picture(1) }
         case .steamWaiting: busy(t("looking_for_steam")); thinking
         case .steamDownloading: busy(t("waiting_for_steam")); thinking
+        case .steamAccount: SteamAccountForm(model: model, skin: skin); thinking
+        case .steamNative: SteamProgressView(model: model, skin: skin); thinking
         case .eaGuide: guide("ea"); thinking
         case .pcGuide: guide("pc"); thinking
         case .place, .noRoom, .badFolder: places
