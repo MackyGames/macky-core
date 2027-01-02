@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.1.2](https://github.com/MackyGames/macky-core/compare/v0.1.1...v0.1.2) (2027-01-02)
+
+
+### New
+
+* **cursor:** trace SetCursor, ShowCursor and the D3D9 device cursor ([#119](https://github.com/MackyGames/macky-core/issues/119)) ([72649c2](https://github.com/MackyGames/macky-core/commit/72649c26c90284c83c4e921d8f85766d2260195e))
+* **guion:** add English script commands and log protocol ([faa758f](https://github.com/MackyGames/macky-core/commit/faa758fc4340c598bdd42f90ce190a42c8a39cb6))
+* **guion:** add English script commands and log protocol ([b74a0d6](https://github.com/MackyGames/macky-core/commit/b74a0d68709a8af9cf9cc928f50f271c5650dd26))
+* **install:** single-write MoveGame for unpacked .zip copies and DRM copy states ([6222272](https://github.com/MackyGames/macky-core/commit/6222272e96314302470c57dba7c21e44090ff9a1))
+* **install:** single-write MoveGame for unpacked zips, whole_program option, and DRM copy states ([6d76b8c](https://github.com/MackyGames/macky-core/commit/6d76b8c7c093d31d7bba325b63ae6060a63ea973))
+* **launcher:** Apple's shader converter comes from an address kept in core ([#182](https://github.com/MackyGames/macky-core/issues/182)) ([8d9a82e](https://github.com/MackyGames/macky-core/commit/8d9a82e15ea5c5c506f7ee83ac6bc240a2b8ca9e))
+* **launcher:** download Steam games into Steam's steamapps/common ([69ecb44](https://github.com/MackyGames/macky-core/commit/69ecb44537c7bdd6b35cc8eb8973919deee971d9))
+* **launcher:** download Windows Steam games natively on ARM64 ([f71207f](https://github.com/MackyGames/macky-core/commit/f71207fe389c084883ff60586121aaf6c3382b8a))
+* **launcher:** download Windows Steam games natively on ARM64 ([f64779c](https://github.com/MackyGames/macky-core/commit/f64779c29d9607a4192c326bf8c2ef2b9f2ab26f))
+* **launcher:** open Steam automatically before prepare and play ([66ace5c](https://github.com/MackyGames/macky-core/commit/66ace5c9f7bb55f0c77a3330cc0c8e9e68515dae))
+* **launcher:** say what will happen before opening Apple's page ([#186](https://github.com/MackyGames/macky-core/issues/186)) ([225cbd1](https://github.com/MackyGames/macky-core/commit/225cbd1ee2ed73adb8de56eb3d6e165338ce11ce))
+* **launcher:** unified proportional segmented progress bar for translation steps ([813650e](https://github.com/MackyGames/macky-core/commit/813650ece25ad88fbccc72ba3c427bf539f336a0))
+* **launcher:** write appmanifest.acf and add Steam update flow ([c816426](https://github.com/MackyGames/macky-core/commit/c816426f1d69c04f1e420371f60b3376f9c298a4))
+* **launcher:** write appmanifest.acf and add Steam update flow ([d92de14](https://github.com/MackyGames/macky-core/commit/d92de14d869f0e7350ba45a8e8c73fbe82681cd0))
+* **steam:** auto-fetch Valve steamclient DLLs from CDN ([081105a](https://github.com/MackyGames/macky-core/commit/081105aa1fc965df2b793396c669f57acf24299b))
+* **steam:** auto-fetch Valve steamclient DLLs from CDN ([8f4c34b](https://github.com/MackyGames/macky-core/commit/8f4c34b656143fe877642a883b56597c1b2b312d))
+* **update:** add opt-in Beta / Stable update channel and signed pre-releases ([81b8957](https://github.com/MackyGames/macky-core/commit/81b895790a7af7f3ba4fba97c0733118f8db401f))
+* **update:** opt-in Beta / Stable update channel and signed pre-releases ([79c67de](https://github.com/MackyGames/macky-core/commit/79c67deebe29291cfd0ec5e383a1f2435fd4449e))
+* **x64-user32:** implement LoadCursorW from module resources ([#1](https://github.com/MackyGames/macky-core/issues/1)) ([d5b2fa5](https://github.com/MackyGames/macky-core/commit/d5b2fa50c013deadb15e707e269354583bfe5667))
+* **x64:** add shared CaptureLogProgress tracker for capture step progress ([173ceda](https://github.com/MackyGames/macky-core/commit/173cedae5d20fd06c60a9bb4c85660407bc5b9f7))
+
+
+### Fixed
+
+* **dialog:** localize MessageBox button labels via macky::L ([0143dfc](https://github.com/MackyGames/macky-core/commit/0143dfc13d8c63aae5ed41fa322f1a85b666a6f2))
+* **dialog:** localize MessageBox button labels via macky::L ([62b0381](https://github.com/MackyGames/macky-core/commit/62b0381c66ef72a02aa55df591891a072647e832))
+* **guion:** avoid SDL_TEXTINPUT crash, add chords ([2389e1f](https://github.com/MackyGames/macky-core/commit/2389e1ffc721a9a1c9c1517eed5ece0a874d5bd9))
+* **guion:** avoid SDL_TEXTINPUT crash, add chords ([943bb7c](https://github.com/MackyGames/macky-core/commit/943bb7c9b4fc69d4ed1b9b3f35a24686a935fe42))
+* **launcher:** prevent PanelToggleStyle from replacing PanelPicker menu labels ([a82115b](https://github.com/MackyGames/macky-core/commit/a82115b79d7d6da6bbe0b1160a7cd2c3499ac9f0))
+* **launcher:** show update banner on status screens, in Settings, and recheck on focus ([07aa483](https://github.com/MackyGames/macky-core/commit/07aa4833aa4f365ec26fefd5999a810e9387174b))
+* **tools:** record --delete-imported state and accept unknown-exe PSOs ([4001291](https://github.com/MackyGames/macky-core/commit/40012918c71f0f9ecda278d4d02f648d87c783a1))
+* **tools:** record --delete-imported state and accept unknown-exe PSOs ([b65a26e](https://github.com/MackyGames/macky-core/commit/b65a26ef0c67b980068f035de918540e36386882))
+* **x86:** handle nested SEH exceptions cleanly ([d4bf773](https://github.com/MackyGames/macky-core/commit/d4bf773e1f19df35bbf36480b5336dd86ba73785))
+* **x86:** handle nested SEH exceptions cleanly ([506717f](https://github.com/MackyGames/macky-core/commit/506717ff51203c6278e77be03756ca3226d294b7))
+
 ## [0.1.1](https://github.com/MackyGames/macky-core/compare/v0.1.0...v0.1.1) (2026-12-29)
 
 
