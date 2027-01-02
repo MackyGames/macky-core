@@ -660,12 +660,16 @@ struct PanelPicker<Value: Hashable>: View {
     @Binding var selection: Value
     var body: some View {
         Menu {
-            Picker(label, selection: $selection) {
-                ForEach(options.indices, id: \.self) { i in
-                    Text(options[i].1).tag(options[i].0)
-                    if i == 0 && setsFirstApart { Divider() }
+            ForEach(options.indices, id: \.self) { i in
+                Button { selection = options[i].0 } label: {
+                    if selection == options[i].0 {
+                        Label(options[i].1, systemImage: "checkmark")
+                    } else {
+                        Text(options[i].1)
+                    }
                 }
-            }.pickerStyle(.inline).labelsHidden()
+                if i == 0 && setsFirstApart { Divider() }
+            }
         } label: {
             HStack(spacing: 10) {
                 Text(options.first { $0.0 == selection }?.1 ?? "")
