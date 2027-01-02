@@ -290,6 +290,7 @@ struct HelperProgress {
         await ask(["settings"], read)
         await refresh()
         await run.look()
+        Task { await update.look() }
     }
     private var usesSteam: Bool { ours?.source == "steam" || (ours == nil && game.steamApp > 0) }
     private var needsSteam: Bool { ours?.source == "steam" && ours?.inPlace == true && NSRunningApplication.runningApplications(withBundleIdentifier: "com.valvesoftware.steam").isEmpty }

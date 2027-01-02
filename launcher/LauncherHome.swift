@@ -102,6 +102,7 @@ struct LauncherHome: View {
     /// Why the game cannot start now. What fixes it is the round button; other ways out go under the picture.
     private func status(_ title: String, _ detail: String, _ mood: PictureMood, _ symbol: String, _ others: [PanelAction] = []) -> some View {
         PanelPage(skin: skin, title: title, subtitle: detail) {
+            update
             game.thinking(model.art, skin, mood, symbol)
             if !others.isEmpty { actions(others) }
         }
@@ -228,6 +229,10 @@ struct LauncherHome: View {
                 PanelChoice(skin: skin, label: t("update_channel"),
                             options: [("stable", t("update_channel_stable")), ("beta", t("update_channel_beta"))],
                             selection: Binding(get: { model.updateChannel }, set: { model.setUpdateChannel($0) }))
+            }
+            if model.update.version != nil {
+                PanelDivider(skin: skin)
+                UpdateRow(skin: skin, update: model.update, text: model.text, blocked: model.run.isWorking || model.stage == .playing)
             }
         }
         PanelDivider(skin: skin)
