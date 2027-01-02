@@ -89,7 +89,17 @@ echo '{"result":"ready"}'
         let ours = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../config/metal-shader-converter.txt")
         check(AppleConverter.address(in: try String(contentsOf: ours, encoding: .utf8)) != nil, "the address in config/ is good")
         check(run.part.map { $0.0 == 2 && $0.1 == 3 } == true, "part 2 of 3")
-        check(run.button(text)?.action == .pause(0.25), "the button pauses")
+        let marks = run.segmentMarks
+        check(marks.count == 2 && marks[0] > 0 && marks[0] < marks[1] && marks[1] < 1
+              && abs(marks[0] - 12.0 / 84.0) < 0.001 && abs(marks[1] - (12.0 + 58.0) / 84.0) < 0.001,
+              "segment marks for [capture, translate, graphics]")
+        let expectedOverall = (12.0 + 58.0 * 0.25) / 84.0
+        check(run.overallFraction.map { abs($0 - expectedOverall) < 0.001 } == true, "overall fraction during translate")
+        if case .pause(let f?) = run.button(text)?.action {
+            check(abs(f - expectedOverall) < 0.001, "the button pauses with overall fraction")
+        } else {
+            check(false, "the button pauses")
+        }
         run.pause()
         check(run.phase == .pausing, "pausing")
         await until("paused") { run.phase == .paused }

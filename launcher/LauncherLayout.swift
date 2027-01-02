@@ -764,6 +764,7 @@ private struct SwitchStyle: ButtonStyle {
 
 struct PanelProgressStyle: ProgressViewStyle {
     let skin: LauncherSkin
+    var marks: [Double] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewBuilder private var trough: some View {
         if skin.stone != nil { Carved(.groove(lit: false)) } else { Recess(skin: skin, fill: skin.off, corner: 8) }
@@ -790,7 +791,36 @@ struct PanelProgressStyle: ProgressViewStyle {
                 .padding(2)
                 }
             }
+            .overlay {
+                if !marks.isEmpty { dividers }
+            }
             .frame(height: 16)
+    }
+    private var dividers: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                ForEach(Array(marks.enumerated()), id: \.offset) { _, m in
+                    let x = g.size.width * m
+                    if skin.stone != nil {
+                        HStack(spacing: 0) {
+                            Rectangle().fill(skin.outline).frame(width: 2)
+                            Rectangle().fill(skin.bevelLight).frame(width: 1)
+                        }
+                        .padding(.vertical, 2)
+                        .offset(x: x - 1)
+                    } else {
+                        HStack(spacing: 0) {
+                            Rectangle().fill(.white.opacity(0.75)).frame(width: 1.5)
+                            Rectangle().fill(skin.bevelDark.opacity(0.35)).frame(width: 1)
+                        }
+                        .padding(.vertical, 2)
+                        .offset(x: x - 1)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        }
+        .allowsHitTesting(false)
     }
     /// The groove is full of light behind the rock; this is how much of it is open.
     private func lit(_ done: Double?) -> some View {

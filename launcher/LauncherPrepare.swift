@@ -59,11 +59,53 @@ enum PlayerStep: Int, CaseIterable, Identifiable {
         if step == player { if case .failed = phase { return .failed } else { return .now } }
         return pending.contains { PlayerStep.of($0) == step } || names.isEmpty ? .waiting : .done
     }
+    /// Relative duration weight of a helper step inside a player step, for the segmented progress bar.
+    static func stepWeight(_ name: String) -> Double {
+        switch name {
+        case "steam_client": 4
+        case "libraries": 12
+        case "capture": 12
+        case "translate": 58
+        case "graphics": 14
+        default: 15
+        }
+    }
+
     /// "Part 2 of 4": the helper's steps inside the player's one.
     var part: (Int, Int)? {
         let inside = names.filter { PlayerStep.of($0) == player }
         guard inside.count > 1, let i = inside.firstIndex(of: current) else { return nil }
         return (i + 1, inside.count)
+    }
+
+    /// Normalized positions (0 < m < 1) where each substep of the current player step ends, except the last.
+    var segmentMarks: [Double] {
+        let inside = names.filter { PlayerStep.of($0) == player }
+        guard inside.count > 1 else { return [] }
+        let total = inside.reduce(0.0) { $0 + Self.stepWeight($1) }
+        guard total > 0 else { return [] }
+        var acc = 0.0
+        var marks: [Double] = []
+        for s in inside.dropLast() {
+            acc += Self.stepWeight(s)
+            marks.append(acc / total)
+        }
+        return marks
+    }
+
+    /// Weighted progress across all substeps of the current player step.
+    var overallFraction: Double? {
+        let inside = names.filter { PlayerStep.of($0) == player }
+        guard inside.count > 1 else { return fraction }
+        let totalWeight = inside.reduce(0.0) { $0 + Self.stepWeight($1) }
+        guard totalWeight > 0 else { return fraction }
+        let doneWeight = inside.filter { !pending.contains($0) }.reduce(0.0) { $0 + Self.stepWeight($1) }
+        var totalDone = doneWeight
+        if !current.isEmpty, inside.contains(current), pending.contains(current) {
+            totalDone += Self.stepWeight(current) * (fraction ?? 0)
+        }
+        if doneWeight == 0, fraction == nil, isWorking { return nil }
+        return min(1.0, totalDone / totalWeight)
     }
 
     /// Asks what is missing without doing anything. On every launch and every time the window comes back.
@@ -263,8 +305,8 @@ extension PrepareRun {
         case .ready: nil
         case .unknown: (text("macky.launcher.checking", []), .working(nil), {})
         case .needed: (text("macky.launcher.prepare", []), .prepare, { self.start() })
-        case .running: (text("macky.launcher.pause", []), .pause(fraction), { self.pause() })
-        case .pausing: (text("macky.launcher.pausing", []), .working(fraction), {})
+        case .running: (text("macky.launcher.pause", []), .pause(overallFraction ?? fraction), { self.pause() })
+        case .pausing: (text("macky.launcher.pausing", []), .working(overallFraction ?? fraction), {})
         case .paused: (text("macky.launcher.continue", []), .prepare, { self.start() })
         case .failed("tools_missing", _): (text("macky.launcher.install_tools", []), .install, { self.installTools() })
         case .failed("converter_missing", _), .failed("converter_offline", _): (text("macky.launcher.get_converter", []), .install, { self.getConverter() })
@@ -337,22 +379,36 @@ struct PrepareSteps: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(text("macky.launcher.step_n", [String(step.rawValue + 1), String(PlayerStep.allCases.count), name]))
                 .accessibilityValue(status(state))
-                if step == run.player, step != .play { current }
+                if step == run.player, step != .play { current(step) }
             }
         }
         .opacity(state == .waiting ? 0.8 : 1)
     }
 
     /// The step in hand: what it does, how far it is, and the ways out.
-    @ViewBuilder private var current: some View {
+    @ViewBuilder private func current(_ step: PlayerStep) -> some View {
         if let failure = run.failure(text) { PanelNote(skin: skin, text: failure) }
         else if run.phase != .needed { Text(run.explanation(text)).font(skin.text(13)).fixedSize(horizontal: false, vertical: true) }  // the page already says it
         if run.isWorking {
             // A bar that fills only with a real count; without one it only says that it goes on.
-            if let done = run.fraction {
-                ProgressView(value: done).accessibilityLabel(run.explanation(text))
+            let shown = run.overallFraction ?? run.fraction
+            let marks = step == .prepare ? run.segmentMarks : []
+            if let done = shown {
+                if marks.isEmpty {
+                    ProgressView(value: done).accessibilityLabel(run.explanation(text))
+                } else {
+                    ProgressView(value: done)
+                        .progressViewStyle(PanelProgressStyle(skin: skin, marks: marks))
+                        .accessibilityLabel(run.explanation(text))
+                }
             } else {
-                ProgressView().accessibilityLabel(run.explanation(text))
+                if marks.isEmpty {
+                    ProgressView().accessibilityLabel(run.explanation(text))
+                } else {
+                    ProgressView()
+                        .progressViewStyle(PanelProgressStyle(skin: skin, marks: marks))
+                        .accessibilityLabel(run.explanation(text))
+                }
             }
         }
         if case .failed("converter_missing", _) = run.phase {
@@ -376,7 +432,7 @@ struct PrepareSteps: View {
         }
     }
     private var amount: String {
-        [run.part.map { text("macky.launcher.part", [String($0.0), String($0.1)]) }, run.fraction?.formatted(.percent.precision(.fractionLength(0)))]
+        [run.part.map { text("macky.launcher.part", [String($0.0), String($0.1)]) }, (run.overallFraction ?? run.fraction)?.formatted(.percent.precision(.fractionLength(0)))]
             .compactMap { $0 }.joined(separator: " · ")
     }
 

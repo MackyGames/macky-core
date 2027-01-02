@@ -278,9 +278,10 @@ struct LauncherWizard: View {
             thinking
         case .unknown, .needed, .ready: picture(model.prepared)
         case .running, .pausing, .paused:
-            let part = run.part.map { t("part", $0.0, $0.1) }, percent = run.fraction.map(model.percent)
-            if run.phase != .paused || run.fraction != nil {  // after closing, how far it was is not known
-                bar(run.phase == .paused ? t("stopped") : run.phase == .pausing ? t("pausing") : t("now"), [part, percent].compactMap { $0 }.joined(separator: " · "), run.fraction, moves: run.isWorking)
+            let shown = run.overallFraction ?? run.fraction
+            let part = run.part.map { t("part", $0.0, $0.1) }, percent = shown.map(model.percent)
+            if run.phase != .paused || shown != nil {  // after closing, how far it was is not known
+                bar(run.phase == .paused ? t("stopped") : run.phase == .pausing ? t("pausing") : t("now"), [part, percent].compactMap { $0 }.joined(separator: " · "), shown, moves: run.isWorking, marks: run.segmentMarks)
             }
             picture(model.prepared)
         }
@@ -409,11 +410,23 @@ struct LauncherWizard: View {
     private func symbol(_ name: String) -> some View { Image(systemName: name).font(.system(size: 22, weight: .semibold)) }
 
     /// Fills only with a real count; without one it says that it goes on, and stopped it is empty.
-    private func bar(_ what: String, _ amount: String, _ done: Double?, moves: Bool = true) -> some View {
+    private func bar(_ what: String, _ amount: String, _ done: Double?, moves: Bool = true, marks: [Double] = []) -> some View {
         PanelCard(skin: skin) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack { Text(what).font(skin.heading(13)); Spacer(); Text(amount).font(skin.text(13)).monospacedDigit() }.accessibilityHidden(true)
-                if let done = done ?? (moves ? nil : 0) { ProgressView(value: done).accessibilityLabel(what).accessibilityValue(amount) } else { ProgressView().accessibilityLabel(what) }
+                if let done = done ?? (moves ? nil : 0) {
+                    if marks.isEmpty {
+                        ProgressView(value: done).accessibilityLabel(what).accessibilityValue(amount)
+                    } else {
+                        ProgressView(value: done).progressViewStyle(PanelProgressStyle(skin: skin, marks: marks)).accessibilityLabel(what).accessibilityValue(amount)
+                    }
+                } else {
+                    if marks.isEmpty {
+                        ProgressView().accessibilityLabel(what)
+                    } else {
+                        ProgressView().progressViewStyle(PanelProgressStyle(skin: skin, marks: marks)).accessibilityLabel(what)
+                    }
+                }
             }
             .padding(.vertical, 6)
         }
