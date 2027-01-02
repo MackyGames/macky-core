@@ -774,6 +774,49 @@ void TestCodeCapture() {
     macky::ImageSnapshot snap;
     assert(macky::ReadImageSnapshot(path, &snap) && snap.ranges.size() == 1 && snap.ranges[0].bytes.size() == sizeof kDecrypted);
     std::filesystem::remove(path);
+
+    // CaptureLogProgress: monotonic 0..98 from `[capture]` log lines and incremental file polling.
+    {
+        macky::CaptureLogProgress p({1000, 20.0});
+        assert(p.percent() == 0);
+        // Ignored lines (noise, written summary, 0 bytes).
+        assert(!p.FeedLine("random log noise") && p.percent() == 0);
+        assert(!p.FeedLine("[capture] /tmp/snapshot: written") && p.percent() == 0);
+        assert(!p.FeedLine("[capture] 2 s: 0 bytes") && p.percent() == 0);
+        // Monotonic 1..80 by bytes.
+        assert(p.FeedLine("[capture] 4 s: 1 bytes") && p.percent() == 1);
+        assert(p.FeedLine("[capture] 6 s: 500 bytes") && p.percent() == 40);
+        assert(!p.FeedLine("[capture] 8 s: 250 bytes") && p.percent() == 40);  // never goes backwards
+        // Jump to 80 on `, drawn` and advance 80..98 during settle.
+        assert(p.FeedLine("[capture] 10 s: 600 bytes, drawn") && p.percent() == 80);
+        assert(p.FeedLine("[capture] 20 s: 600 bytes, drawn") && p.percent() == 89);
+        assert(p.FeedLine("[capture] 30 s: 600 bytes, drawn") && p.percent() == 98);
+        assert(!p.FeedLine("[capture] 40 s: 600 bytes, drawn") && p.percent() == 98);
+        assert(!p.FeedLine("[capture] 42 s: 100 bytes") && p.percent() == 98);
+
+        // Incremental polling on a temp file, including partial lines without trailing newline.
+        const std::string log_path = (std::filesystem::temp_directory_path() / ("x64_capture_log_" + std::to_string(getpid()) + ".log")).string();
+        std::filesystem::remove(log_path);
+        macky::CaptureLogProgress fp({1000, 20.0});
+        assert(!fp.PollFile(log_path) && fp.percent() == 0);
+        {
+            std::ofstream out(log_path, std::ios::binary);
+            out << "starting game...\n[capture] 2 s: 250 bytes";  // partial line
+        }
+        assert(!fp.PollFile(log_path) && fp.percent() == 0);
+        {
+            std::ofstream out(log_path, std::ios::binary | std::ios::app);
+            out << "\n[capture] 4 s: 500 bytes\n";
+        }
+        assert(fp.PollFile(log_path) && fp.percent() == 40);
+        assert(!fp.PollFile(log_path) && fp.percent() == 40);  // no new lines
+        {
+            std::ofstream out(log_path, std::ios::binary | std::ios::app);
+            out << "[capture] 6 s: 500 bytes, drawn\n[capture] 16 s: 500 bytes, drawn\n[capture] /path: written\n";
+        }
+        assert(fp.PollFile(log_path) && fp.percent() == 89);
+        std::filesystem::remove(log_path);
+    }
     std::cout << "[x64_lifter_roots] code capture OK" << std::endl;
 }
 

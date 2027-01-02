@@ -11,7 +11,9 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <ios>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -63,6 +65,28 @@ private:
     Options o_;
     std::atomic<bool> milestone_{false}, end_{false}, complete_{false}, stopped_{false};
     std::thread thread_;
+};
+
+// Turns `[capture] <secs> s: <bytes> bytes[, drawn]` lines from a capture run into a monotonic 0..98 percent.
+class CaptureLogProgress {
+public:
+    struct Options {
+        uint64_t expected_bytes = 40'000'000;
+        double settle_seconds = 20.0;
+    };
+    CaptureLogProgress() = default;
+    explicit CaptureLogProgress(Options o) : o_(o) {}
+    // Parses one log line; returns true when percent() increased.
+    bool FeedLine(std::string_view line);
+    // Reads newly completed lines from log_path since the last poll; returns true when percent() increased.
+    bool PollFile(const std::string& log_path);
+    int percent() const { return percent_; }
+
+private:
+    Options o_;
+    std::streamoff offset_ = 0;
+    double drawn_since_ = -1.0;
+    int percent_ = 0;
 };
 
 } // namespace macky
